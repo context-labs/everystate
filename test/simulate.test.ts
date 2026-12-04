@@ -415,6 +415,78 @@ test('-generate: the random choices have the distribution TLC gives them', () =>
   assert.ok(list.slice(0, 3).every(c => c > 1880 && c < 2120), `${list}`);
 });
 
+// A set of functions, a set of records, a product and a set of subsets give the element at an index
+// without being built, as TLC's do (SetOfFcnsOrRcdsValue.SubsetEnumerator). Real TLC makes the 61 states of
+// GenLarge in 2 s; before, the 134 million functions were "too large" and a step over 16.7 million took 2 s.
+test('-generate: an element of a large set of functions, records, tuples or subsets is drawn without building the set', () => {
+  spec('GenLarge', `EXTENDS Naturals
+VARIABLES f, r, t, s, n
+Init == f = <<>> /\\ r = <<>> /\\ t = <<>> /\\ s = {} /\\ n = 0
+Next == /\\ f' \\in [1..9 -> 1..8]
+        /\\ r' \\in [a: 1..100, b: SUBSET (1..10), c: (1..20) \\X (1..20)]
+        /\\ \\E x \\in (1..300) \\X (1..300) \\X (1..300) : t' = x
+        /\\ s' \\in SUBSET (1..18)
+        /\\ n' = n + 1`, 'INIT Init\nNEXT Next', '');
+  const t0 = Date.now();
+  const r = generate('GenLarge', 'num=3', '-depth', '20', '-seed', '7', '-deadlock');
+  assert.deepEqual([r.status, r.generated, r.traces], ['ok', 61, 3]);
+  assert.ok(Date.now() - t0 < 20_000, `${Date.now() - t0} ms`);
+  // The element an index stands for is the one at that place in the set as it is built: this is the
+  // behaviour of seed 7 from before the change, when the sets were built.
+  spec('GenAt', `EXTENDS Naturals
+VARIABLES f, g, r, t, s, n
+Init == f = <<>> /\\ g = <<>> /\\ r = <<>> /\\ t = <<>> /\\ s = {} /\\ n = 0
+Next == /\\ f' \\in [{"p", "q", "r"} -> 0..4]
+        /\\ g' \\in [2..3 -> [1..2 -> BOOLEAN]]
+        /\\ r' \\in [a: 1..5, b: SUBSET (1..3), c: {"x", "y"} \\X (1..4)]
+        /\\ \\E x \\in (1..6) \\X {"a", "b"} \\X (n..n + 3), <<u, v>> \\in (1..3) \\X [1..2 -> 1..3] : t' = <<x, u, v>>
+        /\\ s' \\subseteq (n..n + 6)
+        /\\ n' = n + 1
+Small == n < 3`, 'INIT Init\nNEXT Next', 'INVARIANT Small');
+  // (not through `generate`: its replay of the behaviour takes every successor of a state)
+  const at: Result = JSON.parse(run(['-json', '-generate', 'num=5', '-depth', '20', '-seed', '7', 'GenAt']).out.trim().split('\n').pop()!);
+  assert.deepEqual([at.status, at.name], ['invariant', 'Small']);
+  assert.deepEqual(at.trace!.slice(1).map(s => s.state), [
+    { f: '[r |-> 4, p |-> 1, q |-> 1]', g: '(2 :> <<FALSE, FALSE>> @@ 3 :> <<TRUE, FALSE>>)', n: '1', r: '[a |-> 3, b |-> {1}, c |-> <<"x", 3>>]', s: '{0, 1, 4}', t: '<<<<4, "b", 0>>, 2, <<1, 1>>>>' },
+    { f: '[r |-> 4, p |-> 3, q |-> 1]', g: '(2 :> <<FALSE, TRUE>> @@ 3 :> <<FALSE, TRUE>>)', n: '2', r: '[a |-> 1, b |-> {2, 3}, c |-> <<"y", 2>>]', s: '{3, 4, 5, 7}', t: '<<<<6, "a", 4>>, 3, <<2, 3>>>>' },
+    { f: '[r |-> 2, p |-> 0, q |-> 2]', g: '(2 :> <<TRUE, TRUE>> @@ 3 :> <<FALSE, TRUE>>)', n: '3', r: '[a |-> 3, b |-> {3}, c |-> <<"y", 2>>]', s: '{2, 5, 6}', t: '<<<<2, "a", 4>>, 1, <<1, 1>>>>' },
+  ]);
+  // And it is the element TLC takes for the index. Where most elements are refused, the one that comes
+  // out depends on it: of 6000 steps, each to one of six functions, six records and six tuples, real
+  // TLC makes these two functions 1862, 1859 and 1854 times, the records 1760, 1732 and 1829 times and
+  // the tuples 2134, 2120 and 2177 times (seeds 1, 2, 3); a third of the steps would be 2000. (With the
+  // first component changing fastest the counts are near 2100, 1590 and 1990.)
+  spec('GenDraw', `EXTENDS Naturals, TLC
+VARIABLES f, r, t
+ASSUME \\A i \\in 1..3 : TLCSet(i, 0)
+Init == f = <<1, 2, 1>> /\\ r = [a |-> 1, b |-> 1, c |-> 2] /\\ t = <<2, 1, 1>>
+Next == /\\ f' \\in [1..3 -> 1..3] /\\ f'[1] < f'[2] /\\ f'[3] # 1
+        /\\ r' \\in [a: 1..2, b: 1..5, c: 1..3] /\\ r'.a + r'.b + r'.c \\in {4, 9}
+        /\\ t' \\in (1..4) \\X (1..2) \\X (1..3) /\\ t'[1] = t'[3] + 1
+Count == /\\ f' \\in {<<1, 2, 2>>, <<1, 2, 3>>} => TLCSet(1, TLCGet(1) + 1)
+         /\\ r' \\in {[a |-> 1, b |-> 2, c |-> 1], [a |-> 2, b |-> 4, c |-> 3]} => TLCSet(2, TLCGet(2) + 1)
+         /\\ t' \\in {<<2, 1, 1>>, <<4, 2, 3>>} => TLCSet(3, TLCGet(3) + 1)
+Post == PrintT(<<"counts", TLCGet(1), TLCGet(2), TLCGet(3)>>)`, 'INIT Init\nNEXT Next\nACTION_CONSTRAINT Count\nPOSTCONDITION Post', '');
+  const out = run(['-generate', 'num=60', '-depth', '100', '-seed', '1', '-deadlock', 'GenDraw']).out;
+  const [cf, cr, ct] = /<<"counts", (\d+), (\d+), (\d+)>>/.exec(out)!.slice(1).map(Number);
+  assert.ok(cf > 1730 && cf < 1990 && cr > 1610 && cr < 1870 && ct > 2020 && ct < 2280, `${[cf, cr, ct]}`);
+  // When no element gives a successor TLC goes through the set a second time, in order, and counts
+  // both passes: 9 functions, 6 records, 4 tuples and 8 subsets, in 3 behaviours.
+  spec('GenNone', `EXTENDS Naturals
+VARIABLES x, n
+Init == x = 0 /\\ n = 0
+Fn == x' \\in [1..2 -> 1..3] /\\ n' = n + 1
+Rec == x' \\in [a: 1..2, b: 1..3] /\\ n' = n + 1
+Tup == x' \\in (1..2) \\X (1..2) /\\ n' = n + 1
+Sub == x' \\in SUBSET (1..3) /\\ n' = n + 1
+None == n < 1`, 'INIT Init\nNEXT Fn', '');
+  for (const [a, size] of [['Fn', 9], ['Rec', 6], ['Tup', 4], ['Sub', 8]] as const) {
+    fs.writeFileSync(path.join(dir, `GenNone_${a}.cfg`), `INIT Init\nNEXT ${a}\nCONSTRAINT None\n`);
+    const none = generate('GenNone', 'num=3', '-depth', '20', '-seed', '7', '-deadlock', '-config', `GenNone_${a}.cfg`);
+    assert.deepEqual([none.status, none.generated], ['ok', 1 + 3 * 2 * size], a);
+  }
+});
+
 test('the WebAssembly build makes the same random choices as the native binary', () => {
   const modules = { DieHard: fs.readFileSync(path.join(dir, 'DieHard.tla'), 'utf8') };
   const config = fs.readFileSync(path.join(dir, 'DieHard.cfg'), 'utf8');
