@@ -195,6 +195,8 @@ parts are interned costs one hash of their words (the fingerprint's, computed on
   that message. States are interned only while some unit uses the step cache.
 - Ids are per thread. Workers have their own tables; states cross threads as one number per variable
   (`par::Dict`, see "Parallel search").
+- A node lives as long as the check, so one that interning builds (around the canonical forms of its
+  parts) is allocated at its length, with no room to grow.
 
 ### String order
 
@@ -414,6 +416,18 @@ number of ids, so they are kept side by side in arrays with a table of their num
 the properties). Every worker has its own memos. A property without a memo is evaluated on
 every step, as on rows of values (`step_holds`). With debug assertions every known step is evaluated
 too, and must hold.
+
+What that costs in memory: such a model is searched on ids like one without the property, where
+before #83 it was searched on values and kept its states as encodings. So it takes what the search on
+ids takes (every distinct value of a variable in the table of each thread that met it, and with
+workers its encoding in `par::Dict`), plus the memos (the 2^18 above: at most 15 to 19 MB per thread
+for a property that reads two variables in each state and two in its subscript), plus, in a worker,
+the values of the successors that are not new, which it interns to ask by their ids. MCPaxosSmall
+(185,369 states, a refinement property that reads the set of messages): 120 MB with one worker and
+283 to 302 MB with four, against 106 MB and 232 to 266 MB without the property, and 66 to 122 MB
+and 136 to 158 MB in 0.4.6, which took 53 s of processor time with one worker where this takes
+32 to 36 s (17 s and 12 s on the clock with four). Without the memo (the property evaluated on
+every step, still on ids) it is 106 MB and 51 s.
 
 An invariant is looked at on every new state, and is treated the same way. It is taken conjunct by
 conjunct (`stepmemo::conjuncts`: a conjunction is taken apart, also behind the name of a definition

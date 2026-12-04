@@ -128,7 +128,10 @@ impl Table {
             }
             let c = self.canon(x)?;
             if out.is_none() && !ident_child(&c, x) {
-                out = Some(vs[..i].to_vec());
+                // (the node is kept for the rest of the check: no room beyond its elements)
+                let mut o = Vec::with_capacity(vs.len());
+                o.extend_from_slice(&vs[..i]);
+                out = Some(o);
             }
             if let Some(o) = &mut out {
                 o.push(c);
@@ -632,6 +635,39 @@ mod tests {
         // a node around a canonical child is kept, the child is not kept twice
         canon(&tup(vec![canon(&v).unwrap()])).unwrap();
         assert!(kept() > k && kept() < k + 200);
+    }
+
+    #[test]
+    fn a_rebuilt_node_has_no_spare_room() {
+        reset();
+        // (children equal to nodes already in the table, but other nodes: the parent is built anew
+        // around the ones in the table, from the first such child on)
+        for first in [0, 5, 19] {
+            let child = |i| tup(vec![Value::Int(first), Value::Int(i)]);
+            let elems = || (0..20).map(|i| if i < first { Value::Int(i) } else { child(i) }).collect::<Vec<Value>>();
+            let known: Vec<Value> = (first..20).map(|i| canon(&child(i)).unwrap()).collect();
+            let raw = tup(elems());
+            let c = canon(&raw).unwrap();
+            assert_eq!(ident_child(&c, &raw), false);
+            match &c {
+                Value::Tuple(t) => {
+                    assert_eq!(ident(&t.e[19], &known[(19 - first) as usize]), Some(true));
+                    assert_eq!((t.e.len(), t.e.capacity()), (20, 20));
+                }
+                _ => unreachable!(),
+            }
+            // a set is built the same way
+            match canon(&SetV::of((first..20).map(child).collect())).unwrap() {
+                Value::Set(s) => match &s.k {
+                    SetK::Enum(e) => {
+                        assert_eq!(ident(&e[0], &known[0]), Some(true));
+                        assert_eq!(e.len(), e.capacity());
+                    }
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
