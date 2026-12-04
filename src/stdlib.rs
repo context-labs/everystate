@@ -1165,7 +1165,10 @@ fn tlc_get(ev: &Evaluator, k: &str) -> Option<Value> {
     }
     let ids = |names: &[&str]| -> Vec<StrId> { js_names(names) };
     Some(match k {
-        "level" => Value::Int(st.level.get() + if ev.prime_depth.get() > 0 { 1 } else { 0 }),
+        // (in the state ENABLED makes up TLC has level 1: Tool.enabled starts from TLCState.Empty)
+        "level" if ev.prime_depth.get() > 0 && ev.in_enabled.get() > 0 => Value::Int(1),
+        "level" if ev.prime_depth.get() > 0 => Value::Int(st.next_level.get().unwrap_or(st.level.get() + 1)),
+        "level" => Value::Int(st.level.get()),
         "distinct" => Value::Int(st.distinct.get()),
         "generated" => Value::Int(st.generated.get()),
         "queue" => Value::Int(st.queue.get()),

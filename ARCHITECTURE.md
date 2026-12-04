@@ -635,10 +635,12 @@ behaviour says which behaviour that is (`Evaluator::trace_at`, `TraceAt` in `eva
 A temporal counterexample is reported for the properties it violates (`Liveness::violated`,
 `CheckResult::violated`): TLC evaluates every PROPERTY on the states it prints
 (`Liveness.findViolatedProperties`) and its message names those that are false there, so
-`on_lasso` does the same, except for the only property of a model without VIEW and SYMMETRY, which
-is the one without asking (its predicates may print). Under a VIEW the states printed need not be a
-behaviour of the graph and none may be false: the message then names none, as TLC's
-(`test/liveness`, Unkept Back). The Java stand-in never names them (`cli::temporal_violated`).
+`on_lasso` does the same, except for the only property of a model without VIEW and SYMMETRY whose
+formulas do not read the level, which is the one without asking (its predicates may print). Under a
+VIEW the states printed need not be a behaviour of the graph and none may be false: the message
+then names none, as TLC's (`test/liveness`, Unkept Back). The same with a formula that reads
+`TLCGet("level")`: the graph is TLC's and not one of behaviours, and a state has its place in the
+counterexample as its level when TLC asks again (`test/liveness`, Levels Spec P10). The Java stand-in never names them (`cli::temporal_violated`).
 
 `TLCExt!CounterExample` is the empty graph except in a POSTCONDITION after a violation. TLC evaluates
 the postconditions then too, once it has printed the violation, with the behaviour as
@@ -878,6 +880,37 @@ instructions, 104 instead of 102 MB; with the states kept (P = 100 and a CONSTRA
 4.85 billion, 139 instead of 135 MB. Without a VIEW nothing changes (the same model, 233,281 states:
 14.76 and 14.80 billion).
 
+A formula that reads `TLCGet("level")` is checked on TLC's graph in the same way
+(`Checker::live_levels`, set by `model_check` when a predicate or an action of the formulas reaches
+the operator, `compile::reads_level`; docs/TLC_NOTES.md 7.6 says which level TLC has where). The level
+is not a property of a state: TLC evaluates in the state object it holds, which is the state of the
+search when a state is expanded and a state one level on for each of its steps, so a state reached
+again at another level is to the graph what a state with the same view is under a VIEW. The states
+and the states the steps lead to are kept (no `LiveBits`), `Liveness::view` is set, and
+`view_product` and `step_view` do what they do under a VIEW with a level for each state
+(`Liveness::level`, `extra_lvl`): every evaluation of a predicate, an action, a tableau predicate
+(`step_cons`, `consistent_at`) or the steps of a state that is not the kept one (`add_extra`) runs
+under a `LevelAt`, which sets `Stats::level` and `Stats::next_level` (the level of the primed state
+where it is not one more: the stuttering step) and puts back what the search had. Two things are
+TLC's and not the VIEW's: where a step of a kept state leads to that state, the graph has no
+stuttering step for it (`Liveness::twin`), and a predicate with `TLCGet("level")` and no variable is
+an atom, not a constant (`to_live`). In a counterexample the level is the place of the state
+(`on_lasso`, `view_shown`). Which counterexample is printed is TLC's choice on this graph as on any
+other: `tlc_choice` asks every predicate of the state of a node, which has its level (`eval_le`),
+and follows the edges in the order `view_product` gave them. On `test/liveness/Levels` (131 violated
+configurations, 23 values of `-fp`) TLC prints one counterexample whatever `-fp` is in 46 and one
+that depends on it in 85: the one printed here is TLC's in all of the 46 (in 39 with the lasso
+through the witnesses) and one of TLC's 23 in 74 of the 85 (in 34). Not under SYMMETRY, where the graph is not TLC's either, and not in
+simulation, which checks each behaviour as a graph of its own: there the formulas are read as before
+(`Liveness::tlc_level`). A model
+whose formulas do not read the level takes none of this: `reads_level` walks the formulas once
+before the search, and `at_level` is a test of a flag (`test/liveness/Padded`, 133,931 states
+generated: 1,736.81 instead of 1,736.22 million instructions without the states, 2,343.7 instead
+of 2,341.9 million with them, the means of four runs that differ by up to 2.4 million;
+`test/liveness/Gossip` with one check at the end and no step cache 4,860.8 instead of 4,854.5
+million, all of it in `check_group`, whose loops the compiler lays out with a few more moves
+between registers and the stack).
+
 When the check runs is TLC's `-lncheck` (`CheckOptions::lncheck`):
 
 - `final`: once, on the complete graph.
@@ -975,6 +1008,8 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   and edges, and stop at the same node (`hit`); the search without the states evaluates in the state of every step what `step_cons`
   reads (`LivePlan::eval_step` in `Checker::search` and `par::expand`, handed over in `ChunkOut::slive`
   and `par::merge_state`). `test/liveness.test.ts` (Turns, Flips, Unkept) compares all of them.
+  With `Checker::live_levels` both also give every state they evaluate in the level TLC has for it
+  (`LevelAt`), and leave out the same stuttering steps (`Liveness::twin`); `Levels` compares them.
 - **The recorded graph** (`Steps`): `begin` is called once for every expanded state, in the order of the
   state numbers, by the loop of `Checker::search` and by `par::merge_state`, and `push_real` once per
   step when the real successor states are kept. `liveness::build_graph` and `eval_le` rely on it: with

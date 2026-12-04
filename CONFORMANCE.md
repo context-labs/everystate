@@ -69,11 +69,6 @@ from the Java implementation, and the community-module operators (21 of 21 runna
 - `-json` has one name for a liveness violation, the first of the properties that the counterexample
   violates; the text names them all, as TLC does. (The Java stand-in prints "Temporal properties
   were violated." as TLC 2.19 does.)
-- A temporal property that reads `TLCGet("level")`: the verdict can differ, with a VIEW and without.
-  TLC takes the level from the state it has at hand when it evaluates a predicate: the level the
-  state was found at for a state it expands, one more than that of the state it comes from for a
-  successor, which is how the tableau sees most states. everystate evaluates a predicate once for a
-  state and not with those levels. (Invariants and action properties agree.)
 - TLC's warnings and the "Trace exploration spec path" line are not printed.
 - Error messages about a value. TLC has some three hundred, and breaks the value into lines of 80 columns
   in nearly all of them. Here the messages of the standard modules' operators about an argument ("The
@@ -115,6 +110,26 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   expanded and then at every fourfold growth. When such a check finds a violation, the run stops with
   exit status 13 in both, at a different point, so the state counts and the counterexample differ (TLC's
   differ from run to run). With `-lncheck final` both check once, on the complete graph.
+- `TLCGet("level")` in a temporal property or a fairness condition: the exit status and the counts are
+  those of TLC with one worker, with any number of workers here (771 properties on small graphs
+  without a VIEW, with weak and strong fairness, all the same; docs/TLC_NOTES.md 7.6 says what the
+  level is in each place, which is not the place of a state in a behaviour). The counterexample
+  is chosen as TLC chooses it on that graph (`test/liveness/Levels`, 131 violated configurations,
+  23 values of `-fp`: TLC prints one whatever `-fp` is in 46, and that is the one printed here in
+  all 46; in 74 of the other 85 the one printed here is one of TLC's 23), and the message names no
+  property where TLC's names none. TLC itself has no single verdict with several workers: the level of
+  a state is that of the worker that finds it first. Under a VIEW its verdict can depend on `-fp`
+  with one worker too, as other verdicts under a VIEW do: of 276 properties (4 values of `-fp`) TLC had one
+  verdict in 259, the one given here, and in the other 17 its verdict changes with `-fp` (a
+  violation, or a counterexample it cannot print, exit status 1) and the one here is one of them. Still different: under SYMMETRY and in
+  simulation such a formula is checked as before, with a level that is not TLC's (simulation, a ring
+  of four states, nine properties: four verdicts are TLC's); a next-state relation that reads the
+  level itself, where TLC's counterexample is sometimes one it cannot print (one property of 20 on a
+  6-state model: exit status 1 in 6 of 14 runs, each with the `-fp` TLC picked, 13 in the others;
+  13 here); and the other keys of `TLCGet` (`"distinct"`, `"queue"`,
+  `"generated"`, a register) in a temporal formula are read once before the search, where TLC reads
+  them while it builds its graph. Inside `ENABLED`, `TLCGet("level")'` is 1 as in TLC, in invariants
+  too.
 - An expression that cannot be evaluated: the exit status, the state counts and the behaviour printed
   are TLC's (945 small models, each kind of error in each place, compared with TLC: 32 differ). The
   text of the message is often ours, and TLC's list of "nested expressions" is not printed. Still

@@ -294,6 +294,9 @@ Next == x < 3 /\\ x' = x + 1`) })),
   ...[['a-standard-module', 'Naturals, Sequences', '"zz", "seq", "val", "b", "a"'], ['no-module-named', 'Naturals', '"zz", "level", "out", "d", "e"'],
     ['its-own-tokens', 'Naturals', '"zz", "Next", "0", "x", "L"'], ['bags', 'Naturals, Bags', '"zz", "elt", "B1", "d", "f"']]
     .map(([n, ext, strs]) => ({ name: 'string-order-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', ext, `VARIABLE x\nL == <<${strs}>>\nFirst == CHOOSE s \\in {L[i] : i \\in 1..5} : TRUE\nRank == CHOOSE i \\in 1..5 : L[i] = First\nInit == x = 0\nNext == x' = IF x < 3 * Rank THEN x + 1 ELSE x`) })),
+  // TLCGet("level") of the next state inside ENABLED is 1 in TLC, whatever the level of the state
+  ...[['is-one', "L' = 1 /\\ Next"], ['is-one-after-the-step', "Next /\\ L' = 1"], ['is-not-one-more', "Next /\\ L' = L + 1"]]
+    .map(([n, e]) => ({ name: 'level-of-the-next-state-in-enabled-' + n, cfg: INV, tla: m('T', 'Naturals, TLC', `VARIABLE x\nL == TLCGet("level")\nInit == x = 0\nNext == x' = (x + 1) % 4\nInv == ENABLED (${e})`) })),
   // issue 101: temporal properties checked without the states where the steps of the search decide the
   // fairness conditions, and on kept states where they do not (see the module): every way of writing the
   // fairness, with every kind of property, alone, under a VIEW and under a CONSTRAINT
