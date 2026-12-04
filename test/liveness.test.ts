@@ -134,8 +134,15 @@ for (const [spec, props, status, states, text] of UNKEPT) {
     assert.equal(one.status, status, one.stdout);
     assert.match(one.stdout, text);
     assert.equal((one.stdout.match(/^State \d+: </gm) ?? []).length, states);
-    // TLC ends with the exception
-    if (status === 1) assert.ok(one.stdout.endsWith('fingerprint.\n'), one.stdout);
+    // TLC ends with the exception; in -tool mode it frames its message for the lost state inside that one
+    if (status === 1) {
+      assert.ok(one.stdout.endsWith('fingerprint.\n'), one.stdout);
+      const tool = check('Unkept', cfg, ['-tool']);
+      assert.ok(tool.stdout.endsWith('The exception was a tlc2.tool.EvalException\n: @!@!@STARTMSG 2117:0 @!@!@\nFailed to recover the next state from its fingerprint.\n@!@!@ENDMSG 2117 @!@!@\n@!@!@ENDMSG 1000 @!@!@\n'), tool.stdout);
+    }
+    // (TLC names no property there: P3 holds on the three states it has printed, which lack the step back)
+    if (spec === 'Back') assert.match(one.stdout, /^Error: Temporal properties were violated\.$/m);
+    if (spec === 'Late') assert.match(one.stdout, /^Error: Temporal property Q1 was violated\.$/m);
     const kept = cfg + 'CONSTRAINT NoLimit\n';
     for (const other of [check('Unkept', kept), check('Unkept', cfg, ['-workers', '3'], PAR), check('Unkept', kept, ['-workers', '3'], PAR), check('Unkept', cfg, ['-lncheck', 'final'])]) {
       assert.equal(other.status, status, other.stdout);

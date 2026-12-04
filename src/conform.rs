@@ -605,17 +605,17 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
             Some(_) => return Err(bad("\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)".into())),
         };
         if let Some(a) = &action {
-            let named: Vec<&Action> = model.actions.iter().filter(|x| &x.name == a).collect();
+            let named: Vec<&Action> = model.actions.iter().filter(|x| x.part_name() == a).collect();
             if named.is_empty() {
                 return Err(bad(format!(
                     "\"{}\" is not an action of {}. Its actions are: {}.",
                     a,
                     model.root_name,
-                    names_list(model.actions.iter().map(|x| x.name.clone()).collect())
+                    names_list(model.actions.iter().map(|x| x.part_name().to_string()).collect())
                 )));
             }
             if let Some(p) = &params {
-                if named.iter().all(|x| x.param_vals.is_empty()) {
+                if named.iter().all(|x| x.part_vals().is_empty()) {
                     return Err(bad(format!(
                         "\"params\" cannot be checked for action {}: in the model it has no parameters with fixed values (it is not an operator with parameters, or its arguments depend on the state). Remove \"params\" and observe the affected variables instead.",
                         a
@@ -623,12 +623,12 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
                 }
                 if let Json::Obj(o) = p {
                     for (k, _) in o {
-                        if !named.iter().any(|x| x.param_vals.iter().any(|(n, _)| n == k)) {
+                        if !named.iter().any(|x| x.part_vals().iter().any(|(n, _)| n == k)) {
                             return Err(bad(format!(
                                 "\"{}\" is not a parameter of action {}. Its parameters are: {}.",
                                 k,
                                 a,
-                                named.iter().flat_map(|x| x.param_vals.iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
+                                named.iter().flat_map(|x| x.part_vals().iter().map(|(n, _)| n.clone())).collect::<Vec<_>>().join(", ")
                             )));
                         }
                     }
@@ -644,8 +644,8 @@ pub fn read_observations(model: &Model, text: &str) -> Result<(Vec<Observation>,
 
 fn params_match(p: &Json, a: &Action) -> bool {
     match p {
-        Json::Arr(items) => items.len() == a.param_vals.len() && items.iter().zip(a.param_vals.iter()).all(|(j, (_, v))| matches(j, v)),
-        Json::Obj(o) => o.iter().all(|(k, j)| a.param_vals.iter().any(|(n, v)| n == k && matches(j, v))),
+        Json::Arr(items) => items.len() == a.part_vals().len() && items.iter().zip(a.part_vals().iter()).all(|(j, (_, v))| matches(j, v)),
+        Json::Obj(o) => o.iter().all(|(k, j)| a.part_vals().iter().any(|(n, v)| n == k && matches(j, v))),
         _ => false,
     }
 }
@@ -856,7 +856,7 @@ impl<'a> Engine<'a> {
     fn action_mask(&self, oi: usize) -> Option<Vec<bool>> {
         let o = &self.obs[oi];
         let name = o.action.as_ref()?;
-        Some(self.model.actions.iter().map(|a| &a.name == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+        Some(self.model.actions.iter().map(|a| a.part_name() == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
     }
     /// The name of a CONSTRAINT / ACTION_CONSTRAINT that excludes the state (or the step into it).
     fn constraint_violated(&self, s: Option<&StateRef>, t: &StateRef) -> R<Option<String>> {
@@ -1071,7 +1071,7 @@ impl<'a> Engine<'a> {
 
     fn label(&self, ai: usize) -> String {
         let a = &self.model.actions[ai];
-        format!("{}{}", a.name, a.params)
+        format!("{}{}", a.part_name(), a.part_params())
     }
 
     fn project(&self, oi: usize, s: &StateRef) -> Vec<(String, Json)> {
@@ -1131,7 +1131,7 @@ impl<'a> Engine<'a> {
         };
         let named = |a: Option<usize>| -> bool {
             match (&o.action, a) {
-                (Some(nm), Some(ai)) => &self.model.actions[ai].name == nm,
+                (Some(nm), Some(ai)) => self.model.actions[ai].part_name() == nm,
                 _ => true,
             }
         };
@@ -1148,7 +1148,7 @@ impl<'a> Engine<'a> {
             format!("The spec allows no further step from {}.", where_)
         } else if o.action.is_some() && !any_ok {
             if cands.iter().any(|(a, _)| named(*a)) {
-                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.model.actions[a.unwrap()].params.clone()).collect();
+                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.model.actions[a.unwrap()].part_params().to_string()).collect();
                 with.sort();
                 with.dedup();
                 format!("{} cannot happen here with these parameters; the spec allows it with {}.", act, short(&with.join(", "), 120))
@@ -1565,7 +1565,7 @@ pub fn report_json(model: &Model, rep: &Report) -> String {
                             (
                                 "action".into(),
                                 match s.action {
-                                    Some(a) => js(&model.actions[a].name),
+                                    Some(a) => js(model.actions[a].part_name()),
                                     None if s.stutter => js("(stuttering)"),
                                     None => Json::Null,
                                 },
@@ -1583,7 +1583,11 @@ pub fn report_json(model: &Model, rep: &Report) -> String {
 fn behavior_text(model: &Model, b: &[BehaviorStep]) -> String {
     let mut out = String::new();
     for (i, s) in b.iter().enumerate() {
-        let label = if s.stutter { "Stuttering".to_string() } else { action_label(s.action.map(|a| &model.actions[a])) };
+        let label = match s.action {
+            _ if s.stutter => "Stuttering".to_string(),
+            Some(a) => model.actions[a].part_label(),
+            None => action_label(None),
+        };
         out += &format!("State {}: {}\n{}\n", i + 1, label, state_text(model, &s.state));
     }
     // which trace line each state stands for, when that is not simply "state N is line N"

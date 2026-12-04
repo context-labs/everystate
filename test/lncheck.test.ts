@@ -58,7 +58,7 @@ test('a shallow liveness violation in a large state space stops the search early
   const r = run('LnShallow', cfg('Stable'));
   assert.equal(r.status, 13, r.stdout.slice(-2000));
   assert.deepEqual(checks(r.stdout), ['current 65536']);
-  assert.match(r.stdout, /Error: Temporal properties were violated\./);
+  assert.match(r.stdout, /Error: Temporal property Stable was violated\./);
   assert.match(r.stdout, /^Back to state \d+: <Flip line/m);
   assert.match(r.stdout, /^Finished checking temporal properties in /m);
   const c = counts(r.stdout)!;
@@ -171,7 +171,7 @@ test('a safety-shaped temporal property stops the search at the state that compl
   // TLC: exit 12, 4 states, "5 states generated, 5 distinct states found, 1 states left on queue.", depth 5
   const r = run('SafetyShaped', shaped('Unbounded'));
   assert.equal(r.status, 12, r.stdout);
-  assert.match(r.stdout, /Error: Temporal properties were violated\.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\nx = 0\n/);
+  assert.match(r.stdout, /Error: Temporal property NeverThree was violated\.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\nx = 0\n/);
   assert.equal(states(r.stdout), 4);
   assert.doesNotMatch(r.stdout, /Stuttering|Back to state|Checking temporal properties|Finished checking temporal properties/);
   assert.deepEqual(counts(r.stdout), { generated: 5, distinct: 5, queue: 1 });
@@ -189,7 +189,7 @@ test('a safety-shaped temporal property stops the search at the state that compl
   assert.deepEqual(res.trace.map((t: { state: { x: string } }) => t.state.x), ['0', '1', '2', '3']);
   const t = run('SafetyShaped', shaped('Unbounded'), ['-tool']);
   assert.equal(t.status, 12);
-  assert.match(t.stdout, /@!@!@STARTMSG 2116:1 @!@!@\nTemporal properties were violated\.\n\n@!@!@ENDMSG 2116 @!@!@\n@!@!@STARTMSG 2264:1 @!@!@/);
+  assert.match(t.stdout, /@!@!@STARTMSG 2116:1 @!@!@\nTemporal property NeverThree was violated\.\n\n@!@!@ENDMSG 2116 @!@!@\n@!@!@STARTMSG 2264:1 @!@!@/);
   assert.doesNotMatch(t.stdout, /STARTMSG (2218|2122|2267|2268)/);
 });
 
@@ -197,7 +197,7 @@ test('a deadlocked state that completes such a counterexample: both are reported
   // TLC: exit 11, the behaviour to the deadlock and then the same four states as the counterexample
   const r = run('SafetyShaped', shaped('Spec'));
   assert.equal(r.status, 11, r.stdout);
-  assert.match(r.stdout, /Error: Deadlock reached\.\nError: The behavior up to this point is:\n(State \d: [^\n]*\nx = \d\n\n){4}Error: Temporal properties were violated\.\n\nError: The following behavior constitutes a counter-example:\n\n(State \d: [^\n]*\nx = \d\n\n){4}4 states generated, 4 distinct states found, 0 states left on queue\.\n/);
+  assert.match(r.stdout, /Error: Deadlock reached\.\nError: The behavior up to this point is:\n(State \d: [^\n]*\nx = \d\n\n){4}Error: Temporal property NeverThree was violated\.\n\nError: The following behavior constitutes a counter-example:\n\n(State \d: [^\n]*\nx = \d\n\n){4}4 states generated, 4 distinct states found, 0 states left on queue\.\n/);
   // without deadlock checking: exit 12, 4 states, 4 states generated
   const n = run('SafetyShaped', shaped('Spec', false));
   assert.equal(n.status, 12, n.stdout);

@@ -115,6 +115,29 @@ fn action_args(a: &Action) -> &str {
         &a.params
     }
 }
+/// TLC's message 2116 (MP.java): the properties that the counterexample violates, by name. TLC 2.19 did
+/// not name them, and neither does TLC when it finds none violated on the states it prints.
+fn temporal_violated(names: &[String]) -> String {
+    if TLC_2_19_NAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        return "Temporal properties were violated.\n".to_string();
+    }
+    match names {
+        [] => "Temporal properties were violated.\n".to_string(),
+        [one] => format!("Temporal property {} was violated.\n", one),
+        [a, b] => format!("Temporal properties {} and {} were violated.\n", a, b),
+        [first @ .., last] => format!("Temporal properties {}, and {} were violated.\n", first.join(", "), last),
+    }
+}
+/// The arguments in the label of an edge of `-dump dot,actionlabels`: TLC takes them from the action's
+/// context, which has one value for a name (`P(a)!Op(a, b)` is `P!Op(0,77,1)` in a trace, `P!Op(0,1)` here).
+fn edge_args(a: &Action) -> std::borrow::Cow<'_, str> {
+    let context = a.context();
+    if context.len() == a.param_vals.len() || TLC_2_19_NAMES.load(std::sync::atomic::Ordering::Relaxed) {
+        return action_args(a).into();
+    }
+    let shown: Vec<String> = context.iter().map(|(_, v)| if matches!(v, crate::value::Value::Undef) { "?".to_string() } else { fmt(v) }).collect();
+    format!("({})", shown.join(",")).into()
+}
 pub fn action_label(a: Option<&Action>) -> String {
     match a {
         None => "<Initial predicate>".to_string(),
@@ -144,6 +167,15 @@ impl Reporter {
                 _ => "",
             };
             self.host.print(&format!("{}{}\n", prefix, text));
+        }
+    }
+    /// The text of a message that reports an exception TLC has a message of its own for: in `-tool`
+    /// mode TLC frames that one inside it (2117, the state of a counterexample that it cannot find again).
+    fn inner_message<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        const LOST: &str = "Failed to recover the next state from its fingerprint.";
+        match text.strip_suffix(LOST) {
+            Some(before) if self.tool && before.ends_with("EvalException\n: ") => format!("{}@!@!@STARTMSG 2117:0 @!@!@\n{}\n@!@!@ENDMSG 2117 @!@!@", before, LOST).into(),
+            _ => text.into(),
         }
     }
     fn plain(&self, text: &str) {
@@ -1094,12 +1126,12 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         "action-property" => rep.msg(2112, 1, &format!("Action property {} is violated.", name)),
         "deadlock" => rep.msg(2114, 1, "Deadlock reached."),
         "liveness" => {
-            rep.msg(2116, 1, "Temporal properties were violated.\n");
+            rep.msg(2116, 1, &temporal_violated(&res.violated));
             rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
             print_trace(rep, model, res);
             if let (Some(m), Some(code)) = (&res.message, res.code) {
                 // under a VIEW: TLC did not find the step back to the cycle (liveness.rs, `not_recovered`)
-                rep.msg(code, 1, m);
+                rep.msg(code, 1, &rep.inner_message(m));
                 return;
             }
             if res.finite {
@@ -1136,7 +1168,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         _ => {
             let m = res.message.as_deref().unwrap_or("unknown error");
             if let Some(code) = res.code {
-                rep.msg(code, 1, m);
+                rep.msg(code, 1, &rep.inner_message(m));
             } else {
                 if let Some(tr) = &res.trace {
                     if tr.len() == 1 && tr[0].id == -1 && tr[0].action.is_none() {
@@ -1165,7 +1197,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         post(res);
     }
     if let Some(a) = &res.also {
-        rep.msg(2116, 1, "Temporal properties were violated.\n");
+        rep.msg(2116, 1, &temporal_violated(&a.violated));
         rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
         print_trace(rep, model, a);
         post(a);
@@ -1222,7 +1254,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
         for j in 0..su.len() {
             let t = su[j] as usize;
             let a = &model.actions[sa[j] as usize];
-            lines.push(format!("{} -> {} [label=\"{}\",color=\"black\",fontcolor=\"black\"];", ids[s], ids[t], if labels { esc(&format!("{}{}", a.name, action_args(a))) } else { String::new() }));
+            lines.push(format!("{} -> {} [label=\"{}\",color=\"black\",fontcolor=\"black\"];", ids[s], ids[t], if labels { esc(&format!("{}{}", a.name, edge_args(a))) } else { String::new() }));
             rank(s, &mut ranks);
             if !written[t] {
                 written[t] = true;

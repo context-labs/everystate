@@ -606,6 +606,14 @@ behaviour says which behaviour that is (`Evaluator::trace_at`, `TraceAt` in `eva
 - `Trace` calls `worker_impure` and counts as a read of the state (rule 2); TLCExt is not a pure
   module, so nothing that reads it is compiled, cached or remembered by `StepMemo`.
 
+A temporal counterexample is reported for the properties it violates (`Liveness::violated`,
+`CheckResult::violated`): TLC evaluates every PROPERTY on the states it prints
+(`Liveness.findViolatedProperties`) and its message names those that are false there, so
+`on_lasso` does the same, except for the only property of a model without VIEW and SYMMETRY, which
+is the one without asking (its predicates may print). Under a VIEW the states printed need not be a
+behaviour of the graph and none may be false: the message then names none, as TLC's
+(`test/liveness`, Unkept Back). The Java stand-in never names them (`cli::temporal_violated`).
+
 `TLCExt!CounterExample` is the empty graph except in a POSTCONDITION after a violation. TLC evaluates
 the postconditions then too, once it has printed the violation, with the behaviour as
 `CounterExample` (`liveness::postconditions_after`, `counterexample_of`: the states with their
@@ -636,6 +644,15 @@ the search loop pays for nothing but that test once per state expanded. The part
   matters below. The positions need the left-hand side of a definition (`Def::head`,
   `DefNode::head`, `InstNode::head`) and where a list of one item is, from its bullet to the end of
   the item (`Wrap::Bullet`). Labels are made only when the report is (`Cover::label`).
+  The search still has the parts as actions of their own, so what a trace, `-dump dot,actionlabels`,
+  `-json`, `TLCGet("spec")` and `TLCExt!CounterExample` call a step is set where the report's line
+  is: `Builder::hold` gives every part the name, the parameters and the position of the one action
+  they are to TLC (an operator of an instance: its name with the parameters of the instances before
+  its own, at the INSTANCE statement; a list of one item: the definition it is in, from the bullet).
+  A parameter of an instance and one of its operator may have one name: the step shows both values,
+  TLC's record of the action and the edge of the dot file only the first (`Action::context`).
+  `Action::part` keeps what a part is by itself, name, parameters and position, which is what
+  `conform` matches an observation's action against and shows.
 - **Generated**: the action of every successor, as the search has it (`succ_act`). The sequential
   loop only keeps the actions of the last state's successors (`Tally::last`) and counts them when
   the next state is expanded or at the end, as many as the search got to before it stopped

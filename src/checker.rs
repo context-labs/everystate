@@ -24,6 +24,9 @@ pub struct Outdegree {
 pub struct CheckResult {
     pub status: &'static str,
     pub name: Option<String>,
+    /// liveness: every PROPERTY that the counterexample violates, in the order of the configuration
+    /// (TLC's message names them all; `name` is the first)
+    pub violated: Vec<String>,
     pub message: Option<String>,
     pub trace: Option<Vec<TraceStep>>,
     /// liveness: index (0-based) of the state the lasso returns to; -1 = stuttering
@@ -1350,6 +1353,7 @@ impl<'a> Checker<'a> {
         CheckResult {
             status,
             name: None,
+            violated: vec![],
             message: None,
             trace: None,
             loop_to: None,

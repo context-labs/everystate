@@ -232,24 +232,102 @@ test('a semantic error says where it is, as SANY does', async () => {
 // Which PROPERTY a liveness counterexample is reported for: TLC evaluates every temporal property of the
 // configuration on the behaviour it found and names those it violates, by their names in the
 // configuration, also for a property that is a conjunction or quantified. -json gives the first.
-// (TLC's "Temporal property X was violated." for the same files; for the last, "Both and ReachesAll".)
-test('-json names the property a liveness counterexample violates', async () => {
+// The third column is what Java TLC 2026.11.06 prints for the same files; the Java stand-in, which
+// presents itself as TLC 2.19, names none, as that release did not.
+test('a liveness counterexample names the properties it violates', async () => {
   const fs = await import('node:fs'), os = await import('node:os');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-live-name-'));
   fs.writeFileSync(path.join(dir, 'TwoProps.tla'), [
     '---- MODULE TwoProps ----', 'EXTENDS Naturals', 'VARIABLE x', 'Init == x = 0', "Next == x' = (x + 1) % 3", 'Spec == Init /\\ [][Next]_x /\\ WF_x(Next)',
     'ReachesTwo == <>(x = 2)', 'ReachesFive == <>(x = 5)', 'Both == ReachesTwo /\\ ReachesFive', 'ReachesAll == \\A i \\in {1, 7} : <>(x = i)',
     "Mixed == x = 0 /\\ [][x' # x]_x /\\ <>(x = 5)", 'Inner == <>(x = 1) /\\ <>(x = 6)', 'Outer == ReachesTwo /\\ Inner', '====', ''].join('\n'));
-  const named: [string, string][] = [['ReachesTwo ReachesFive', 'ReachesFive'], ['ReachesFive ReachesTwo', 'ReachesFive'], ['ReachesFive', 'ReachesFive'], ['Both', 'Both'],
-    ['ReachesAll', 'ReachesAll'], ['Mixed', 'Mixed'], ['Outer', 'Outer'], ['ReachesTwo Both ReachesAll', 'Both']];
-  for (const [props, name] of named) {
+  const one = (n: string) => `Temporal property ${n} was violated.`, many = (n: string) => `Temporal properties ${n} were violated.`;
+  const named: [string, string, string][] = [['ReachesTwo ReachesFive', 'ReachesFive', one('ReachesFive')], ['ReachesFive ReachesTwo', 'ReachesFive', one('ReachesFive')],
+    ['ReachesFive', 'ReachesFive', one('ReachesFive')], ['Both', 'Both', one('Both')], ['ReachesAll', 'ReachesAll', one('ReachesAll')], ['Mixed', 'Mixed', one('Mixed')],
+    ['Outer', 'Outer', one('Outer')], ['ReachesTwo Both ReachesAll', 'Both', many('Both and ReachesAll')], ['ReachesFive Both ReachesAll', 'ReachesFive', many('ReachesFive, Both, and ReachesAll')],
+    ['Outer ReachesFive Mixed ReachesAll', 'Outer', many('Outer, ReachesFive, Mixed, and ReachesAll')]];
+  for (const [props, name, text] of named) {
     fs.writeFileSync(path.join(dir, 'P.cfg'), `SPECIFICATION Spec\nPROPERTY ${props}\n`);
     for (const args of [[], ['-workers', '2']]) {
-      const r = spawnSync(bin, [...args, '-json', '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, EVERYSTATE_PAR_MIN: '1' } });
+      const env = { ...process.env, EVERYSTATE_PAR_MIN: '1' };
+      const r = spawnSync(bin, [...args, '-json', '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8', env });
       const out = JSON.parse(r.stdout);
       assert.deepEqual([r.status, out.status, out.name], [13, 'liveness', name], `${props} ${args.join(' ')}`);
+      const plain = spawnSync(bin, [...args, '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8', env });
+      assert.ok(plain.stdout.includes(`\nError: ${text}\n\nError: The following behavior constitutes a counter-example:\n`), `${props} ${args.join(' ')}\n${plain.stdout}`);
+    }
+    const tool = spawnSync(bin, ['-tool', '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.ok(tool.stdout.includes(`@!@!@STARTMSG 2116:1 @!@!@\n${text}\n\n@!@!@ENDMSG 2116 @!@!@\n`), tool.stdout);
+    const java = spawnSync(bin, ['java', '-cp', 'tla2tools.jar', 'tlc2.TLC', '-config', 'P.cfg', 'TwoProps.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.ok(java.stdout.includes('\nError: Temporal properties were violated.\n\nError: The following'), java.stdout);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
+// What TLC does not take apart is one action to it, and a step by any part of it has its name and
+// position: a conjunction list with one item is an action of the definition it is in, from its bullet,
+// and an operator of an instance with substitutions is named after the operator and located at the
+// INSTANCE statement. The lines are those of Java TLC 2026.11.06 for the modules of test/regress.
+test('a step by a part of what TLC does not take apart is named and located as TLC does', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-held-'));
+  for (const f of ['Bullets', 'Held', 'HeldInner', 'HeldMid', 'HeldBare', 'HeldSame']) fs.copyFileSync(path.join(here, 'regress', f + '.tla'), path.join(dir, f + '.tla'));
+  fs.writeFileSync(path.join(dir, 'Inv.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  fs.writeFileSync(path.join(dir, 'Through.cfg'), 'SPECIFICATION Through\n');
+  const TRACES: [string, string, number, string[]][] = [
+    ['Bullets', 'Inv', 12, ['N1 line 10, col 7 to line 10, col 10', 'B line 7, col 3 to line 8, col 14', 'Next line 20, col 12 to line 20, col 29', 'C(3) line 9, col 9 to line 9, col 30',
+      'D line 11, col 6 to line 12, col 26', 'D line 11, col 6 to line 12, col 26', 'E line 13, col 9 to line 13, col 23', 'F line 14, col 6 to line 14, col 25', 'G line 15, col 6 to line 15, col 45',
+      'G line 15, col 6 to line 15, col 45', 'H line 16, col 6 to line 17, col 18', 'Next line 27, col 12 to line 27, col 34', 'Next line 28, col 28 to line 28, col 46', 'Next line 29, col 12 to line 29, col 19',
+      'Next line 30, col 13 to line 30, col 32', 'Next line 31, col 12 to line 31, col 45']],
+    ['Held', 'Inv', 12, ['I0!Two line 7, col 1 to line 7, col 44', 'I0!Two line 7, col 1 to line 7, col 44', 'J!Set(2,2,3) line 8, col 1 to line 9, col 38', 'Next line 16, col 12 to line 16, col 34',
+      'J!Ex(4) line 8, col 1 to line 9, col 38', 'Next line 18, col 27 to line 18, col 47', 'Next line 19, col 12 to line 19, col 22', 'J!One(7) line 8, col 1 to line 9, col 38',
+      'I8!Ex line 10, col 1 to line 10, col 44', 'Z!MStep line 11, col 1 to line 11, col 33', 'Z!M!Set(10,11) line 11, col 1 to line 11, col 33', 'Z!Local line 11, col 1 to line 11, col 33',
+      'I0!Set(12,13) line 7, col 1 to line 7, col 44', 'I0!Set(13,14) line 7, col 1 to line 7, col 44']],
+    // (the specification itself is an operator of the instance: TLC has no name for the action)
+    ['Held', 'Through', 11, ['Action line 7, col 1 to line 7, col 44', 'Action line 7, col 1 to line 7, col 44']],
+    ['HeldBare', 'Inv', 12, ['Two line 5, col 1 to line 5, col 38', 'Two line 5, col 1 to line 5, col 38', 'Set(2,3) line 5, col 1 to line 5, col 38', 'Next line 7, col 30 to line 7, col 47',
+      'Set(4,5) line 5, col 1 to line 5, col 38']],
+    ['HeldSame', 'Inv', 12, ['Two line 7, col 1 to line 7, col 18', 'Two line 7, col 1 to line 7, col 18', 'Q!Set(2,3) line 8, col 1 to line 8, col 23', 'Next line 10, col 32 to line 10, col 51']],
+  ];
+  for (const [spec, cfg, status, steps] of TRACES) {
+    for (const args of [[], ['-workers', '2']]) {
+      const r = spawnSync(bin, [...args, '-config', cfg + '.cfg', spec + '.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, EVERYSTATE_PAR_MIN: '1' } });
+      assert.equal(r.status, status, r.stdout);
+      assert.deepEqual([...r.stdout.matchAll(/^State \d+: <(.*) of module (\w+)>$/gm)].map(m => [m[1], m[2]]), steps.map(t => [t, spec]), `${spec} ${cfg} ${args.join(' ')}`);
     }
   }
+  // `conform` goes on knowing the parts by their own names (TLC has no such command)
+  fs.writeFileSync(path.join(dir, 'ok.jsonl'), ['{"state": {"x": 0}}', '{"action": "A", "state": {"x": 1}}', '{"action": "B", "state": {"x": 2}}', '{"state": {"x": 3}}',
+    '{"action": "C", "params": [3], "state": {"x": 4}}'].join('\n') + '\n');
+  const ok = spawnSync(bin, ['conform', '-config', 'Inv.cfg', '-trace', 'ok.jsonl', 'Bullets.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(ok.status, 0, ok.stdout);
+  fs.writeFileSync(path.join(dir, 'held.jsonl'), ['{"state": {"x": 0}}', '{"action": "Set", "params": [0, 1], "state": {"x": 1}}', '{"action": "Set", "params": {"b": 2}, "state": {"x": 2}}',
+    '{"action": "J!Set", "state": {"x": 3}}'].join('\n') + '\n');
+  const held = spawnSync(bin, ['conform', '-config', 'Inv.cfg', '-trace', 'held.jsonl', 'Held.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(held.status, 0, held.stdout);
+  // and shows them so: in the behaviour it prints, and in what it says of a step that does not match
+  const shown = spawnSync(bin, ['conform', '-behavior', '-config', 'Inv.cfg', '-trace', 'held.jsonl', 'Held.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.deepEqual([...shown.stdout.matchAll(/^State \d+: <(.*)>$/gm)].map(m => m[1]), ['Initial predicate', 'Set(0,1) line 6, col 14 to line 6, col 28 of module HeldInner',
+    'Set(1,2) line 6, col 14 to line 6, col 28 of module HeldInner', 'J!Set(2,3) line 6, col 14 to line 6, col 28 of module HeldInner'], shown.stdout);
+  const json = spawnSync(bin, ['conform', '-behavior', '-json', '-config', 'Inv.cfg', '-trace', 'held.jsonl', 'Held.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(json.stdout).behavior.map((b: { action: string | null }) => b.action), [null, 'Set', 'Set', 'J!Set']);
+  fs.writeFileSync(path.join(dir, 'bad.jsonl'), ['{"state": {"x": 0}}', '{"action": "Set", "params": [0, 1], "state": {"x": 1}}', '{"action": "Set", "params": [7, 9], "state": {"x": 2}}'].join('\n') + '\n');
+  const bad = spawnSync(bin, ['conform', '-config', 'Inv.cfg', '-trace', 'bad.jsonl', 'Held.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.match(bad.stdout, /^Set cannot happen here with these parameters; the spec allows it with \(1,2\)\.$/m);
+  // A parameter of an instance and one of its operator with the same name (Java TLC 2026.11.06): the step
+  // has both values, the action's record in CounterExample and the edge of -dump dot the first one's.
+  fs.writeFileSync(path.join(dir, 'SameInner.tla'), ['---- MODULE SameInner ----', 'CONSTANT K', 'VARIABLE v', "Go(a, b) == v = K /\\ v' = b /\\ a = 77", "Gb(b, a) == v = K /\\ v' = b /\\ a = 77", '====', ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'Same.tla'), ['---- MODULE Same ----', 'EXTENDS Naturals, TLC, TLCExt', 'VARIABLE x', 'P(a) == INSTANCE SameInner WITH K <- a, v <- x',
+    'Q(b, c) == INSTANCE SameInner WITH K <- b + c, v <- x', 'Init == x = 0', 'Next == P(0)!Go(77, 1) \\/ P(1)!Gb(2, 77) \\/ Q(1, 1)!Go(77, 3) \\/ Q(2, 1)!Gb(4, 77)',
+    'Post == PrintT(CounterExample.action)', 'Inv == x < 4', '====', ''].join('\n'));
+  fs.writeFileSync(path.join(dir, 'Post.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n');
+  const same = spawnSync(bin, ['-dump', 'dot,actionlabels', 'same', '-config', 'Post.cfg', 'Same.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(same.status, 12, same.stdout);
+  assert.deepEqual([...same.stdout.matchAll(/^State \d+: <(\S+) line/gm)].map(m => m[1]), ['P!Go(0,77,1)', 'P!Gb(1,2,77)', 'Q!Go(1,1,77,3)', 'Q!Gb(2,1,4,77)']);
+  assert.deepEqual([...same.stdout.matchAll(/^ +(context \|-> \[.*\]|parameters \|-> <<.*>>)/gm)].map(m => m[1]), ['context |-> [a |-> 0, b |-> 1]', 'parameters |-> <<"a", "b">>',
+    'context |-> [a |-> 1, b |-> 2]', 'parameters |-> <<"a", "b">>', 'context |-> [a |-> 77, b |-> 1, c |-> 1]', 'parameters |-> <<"b", "c", "a">>',
+    'context |-> [a |-> 77, b |-> 2, c |-> 1]', 'parameters |-> <<"b", "c", "a">>']);
+  assert.deepEqual([...fs.readFileSync(path.join(dir, 'same.dot'), 'utf8').matchAll(/ -> .*label="([^"]*)"/g)].map(m => m[1]), ['P!Go(0,1)', 'P!Gb(1,2)', 'Q!Go(1,1,77)', 'Q!Gb(2,1,77)']);
   fs.rmSync(dir, { recursive: true });
 });
 
