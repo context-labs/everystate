@@ -128,6 +128,21 @@ pub struct SimOutcome {
     pub summary: bool,
     /// ... and the closing progress line.
     pub final_progress: bool,
+    /// An evaluation failed while a behaviour was generated: TLC evaluates the postconditions after it
+    /// as after a violation, with the behaviour as `CounterExample`.
+    pub failed: bool,
+}
+
+impl SimOutcome {
+    /// The POSTCONDITIONs after a violation or an error that TLC's simulator evaluates them after: the
+    /// code and the message of the first that does not hold. Call it once the result has been reported.
+    pub fn postconditions(&self, model: &Model) -> Option<(u32, String)> {
+        if self.failed {
+            crate::liveness::postconditions_with(model, &self.result)
+        } else {
+            crate::liveness::postconditions_after(model, &self.result)
+        }
+    }
 }
 
 /// The label TLC's simulator prints for the first state of a trace: the initial predicate by name
@@ -193,7 +208,26 @@ impl<'a, 'o> Sim<'a, 'o> {
         // the behaviour that ends in the error counts towards the longest one
         stats.longest = stats.longest.max(result.trace.as_ref().map_or(0, |t| t.len().min(u32::MAX as usize) as u32));
         result.depth = stats.longest;
-        SimOutcome { result, stats, summary, final_progress }
+        SimOutcome { result, stats, summary, final_progress, failed: false }
+    }
+    /// The outcome for an exception of the next-state relation, a constraint or a deferred expression,
+    /// in the last state of `trace`. TLC reports the error of a module's operator (an EvalException) by
+    /// its class and with the statistics, any other without them, and evaluates the postconditions.
+    fn thrown(&self, e: &Fail, trace: &[TraceStep]) -> SimOutcome {
+        let own = matches!(e, Fail::Tla(t) if t.kind == "module" || t.kind == "assert");
+        let mut r = self.error(self.ck.describe_err(e, true), Some(self.compress(trace, None)));
+        if own {
+            r.exception = Some("tlc2.tool.EvalException");
+        }
+        let mut out = self.outcome(r, own, true);
+        out.failed = true;
+        out
+    }
+    /// The outcome for an invariant or an action property that cannot be evaluated.
+    fn unevaluated(&self, r: CheckResult) -> SimOutcome {
+        let mut out = self.outcome(r, true, true);
+        out.failed = true;
+        out
     }
 
     /// The behaviour as TLC reports it: finite stuttering (a step that changes nothing) is left out.
@@ -278,8 +312,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 r.trace = Some(self.compress(trace, partial.as_ref().map(|p| (p, ai))));
                 self.outcome(r, true, true)
             }
-            // TLC reports an exception thrown by the next-state relation without the statistics
-            ref other => self.outcome(self.error(self.ck.describe_err(other, true), Some(self.compress(trace, None))), false, true),
+            ref other => self.thrown(other, trace),
         }
     }
 
@@ -306,7 +339,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 Err(e) => {
                     let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.ck.describe_err(&e, false)), with(self));
                     r.code = Some(2111);
-                    return Err(self.outcome(r, true, true));
+                    return Err(self.unevaluated(r));
                 }
                 Ok(false) => {
                     let mut r = self.result("invariant");
@@ -324,7 +357,8 @@ impl<'a, 'o> Sim<'a, 'o> {
                 Err(e) => {
                     let mut r = self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.ck.describe_err(&e, false)), with(self));
                     r.code = Some(2113);
-                    return Err(self.outcome(r, true, true));
+                    r.exit = Some(13);
+                    return Err(self.unevaluated(r));
                 }
                 Ok(false) => {
                     let mut r = self.result("action-property");
@@ -354,7 +388,8 @@ impl<'a, 'o> Sim<'a, 'o> {
         })();
         deferred_by(false, &mut defer);
         match admissible {
-            Err(e) => Err(self.outcome(self.error(self.ck.describe_err(&e, true), with(self)), false, true)),
+            // (TLC's worker has not taken the step yet: the behaviour ends in the state it is in)
+            Err(e) => Err(self.thrown(&e, trace)),
             Ok(true) => Ok(Some(defer)),
             Ok(false) => Ok(None),
         }
@@ -650,11 +685,6 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     if let Some(r) = sim.ck.check_assumptions() {
         return sim.outcome(sim.fix(r), false, false);
     }
-    if model.inits.is_empty() {
-        // a specification without behaviours: only the assumptions are checked
-        return sim.outcome(sim.result("ok"), true, false);
-    }
-
     // ---- initial states ----
     let inits = match sim.ck.init_states() {
         Ok(v) => v,
@@ -924,7 +954,7 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     let code = crate::cli::exit_of(res);
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
-        crate::liveness::postconditions_after(model, res);
+        out.postconditions(model);
         rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
         return code;
     }
@@ -946,7 +976,9 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
         summary();
     }
     // (TLC's simulator evaluates the postconditions after a violation here, after its statistics)
-    crate::cli::post_violation(rep, model, res);
+    if let Some((code, m)) = out.postconditions(model) {
+        rep.msg(code, 1, &m);
+    }
     if out.final_progress {
         progress_line(rep, &out.stats);
     }

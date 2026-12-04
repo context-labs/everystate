@@ -852,3 +852,117 @@ test('an evaluation error leaves the counts, the depth and the behaviour of TLC'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// What TLC calls the steps of a behaviour (the specifications are those of test/coverage; the lines are
+// TLC's). An expression whose first operand is in parentheses begins at the parenthesis, so an action
+// `(A) /\ B` does. An operator of a LET is a definition like any other: taken apart and named, with its
+// arguments, when they are constants, and one action named after it, where it is applied, when they are not.
+test('the steps of a trace are located and named as in TLC: a leading parenthesis, an operator of a LET', () => {
+  const dir = path.resolve(here, 'coverage');
+  const steps = (out: string) => (out.match(/^State \d+: <.*>$/gm) ?? []).slice(1).map(l => l.replace(/^State \d+: <(.*)>$/, '$1'));
+  const paren = [
+    'A line 5, col 6 to line 5, col 32', 'B line 6, col 6 to line 6, col 32', 'C line 7, col 6 to line 7, col 39', 'D line 8, col 6 to line 8, col 42',
+    'Next line 21, col 30 to line 21, col 39', 'F line 10, col 6 to line 10, col 36', 'G line 11, col 6 to line 12, col 16', 'H line 13, col 9 to line 13, col 35',
+    'H line 14, col 10 to line 14, col 36', 'H line 15, col 9 to line 16, col 32', 'I line 17, col 6 to line 17, col 56', 'J line 18, col 6 to line 18, col 74',
+    'K line 19, col 6 to line 19, col 66',
+  ].map(l => l + ' of module Paren');
+  const letop = [
+    'Op line 15, col 24 to line 15, col 31', 'Op line 15, col 24 to line 15, col 31', 'M line 8, col 18 to line 8, col 42', 'L(1) line 7, col 18 to line 7, col 50',
+    'L(2) line 7, col 18 to line 7, col 50', 'M line 9, col 18 to line 9, col 42', 'K line 12, col 30 to line 12, col 33', 'E(9) line 11, col 27 to line 11, col 55',
+    'E(10) line 11, col 27 to line 11, col 55', 'P(0) line 13, col 21 to line 13, col 50', 'Q line 20, col 21 to line 22, col 29', 'R(13) line 24, col 24 to line 24, col 49',
+  ].map(l => l + ' of module LetOp');
+  for (const [args, env] of [[[], {}], [['-workers', '4'], { EVERYSTATE_PAR_MIN: '1' }], [[], { EVERYSTATE_EVAL: 'tree' }]] as [string[], Record<string, string>][]) {
+    const run = (name: string, ...more: string[]) => spawnSync(bin, [...args, ...more, '-config', name + '.cfg', name + '.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env } });
+    let r = run('Paren');
+    assert.deepEqual([r.status, steps(r.stdout)], [255, paren], r.stdout);
+    r = run('LetOp');
+    assert.deepEqual([r.status, steps(r.stdout)], [12, letop], r.stdout);
+    assert.ok(r.stdout.includes('\n44 states generated, 28 distinct states found, 1 states left on queue.\n'), r.stdout);
+    // (the model has one behaviour, so the simulator's is the same)
+    r = run('Paren', '-simulate', 'num=1', '-seed', '1', '-depth', '20');
+    assert.deepEqual([r.status, steps(r.stdout)], [255, paren], r.stdout);
+  }
+  // -tool and -json name the steps the same way
+  const tool = spawnSync(bin, ['-tool', '-config', 'Paren.cfg', 'Paren.tla'], { cwd: dir, encoding: 'utf8' }).stdout;
+  assert.ok(tool.includes('@!@!@STARTMSG 2217:4 @!@!@\n3: <B line 6, col 6 to line 6, col 32 of module Paren>\n'), tool);
+  const json = JSON.parse(spawnSync(bin, ['-json', '-config', 'LetOp.cfg', 'LetOp.tla'], { cwd: dir, encoding: 'utf8' }).stdout);
+  assert.deepEqual(json.trace.slice(1).map((s: { action: string }) => s.action), letop.map(l => l.split(/[ (]/)[0]));
+});
+
+// TLCGet("config") and TLCGet("revision") have the fields of TLC's records. `install` is where the program
+// is (TLC: its jar); the seed and the fingerprint polynomial are strings, the polynomial that of -fp (TLC's
+// value for -fp 5). The time and the date of the revision are those of the TLC build followed (the
+// reference TLC gives the same two), so a specification that asks for a TLC of some date or later is checked.
+test('TLCGet("config") and TLCGet("revision") have the fields of TLC', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-tlcget-'));
+  fs.writeFileSync(path.join(dir, 'G.tla'), `---- MODULE G ----
+EXTENDS Naturals, TLC
+ASSUME PrintT(<<"config", DOMAIN TLCGet("config"), [TLCGet("config") EXCEPT !.install = "?"]>>)
+ASSUME PrintT(TLCGet("config").install)
+ASSUME PrintT(<<"revision", DOMAIN TLCGet("revision")>>)
+ASSUME PrintT(<<"build", TLCGet("revision").tag, TLCGet("revision").count>>)
+ASSUME PrintT(<<"built", TLCGet("revision").timestamp, TLCGet("revision").date>>)
+VARIABLE x
+Init == x = 0
+Next == x' = x
+====
+`);
+  fs.writeFileSync(path.join(dir, 'G.cfg'), 'INIT Init\nNEXT Next\n');
+  const r = spawnSync(bin, ['-fp', '5', 'G.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout);
+  assert.ok(r.stdout.includes('<< "config",\n   {"install", "mode", "deadlock", "seed", "fingerprint", "worker"},\n   [ install |-> "?",\n     mode |-> "bfs",\n     deadlock |-> TRUE,\n     seed |-> "0",\n     fingerprint |-> "-2515093551313386284",\n     worker |-> 1 ] >>\n'), r.stdout);
+  assert.ok(r.stdout.includes(`\n"${fs.realpathSync(bin)}"\n`), r.stdout);
+  assert.ok(r.stdout.includes('<<"revision", {"tag", "count", "timestamp", "date", "calver"}>>\n<<"build", "development", 0>>\n'), r.stdout);
+  assert.ok(r.stdout.includes('<<"built", 1794003837, "2026-11-06T22:23:57.662Z">>\n'), r.stdout);
+  const sim = spawnSync(bin, ['-simulate', 'num=1', '-depth', '3', '-seed', '1', 'G.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.ok(sim.stdout.includes('{ "install",\n     "mode",\n     "deadlock",\n     "seed",\n     "worker",\n     "traces",\n     "depth",\n     "aril",\n     "sched" },\n'), sim.stdout);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// What specifications do with TLCGet("config").install: start another check with `java -jar install ...`
+// or `java -cp install tlc2.TLC ...`. Where `java` is everystate's stand-in both run the check (the exit
+// values are TLC's, started the same way with its jar).
+test('a check started with java and TLCGet("config").install runs where java is the stand-in', { skip: process.platform === 'win32' }, async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-install-'));
+  fs.symlinkSync(bin, path.join(dir, 'java'));
+  fs.writeFileSync(path.join(dir, 'Child.tla'), "---- MODULE Child ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 3\n====\n");
+  fs.writeFileSync(path.join(dir, 'Child.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  fs.writeFileSync(path.join(dir, 'Par.tla'), `---- MODULE Par ----
+EXTENDS TLC, IOUtils
+I == TLCGet("config").install
+ASSUME PrintT(<<"jar", IOExec(<<"java", "-jar", I, "-noTE", "-config", "Child.cfg", "Child.tla">>).exitValue>>)
+ASSUME PrintT(<<"cp", IOExec(<<"java", "-cp", I, "tlc2.TLC", "-noTE", "-config", "Child.cfg", "Child.tla">>).exitValue>>)
+====
+`);
+  fs.writeFileSync(path.join(dir, 'Par.cfg'), '');
+  const r = spawnSync(bin, ['Par.tla'], { cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH } });
+  assert.equal(r.status, 0, r.stdout);
+  assert.ok(r.stdout.includes('<<"jar", 12>>\n<<"cp", 12>>\n'), r.stdout);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Where TLC says an assumption is: from the parenthesis its first operand is in, and from the bullet of
+// a list, also a list of one item (the lines are TLC's).
+test('an assumption is located as in TLC: a leading parenthesis, the bullet of a list of one item', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-assume-'));
+  for (const [text, at] of [
+    ['  /\\ (1) = (2)', 'line 3, col 3 to line 3, col 14'],
+    ['  \\/ (1) = (2)', 'line 3, col 3 to line 3, col 14'],
+    ['  (1) = (2)', 'line 3, col 3 to line 3, col 11'],
+    ['  /\\ /\\ (1) = 2', 'line 3, col 3 to line 3, col 15'],
+    // (the list ends where its item does, with the parenthesis that closes it)
+    ['  /\\ (1 = 2)', 'line 3, col 3 to line 3, col 12'],
+    ['  /\\ (/\\ 1 = 2)', 'line 3, col 3 to line 3, col 15'],
+    ['  \\/ (1 = 2)', 'line 3, col 3 to line 3, col 12'],
+    ['  /\\ 1 = 2\n  /\\ 2 = 2', 'line 3, col 3 to line 4, col 10'],
+  ]) {
+    fs.writeFileSync(path.join(dir, 'As.tla'), `---- MODULE As ----\nASSUME\n${text}\n====\n`);
+    fs.writeFileSync(path.join(dir, 'As.cfg'), '');
+    const r = spawnSync(bin, ['As.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.ok(r.stdout.includes(`Error: Assumption ${at} of module As is false.\n`), text + '\n' + r.stdout);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});

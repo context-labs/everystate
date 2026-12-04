@@ -302,5 +302,44 @@
       "<MCRepl line 42, col 1 to line 42, col 6 of module Zed>: 1:1",
       "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (4 14 4 45)>: 0:0",
       "<AbcAct line 4, col 1 to line 4, col 6 of module Abc (5 14 5 44)>: 0:0"
+    ] },
+  "Bullet": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module Bullet>: 3:3",
+      "<A line 5, col 1 to line 5, col 1 of module Bullet (5 10 5 24)>: 1:3",
+      "<A line 5, col 1 to line 5, col 1 of module Bullet (6 9 6 28)>: 1:3",
+      "<A line 5, col 1 to line 5, col 1 of module Bullet (7 9 8 22)>: 1:3",
+      "<B line 9, col 1 to line 9, col 1 of module Bullet (9 9 9 30)>: 1:3",
+      "<B line 9, col 1 to line 9, col 1 of module Bullet (10 9 10 25)>: 0:0"
+    ] },
+  "LetOp": { "exit": 12, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module LetOp>: 3:3",
+      "<Op line 5, col 1 to line 5, col 8 of module LetOp (5 16 5 44)>: 3:6",
+      "<Op line 5, col 1 to line 5, col 8 of module LetOp (6 16 6 40)>: 0:2",
+      "<L line 7, col 10 to line 7, col 13 of module LetOp>: 4:8",
+      "<M line 8, col 10 to line 8, col 10 of module LetOp (8 18 8 42)>: 2:4",
+      "<M line 8, col 10 to line 8, col 10 of module LetOp (9 18 9 42)>: 2:4",
+      "<E line 11, col 19 to line 11, col 22 of module LetOp>: 4:8",
+      "<K line 10, col 10 to line 10, col 13 of module LetOp (12 30 12 33)>: 2:4",
+      "<P line 13, col 13 to line 13, col 16 of module LetOp>: 2:7",
+      "<Op line 5, col 1 to line 5, col 8 of module LetOp (15 24 15 31)>: 6:24",
+      "<Q line 20, col 16 to line 20, col 16 of module LetOp>: 1:3",
+      "<R line 24, col 16 to line 24, col 19 of module LetOp>: 1:3"
+    ] },
+  "Paren": { "exit": 255, "lines": [
+      "<Init line 4, col 1 to line 4, col 4 of module Paren>: 3:3",
+      "<A line 5, col 1 to line 5, col 1 of module Paren>: 1:3",
+      "<B line 6, col 1 to line 6, col 1 of module Paren>: 1:3",
+      "<C line 7, col 1 to line 7, col 1 of module Paren>: 1:3",
+      "<D line 8, col 1 to line 8, col 1 of module Paren>: 1:3",
+      "<F line 10, col 1 to line 10, col 1 of module Paren>: 1:3",
+      "<G line 11, col 1 to line 11, col 1 of module Paren>: 1:3",
+      "<H line 13, col 1 to line 13, col 1 of module Paren (13 9 13 35)>: 1:3",
+      "<H line 13, col 1 to line 13, col 1 of module Paren (14 10 14 36)>: 1:3",
+      "<H line 13, col 1 to line 13, col 1 of module Paren (15 9 16 32)>: 1:3",
+      "<I line 17, col 1 to line 17, col 1 of module Paren>: 1:3",
+      "<J line 18, col 1 to line 18, col 1 of module Paren>: 1:3",
+      "<K line 19, col 1 to line 19, col 1 of module Paren>: 1:3",
+      "<L line 20, col 1 to line 20, col 1 of module Paren>: 0:0",
+      "<Next line 21, col 1 to line 21, col 4 of module Paren (21 30 21 39)>: 1:3"
     ] }
 }

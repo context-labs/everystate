@@ -1118,6 +1118,10 @@ const FP_POLYS: [u64; 131] = [
 ];
 /// The index given with `-fp`. TLC draws one at random when there is none; index 0 is what we use.
 pub static FP_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The polynomial of that index, as TLCGet("config").fingerprint has it.
+pub fn fp_poly() -> i64 {
+    FP_POLYS[FP_INDEX.load(std::sync::atomic::Ordering::Relaxed)] as i64
+}
 /// FP64 of one polynomial: the fingerprint of a string of bytes, extended a byte at a time.
 struct Fp64 {
     poly: u64,

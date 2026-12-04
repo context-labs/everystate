@@ -92,8 +92,8 @@ impl InDef {
         let mut whole = w.body == Some((m, e.loc));
         w.body = None;
         for x in &e.wraps {
-            if let Wrap::Bullet(false, line, col) = x {
-                let loc = [*line, *col, e.loc[2], e.loc[3]];
+            if let Wrap::Bullet(false, loc) = x {
+                let loc = *loc;
                 w.held = Some((e as *const Node as usize, loc, m));
                 if whole {
                     w.body = Some((m, loc));
@@ -288,14 +288,13 @@ impl Builder {
         Ok(())
     }
 
-    fn param_str(&self, def: Option<&'static Def>, ctx: &C) -> (String, Vec<(String, Value)>) {
-        let def = match def {
-            Some(d) if !d.params.is_empty() => d,
-            _ => return (String::new(), vec![]),
-        };
+    fn param_str(&self, params: &[Param], ctx: &C) -> (String, Vec<(String, Value)>) {
+        if params.is_empty() {
+            return (String::new(), vec![]);
+        }
         let mut vals = vec![];
         let mut pairs = vec![];
-        for p in &def.params {
+        for p in params {
             let v = self.ev.lookup_value(ctx, p.name, None).and_then(|b| self.ev.unthunk(&b));
             vals.push(v.as_ref().map(fmt).unwrap_or_else(|_| "?".to_string()));
             pairs.push((p.name.to_string(), v.unwrap_or(Value::Undef)));
@@ -303,13 +302,39 @@ impl Builder {
         (format!("({})", vals.join(",")), pairs)
     }
 
-    fn split(&mut self, e: N, ctx: &C, nm: &str, def: Option<&'static Def>, module: &str, within: &InDef) -> R<()> {
+    /// `nm` and `params`: the definition `e` is in, as TLC names an action of it.
+    fn split(&mut self, e: N, ctx: &C, nm: &str, params: &'static [Param], module: &str, within: &InDef) -> R<()> {
         let ev = self.ev;
         let within = &within.through(e, module);
         match &e.e {
-            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, def, module, within),
+            E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, params, module, within),
             E::App { .. } => {
                 let (an, args, r) = app_parts(e).unwrap();
+                // An operator of a LET is a definition to TLC like any other: taken apart when its
+                // arguments are constants, and otherwise an action named after it, where it is applied.
+                // (Not inside what TLC does not take apart.)
+                if let (Res::Local, None, Some(d)) = (r, within.held, ev.let_def(ctx, an)) {
+                    let m = name(module);
+                    let inner = InDef { def: Some((d.name, d.head, m)), body: Some((m, d.body.loc)), held: None };
+                    if args.iter().all(|a| self.lvl(a, ctx) == 0) {
+                        let attempt: R<bool> = (|| {
+                            if let Some((b, c)) = ev.expand_app(e, ctx)? {
+                                self.split(b, &c, &an.to_string(), &d.params, module, &inner)?;
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        })();
+                        match attempt {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(x) if is_tla(&x) => {}
+                            Err(x) => return Err(x),
+                        }
+                    }
+                    let cover = InDef { body: None, ..inner }.cover(e, module);
+                    self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
+                    return Ok(());
+                }
                 if let Res::Def(rd) = r {
                     let d = rd.resolved();
                     if d.builtin.get().is_none() {
@@ -320,7 +345,7 @@ impl Builder {
                                     while let Some(inst) = &orig.inst {
                                         orig = inst.orig;
                                     }
-                                    self.split(b, &c, &an.to_string(), Some(orig), &orig.module.to_string(), &InDef::of(d, within))?;
+                                    self.split(b, &c, &an.to_string(), &orig.params, &orig.module.to_string(), &InDef::of(d, within))?;
                                     return Ok(true);
                                 }
                                 Ok(false)
@@ -348,7 +373,7 @@ impl Builder {
                     })?;
                     if !ctxs.is_empty() {
                         for c in &ctxs {
-                            self.split(body, c, nm, def, module, within)?;
+                            self.split(body, c, nm, params, module, within)?;
                         }
                         return Ok(true);
                     }
@@ -363,38 +388,24 @@ impl Builder {
             }
             E::Op(K::Or, a) => {
                 for d in a {
-                    self.split(d, ctx, nm, def, module, within)?;
+                    self.split(d, ctx, nm, params, module, within)?;
                 }
                 return Ok(());
             }
             _ => {}
         }
-        let (params, param_vals) = self.param_str(def, ctx);
-        // An operator of a LET is a definition to TLC, which names the action after it and takes it
-        // apart when its arguments are constants.
-        // So is the definition a constant operator is replaced by (`Op <- MyOp`).
+        let (params, param_vals) = self.param_str(params, ctx);
+        // The definition a constant operator is replaced by (`Op <- MyOp`) is a definition to TLC.
         let replaced = match app_parts(e) {
             Some((_, args, Res::Decl(dc))) if within.held.is_none() => dc.subst.get().map(|d| (d, args)),
             _ => None,
         };
-        let cover = match app_parts(e).filter(|x| matches!(x.2, Res::Local)).and_then(|(an, args, _)| Some((ev.let_def(ctx, an)?, args))) {
-            _ if replaced.is_some() => {
-                let (d, args) = replaced.unwrap();
-                match d.body.get() {
-                    Some(b) if args.iter().all(|a| self.lvl(a, ctx) == 0) => InDef::of(d, within).cover(b, &d.module.to_string()),
-                    _ => InDef { body: None, ..InDef::of(d, within) }.cover(e, module),
-                }
-            }
-            Some((d, args)) if within.held.is_none() => {
-                let m = name(module);
-                let def = Some((d.name, d.head, m));
-                if args.iter().all(|a| self.lvl(a, ctx) == 0) {
-                    InDef { def, body: Some((m, d.body.loc)), held: None }.cover(&d.body, module)
-                } else {
-                    InDef { def, body: None, held: None }.cover(e, module)
-                }
-            }
-            _ => within.cover(e, module),
+        let cover = match replaced {
+            Some((d, args)) => match d.body.get() {
+                Some(b) if args.iter().all(|a| self.lvl(a, ctx) == 0) => InDef::of(d, within).cover(b, &d.module.to_string()),
+                _ => InDef { body: None, ..InDef::of(d, within) }.cover(e, module),
+            },
+            None => within.cover(e, module),
         };
         self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
         Ok(())
@@ -808,7 +819,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
     if let Some((e, ctx, nm)) = b.next_pred.take() {
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
         let held = b.next_subs.take().map(|(loc, m)| (e as *const Node as usize, loc, m));
-        b.split(e, &ctx, &nm, None, root_name, &InDef { held, ..InDef::default() })?;
+        b.split(e, &ctx, &nm, &[], root_name, &InDef { held, ..InDef::default() })?;
     }
 
     // ---- properties ----

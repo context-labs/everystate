@@ -120,6 +120,12 @@ struct Parser {
     refused: Vec<Rc<str>>,
 }
 
+/// Where an expression that has `e` for its first operand begins: at the parenthesis `e` is in, as in
+/// SANY (TLC locates the action `(A) /\ B` there).
+fn start_of(e: &Node) -> (u32, u32) {
+    e.paren.unwrap_or((e.loc[0], e.loc[1]))
+}
+
 fn is_op(t: &Tok, v: &str) -> bool {
     t.t == T::Op && &*t.v == v
 }
@@ -774,7 +780,7 @@ impl Parser {
             if info.0 > 12 && self.isop("-") {
                 return self.conflict(&t, "-.");
             }
-            let (bl, bc) = (left.loc[0], left.loc[1]);
+            let (bl, bc) = start_of(&left);
             if op == "\\X" {
                 let mut items = vec![left, self.parse_bin(info.1 + 1)?];
                 while self.isop("\\X") {
@@ -787,7 +793,7 @@ impl Parser {
             let right = self.parse_bin(info.1 + 1)?;
             match fixed(op) {
                 Some(f) if f == K::And || f == K::Or => {
-                    if left.is_k(f) && !left.junction && !left.paren && left.wraps.is_empty() {
+                    if left.is_k(f) && !left.junction && left.paren.is_none() && left.wraps.is_empty() {
                         if let E::Op(_, a) = &mut left.e {
                             a.push(right);
                         }
@@ -811,7 +817,7 @@ impl Parser {
                 let arg = self.parse_bin(info.1 + 1)?;
                 // SANY rejects a postfix operator (15-15) on the operand of a prefix operator whose range
                 // reaches it (`[]x'`, `UNCHANGED x'`); the block it names is the postfix operator's
-                if info.1 >= 15 && !arg.paren {
+                if info.1 >= 15 && arg.paren.is_none() {
                     let post: Option<Rc<str>> = match &arg.e {
                         E::Op(K::Prime, _) => Some("'".into()),
                         E::App { name: n, args, .. } if args.len() == 1 && postfix(&n.to_string()) => Some(n.to_string().into()),
@@ -857,7 +863,7 @@ impl Parser {
             if t.t != T::Op {
                 break;
             }
-            let (bl, bc) = (e.loc[0], e.loc[1]);
+            let (bl, bc) = start_of(&e);
             if &*t.v == "[" {
                 self.next()?;
                 self.js.push(-1);
@@ -969,7 +975,7 @@ impl Parser {
         let kind = if bullet == "/\\" { K::And } else { K::Or };
         if items.len() == 1 {
             let mut it = items.pop().unwrap();
-            it.wraps.insert(0, Wrap::Bullet(matches!(kind, K::Or), first.line, first.col));
+            it.wraps.insert(0, Wrap::Bullet(matches!(kind, K::Or), [first.line, first.col, self.last.line, self.last.ec]));
             return Ok(it);
         }
         let mut n = self.mk_t(&first, E::Op(kind, items));
@@ -1068,7 +1074,7 @@ impl Parser {
                 let mut e = self.parse_expr()?;
                 self.js.pop();
                 self.expect_op(")")?;
-                e.paren = true;
+                e.paren = Some((t.line, t.col));
                 return Ok(e);
             }
             "/\\" | "\\/" => return self.parse_junction(&t.v),
@@ -1142,7 +1148,7 @@ impl Parser {
             e = self.parse_primary()?;
         }
         while self.isop(".") || self.isop("[") {
-            let (bl, bc) = (e.loc[0], e.loc[1]);
+            let (bl, bc) = start_of(&e);
             if self.eat_op(".")? {
                 let f = self.next()?;
                 e = self.mk(bl, bc, E::Dot { e: Box::new(e), field: str_id(&f.v) });

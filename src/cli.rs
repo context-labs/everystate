@@ -1150,7 +1150,11 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
                 rep.msg(
                     1000,
                     1,
-                    &format!("TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: {}", m),
+                    &format!(
+                        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a {}\n: {}",
+                        res.exception.unwrap_or("java.lang.RuntimeException"),
+                        m
+                    ),
                 );
             }
         }
@@ -1393,7 +1397,7 @@ fn xml_export(spec: &str, host: &HostRef, libs: &[String], library_paths: &[Stri
 }
 
 /// Emulates the `java` command line of the TLA+ tools, so that scripts which shell out to
-/// `java -cp tla2tools.jar tlc2.TLC ...` can run on everystate unchanged.
+/// `java -cp tla2tools.jar tlc2.TLC ...` or `java -jar tla2tools.jar ...` can run on everystate unchanged.
 pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
     TLC_2_19_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut libs: Vec<String> = vec![];
@@ -1404,7 +1408,10 @@ pub fn run_java_shim(argv: &[String], host: HostRef) -> i32 {
             libs.extend(l.split([':', ';']).filter(|x| !x.is_empty()).map(|x| x.to_string()));
         } else if a == "-Dtlc2.tool.impl.Tool.cdot=true" {
             crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed);
-        } else if a == "-cp" || a == "-classpath" || a == "-jar" {
+        } else if a == "-jar" {
+            // (the jar is tla2tools.jar, whose main class is TLC: what follows it are TLC's arguments)
+            return run_cli(argv.get(i + 2..).unwrap_or(&[]), host, &libs);
+        } else if a == "-cp" || a == "-classpath" {
             i += 1;
         } else if a == "-version" || a == "--version" {
             // what a tool asks before it runs a jar: Java answers -version on stderr, --version on stdout
