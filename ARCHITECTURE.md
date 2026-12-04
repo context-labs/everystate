@@ -163,7 +163,13 @@ constructor not yet enumerated) and `Thunk` (a delayed argument, `eval::Lazy`).
   function constructor, `\A` over an action, the split of `Next`) calls `elems()`, which builds
   `SUBSET S` up to 26 elements in S and no symbolic `kSubset`. A set that TLC refuses is refused in
   TLC's words: a `kSubset` of more than 2^31 - 1 subsets, and more than a million elements kept by a
-  filter of a set that cannot be built (TLC's bound on any set it constructs). Only an assignment goes
+  filter of a set that cannot be built (TLC's bound on any set it constructs). So is a set that TLC
+  cannot count, whose `size()` is an int (`SetV::counted`, which is that method with its errors: an
+  interval, a product, a set of functions or of records of 2^31 elements or more, `SUBSET S` with 31
+  or more elements in S): `compute`, `walked`, a function constructor and the generator ask it before
+  they build or walk such a set, so that the run ends with TLC's overflow error where the memory used
+  to run out. A set of functions, records or tuples too large to build here (`enum_size`, 50 million
+  elements) fails with TLC's "too many elements" text, which TLC gives from a million. Only an assignment goes
   through such a filter without keeping it, as in TLC (`unbuilt_filter`). What can answer without the
   elements of such a filter does not ask for them (`long_pass`): a function over it stays lazy, as over
   a set that cannot be enumerated, a LET does not measure it, and an intersection enumerates its other
@@ -488,8 +494,9 @@ parts of it must stay in step:
   gives by index, so that a set is evaluated once and is not built to take one element of it: an
   interval, a set of functions, a set of records, a product and a set of subsets give the element at
   an index from their components, `SetV::by_index` in value.rs, which must give the element
-  `SetV::compute` puts at that index, since that is the element TLC's index stands for; other sets,
-  and those with 2^31 elements or more, which TLC refuses to count, are built;
+  `SetV::compute` puts at that index, since that is the element TLC's index stands for; other sets
+  are built, and one of 2^31 elements or more ends the run with the error of TLC, which counts a set
+  before it draws from it, `SetV::counted`;
   a random prime stride over disjuncts, and in simulate.rs over the actions), and an infix chain `a \/ b \/ c`, which the parser keeps
   as one node, is taken as `(a \/ b) \/ c`. This is not cosmetic: none of these orders is a uniformly
   random one, and a statistic over generated behaviours moves by a percent or more with another scheme
@@ -553,7 +560,12 @@ come out of what it does after the error, and `Checker` does the same (TLC: `Wor
 
 - **Kinds of error** (`TlaError.kind`). `"module"`: raised by an operator of a standard or community
   module (TLC's `EvalException`; `stdlib::fail`, `community::fail`), printed as it is. `"assert"`:
-  `Assert`. `"stack"` and `"deep"`: where TLC's stack overflows. Anything else (`"eval"`) is TLC's
+  `Assert`. `"stack"` and `"deep"`: where TLC's stack overflows. `"count"`, `"count-coded"` and
+  `"count-bound"`: a set TLC cannot count or will not build (`intern::count_err` and the two beside
+  it). They are general errors; the kinds are apart because TLC's simulator prints the one with an
+  error code (`SUBSET S`, a set of records) as it is, because the bound is another exception class
+  (`intern::exception_of`), and because `Cardinality` and `RandomElement` wrap them in the text of a
+  failed Java method. Anything else (`"eval"`) is TLC's
   general error, printed inside "TLC threw an unexpected exception". An arithmetic operator given
   something that is not a number is general, as in TLC, whose typed Java method cannot be called.
   So is every failure of a Java method that is not the module's own error (`TLCGet` of an unknown

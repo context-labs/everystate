@@ -621,9 +621,18 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
             }
             return fail(format!("Attempted to compute the cardinality of the infinite set {}", fmt_set(s)));
         }
-        let n = s.size()?;
+        // What TLC cannot count, or cannot keep to count it, is the error of its Java method, in the
+        // words of the set that refuses (`SetV::counted`)
+        let java = |why: &str| fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", why));
+        let n = match s.size() {
+            Err(e) if count_msg(&e).is_some() => return java(count_msg(&e).unwrap()),
+            n => n?,
+        };
         if n > 2147483647 {
-            return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+            return match s.counted() {
+                Err(e) if count_msg(&e).is_some() => java(count_msg(&e).unwrap()),
+                _ => java(&format!("Overflow when computing the number of elements in:\n{}", fmt_set(s))),
+            };
         }
         Ok(Value::Int(n))
     });
@@ -775,7 +784,21 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         // TLC builds the set, and refuses one whose elements it cannot count in 31 bits
         let refused = |what: String| fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.Value tlc2.module.TLC.RandomElement(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", what));
         match &x.k {
-            SetK::Subset(b) if b.enumerable() && b.size()? > 30 => return refused(format!("Overflow when computing the number of elements in:\n{}", fmt_set(x))),
+            SetK::Interval(lo, hi) => {
+                if let Some(why) = x.counted().err().as_deref().and_then(count_msg) {
+                    return refused(why.to_string());
+                }
+                // (TLC takes the integer at the position drawn, IntervalValue.randomElement: the same
+                // draw and the same element as below, without the 2^31 - 1 integers in memory)
+                if hi >= lo {
+                    let n = (hi - lo + 1) as u64;
+                    return Ok(Value::Int(lo + ((ev.random() * n as f64) as u64).min(n - 1) as i64));
+                }
+            }
+            SetK::Subset(b) if b.enumerable() => match x.counted() {
+                Err(e) if count_msg(&e).is_some() => return refused(count_msg(&e).unwrap().to_string()),
+                n => drop(n?),
+            },
             SetK::KSubset(k, b) if *k > 0 && b.enumerable() && x.size()? > i32::MAX as i64 => return refused(format!("k={} and n={}", k, b.size()?)),
             _ => {}
         }
@@ -812,7 +835,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         match ev.unthunk(&a[1]) {
             Ok(_) => Ok(Value::Bool(false)),
             Err(e) => match &*e {
-                Fail::Tla(t) if matches!(t.kind, "eval" | "deep" | "module" | "assert") => {
+                Fail::Tla(t) if matches!(t.kind, "eval" | "count" | "count-coded" | "count-bound" | "deep" | "module" | "assert") => {
                     if let Value::Str(s) = &expected {
                         if *string(*s) == t.msg {
                             return Ok(Value::Bool(true));

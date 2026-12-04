@@ -206,7 +206,37 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   variable). Such a function can be applied.
 - TLC's bound on a set it constructs (`-maxSetSize`, one million elements) is applied only to what a
   filter keeps of a set that cannot be built (`SUBSET S` with more than 26 elements in S, a large
-  `kSubset`); other sets may be larger than TLC allows.
+  `kSubset`), and to a set of functions, records or tuples of more than 50 million elements; other
+  sets may be larger than TLC allows.
+- Sets of 2^31 elements or more, which TLC cannot count, end a run with TLC's error (its text, its
+  exception class, its exit status; under `-generate` its whole output). What still differs, of 270
+  small models (27 uses of 10 such sets) compared with TLC:
+  - `SUBSET S` with 27 to 30 elements in S, where something needs every subset at once: "Attempted to
+    enumerate SUBSET of a set with 27 elements; this is too large." where TLC runs out of Java heap
+    (with 1 GB; with enough memory it would go on).
+  - TLC keeps a function `[x \in S |-> e]` and a `UNION` unevaluated until the state is fingerprinted,
+    so it has counted the successor when the error comes: 2 states generated where everystate says 1
+    (16 models). Under `-simulate` and `-generate`, which do not fingerprint, TLC goes on with such a
+    value and everystate stops.
+  - Where TLC answers without counting the set, or walks it, everystate stops with the overflow error:
+    `S \cap {}`, `S \subseteq {}`, `RandomElement` of a set of functions, records or tuples, a filter
+    `{x \in S : P}` of such a set or of an interval that is then enumerated, and `{e : x \in SUBSET S}`
+    with 31 or more elements in S (TLC: "too many elements" after a million).
+  - Where everystate answers and TLC stops: `\A` and `\E` over `0..2147483647` (walked here; TLC:
+    "Size of interval value exceeds the maximum representable size"), such an interval as the value
+    of a variable or compared with itself, and printing `[1..2 -> SUBSET (1..31)]`.
+  - `x' \in {y \in SUBSET (1..31) : P}` under `-generate` is the overflow error; TLC filters the 2^31
+    subsets one by one. A `\E` over such a set at the top of the next-state relation is an error at
+    the first step; TLC makes an action of every subset first and does not finish.
+  - Errors of `Cardinality` and `RandomElement` under `-simulate` are printed inside "TLC threw an
+    unexpected exception"; TLC prints them without it.
+  - Where TLC fails and everystate may run out of memory: a set of 1 to 50 million functions, records
+    or tuples that is built (`\E y \in [1..25 -> {0, 1}] : P` inside an expression; TLC: "too many
+    elements"), and an interval of up to 2^31 - 1 integers that is built (`(1..2147483647) = {}`: 32 GB;
+    TLC runs out of Java heap).
+  - `x' \in [{} -> 0..2147483647]` under `-generate` gives the one function; TLC fails on the range.
+  - A model with more states than fit in memory (`x' \in SUBSET (1..28)` in exhaustive checking) still
+    ends when the memory does: TLC writes its states to disk and goes on.
 - Community modules. Every operator that TLC computes with a Java override is computed natively, except
   `SVG!NodesOfDirectedMultiGraph`, which is an error: TLC lays the graph out with a library.
   - `GraphViz!DotDiGraph` names a node by TLC's fingerprint of its value, which depends on a polynomial

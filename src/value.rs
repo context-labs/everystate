@@ -326,6 +326,79 @@ impl SetV {
             _ => self.elems()?.len() as i64,
         })
     }
+    /// The number of elements as TLC's `size()` counts them, in 31 bits and without building the set,
+    /// or its error for a set it cannot count: an interval, a set of subsets, of functions, of
+    /// records and a product each have their own words (two of them under an error code:
+    /// `count_coded_err`). Any other set is counted as `size` counts it.
+    pub fn counted(&self) -> R<i64> {
+        let over = |coded: bool, sep: &str| {
+            let msg = format!("Overflow when computing the number of elements in{}{}", sep, crate::pprint::ppr(&fmt_set(self)));
+            if coded {
+                count_coded_err(msg)
+            } else {
+                count_err(msg)
+            }
+        };
+        // (TLC's isEmpty: of these sets it asks the components)
+        fn none(s: &SetV) -> R<bool> {
+            Ok(match &s.k {
+                SetK::Interval(lo, hi) => hi < lo,
+                SetK::Subset(_) => false,
+                SetK::FcnSet(d, r) => !none(d)? && none(r)?,
+                SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+                    for x in ss {
+                        if none(x)? {
+                            return Ok(true);
+                        }
+                    }
+                    false
+                }
+                _ => s.size()? == 0,
+            })
+        }
+        let max = i32::MAX as i64;
+        match &self.k {
+            SetK::Interval(lo, hi) if hi - lo >= max => count_err(format!("Size of interval value exceeds the maximum representable size (32bits): {}..{}.", lo, hi)),
+            SetK::Subset(b) => match b.counted()? {
+                n if n >= 31 => over(true, ":\n"),
+                n => Ok(1 << n),
+            },
+            SetK::FcnSet(d, r) => {
+                if none(d)? {
+                    return Ok(1);
+                }
+                if none(r)? {
+                    return Ok(0);
+                }
+                let rs = r.counted()?;
+                if rs == 1 {
+                    return Ok(1);
+                }
+                let mut n: i64 = 1;
+                for _ in 0..d.counted()? {
+                    n *= rs;
+                    if n > max {
+                        return over(false, ":\n");
+                    }
+                }
+                Ok(n)
+            }
+            SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+                if none(self)? {
+                    return Ok(0);
+                }
+                let mut n: i64 = 1;
+                for x in ss {
+                    n *= x.counted()?;
+                    if n > max {
+                        return if matches!(self.k, SetK::Cross(_)) { over(false, " ") } else { over(true, ":\n") };
+                    }
+                }
+                Ok(n)
+            }
+            _ => self.size(),
+        }
+    }
     fn is_derived(&self) -> bool {
         matches!(self.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_))
     }
@@ -508,7 +581,11 @@ impl SetV {
     pub fn walked(&self) -> R<Option<(&[Value], Option<usize>)>> {
         if self.cache.get().is_none() {
             match &self.k {
-                SetK::Subset(b) if b.enumerable() && b.size()? > KEPT_BASE => return Ok(Some((b.elems()?, None))),
+                SetK::Subset(b) if b.enumerable() && b.size()? > KEPT_BASE => {
+                    // (TLC counts the base before it goes through its subsets)
+                    b.counted()?;
+                    return Ok(Some((b.elems()?, None)));
+                }
                 SetK::KSubset(k, b) if *k > 0 && b.enumerable() => {
                     // TLC counts the subsets in 63 bits and enumerates at most 2^31 - 1 of them
                     // (SubsetValue.numberOfKElements, KElementEnumerator); these are its words
@@ -651,10 +728,12 @@ impl SetV {
 
     /// The number of elements `compute` is about to build for this set of functions, set of records or
     /// product (`what`), from the sizes of its components and before any of them is enumerated; None
-    /// when a component has no size (enumerating it then reports that). More than 50 million is an error.
-    fn enum_size(&self, what: &str) -> R<Option<usize>> {
+    /// when a component has no size (enumerating it then reports that). More than 50 million is an
+    /// error, in the words TLC has from a million on (it builds these sets element by element, and
+    /// TLCGlobals.setBound is the most it keeps: ValueVec.addElement).
+    fn enum_size(&self) -> R<Option<usize>> {
         match self.size() {
-            Ok(n) if n > 50_000_000 => eval_err(format!("Attempted to enumerate {} with {} elements; this is too large.", what, if n == i64::MAX { "more than 9e18".to_string() } else { n.to_string() })),
+            Ok(n) if n > 50_000_000 => bound_err(),
             Ok(n) => Ok(Some(n as usize)),
             Err(_) => Ok(None),
         }
@@ -663,8 +742,17 @@ impl SetV {
     fn compute(&self) -> R<Vec<Value>> {
         match &self.k {
             SetK::Enum(_) => unreachable!(),
-            SetK::Interval(lo, hi) => Ok((*lo..=*hi).map(Value::Int).collect()),
+            SetK::Interval(lo, hi) => {
+                // (2^31 integers or more: TLC's error, where the vector would be 32 GB)
+                self.counted()?;
+                Ok((*lo..=*hi).map(Value::Int).collect())
+            }
             SetK::Subset(base) => {
+                // TLC counts the subsets before it builds them (SubsetValue.toSetEnum), and does
+                // not count those of 31 elements or more
+                if base.enumerable() {
+                    self.counted()?;
+                }
                 let b = base.elems()?;
                 let n = b.len();
                 if n > BUILT_BASE {
@@ -676,8 +764,12 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
-                self.enum_size("a set of functions")?;
+                self.enum_size()?;
                 let d = dom.elems()?;
+                if d.is_empty() && rng.enumerable() {
+                    // (the one function with no argument, whatever the range, which may be too large to build)
+                    return Ok(vec![dom.fcn_shape()?.make(vec![])]);
+                }
                 let r = rng.elems()?;
                 let n = d.len();
                 if r.is_empty() {
@@ -706,7 +798,7 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::RecSet(names, sets) => {
-                let total = self.enum_size("a set of records")?;
+                let total = self.enum_size()?;
                 if total == Some(0) {
                     return Ok(vec![]);
                 }
@@ -739,7 +831,7 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::Cross(sets) => {
-                let total = self.enum_size("a Cartesian product")?;
+                let total = self.enum_size()?;
                 if total == Some(0) {
                     return Ok(vec![]);
                 }

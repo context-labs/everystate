@@ -580,3 +580,37 @@ test('a specification without behaviours has no initial state to simulate from',
   assert.ok(r.out.includes('\n"assumed"\nComputed 0 initial states...\nError: There is no state satisfying the initial state predicate.\nFinished in'), r.out);
   assert.equal(run(['NoBehaviour']).code, 0);
 });
+
+// A set that TLC cannot count (2^31 elements or more: its size() is an int) cannot be drawn from by its
+// generator: the run ends with TLC's error and status 255, where every element used to be made. TLC's
+// simulator prints an error that has a code as it is and any other as an unexpected exception, and
+// neither with the summary lines. (The outputs are TLC's, whole.)
+test('-generate: a set of 2^31 elements or more ends the run with the error of TLC', () => {
+  const UNEXPECTED = 'TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a java.lang.RuntimeException\n: ';
+  for (const [i, set, error] of [
+    [0, "x' \\in SUBSET (1..31)", 'Overflow when computing the number of elements in:\nSUBSET (1..31)'],
+    [1, "x' \\in SUBSET (1..40)", 'Overflow when computing the number of elements in:\nSUBSET (1..40)'],
+    [2, "x' \\subseteq [1..5 -> 1..3]", 'Overflow when computing the number of elements in:\nSUBSET { <<1, 1, 1, 1, 1>>,\n   <<1, 1, 1, 1, 2>>,'],
+    [3, "x' \\in [a: 1..70000, b: 1..70000]", 'Overflow when computing the number of elements in:\n[a: 1..70000, b: 1..70000]\n'],
+    [4, "x' \\in [1..31 -> {0, 1}]", UNEXPECTED + 'Overflow when computing the number of elements in:\n[1..31 -> {0, 1}]\n'],
+    [5, "x' \\in (1..70000) \\X (1..70000)", UNEXPECTED + 'Overflow when computing the number of elements in (1..70000 \\X 1..70000)\n'],
+    [6, "x' \\in 0..2147483647", UNEXPECTED + 'Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.\n'],
+  ] as [number, string, string][]) {
+    const name = 'GenHuge' + i;
+    spec(name, `EXTENDS Naturals\nVARIABLE x\nInit == x = {}\nNext == ${set}`, 'INIT Init\nNEXT Next', '');
+    const r = run(['-generate', 'num=3', '-depth', '3', '-seed', '1', name]);
+    assert.equal(r.code, 255, r.out);
+    assert.ok(r.out.includes('\nFinished computing initial states: 1 distinct state generated at '), r.out);
+    assert.ok(r.out.includes('.\nError: ' + error), r.out);
+    assert.ok(r.out.includes(`\nError: The behavior up to this point is:\nState 1: <Init line 4, col 9 to line 4, col 14 of module ${name}>\nx = {}\n\nProgress: 1 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)\nFinished in `), r.out);
+    assert.ok(!r.out.includes('The number of states generated'), r.out);
+  }
+  // sets that TLC can count are drawn from as before
+  for (const [i, set] of [[8, "x' \\in 1..2147483647"], [9, "x' \\in [1..30 -> {0, 1}]"], [10, "x' \\in (1..40000) \\X (1..40000)"]] as [number, string][]) {
+    const name = 'GenHuge' + i;
+    spec(name, `EXTENDS Naturals\nVARIABLE x\nInit == x = {}\nNext == ${set}`, 'INIT Init\nNEXT Next', '');
+    const r = run(['-generate', 'num=3', '-depth', '3', '-seed', '1', name]);
+    assert.equal(r.code, 0, r.out);
+    assert.ok(r.out.includes('\nProgress: 10 states checked, 3 traces generated (trace length: mean=3, var(x)=0, sd=0)\nThe number of states generated: 10\n'), r.out);
+  }
+});

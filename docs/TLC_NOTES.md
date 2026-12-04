@@ -192,6 +192,17 @@ Error messages (exact; `ppr` = `Values.ppr(x.toString())`, see 3.4):
   (counted before duplicates are removed) and `SetPredValue.toSetEnum` (:294-310), hence a quantifier
   or CHOOSE over `{x \in S : P}` (2.1), but neither `x \in {x \in S : P}` as an assignment, which filters
   `S` as it goes (:350-408), nor `SubsetValue.toSetEnum`, which allocates the vector whole.
+- `size()` is an int, and a set whose count does not fit is an error wherever TLC counts it, which is
+  before it enumerates in most places (`toSetEnum`, `elements(Ordering.RANDOMIZED)` of the generator,
+  `Cardinality`, the fingerprint of a state): `SubsetValue.size` for 31 or more elements in S and
+  `SetOfRcdsValue.size` by `Assert.fail(EC.TLC_MODULE_OVERFLOW, ...)` ("Overflow when computing the
+  number of elements in:" and the set on the next line), `SetOfFcnsValue.size` with the same text but
+  no code, `SetOfTuplesValue.size` with " in (A \X B)" on the same line, `IntervalValue.size` with
+  "Size of interval value exceeds the maximum representable size (32bits): lo..hi.". In exhaustive
+  checking all are unexpected exceptions (java.lang.RuntimeException, exit status 75). The simulator
+  (tlc2/tool/Simulator.java) prints a TLCRuntimeException that has a code as "Error: " and the text,
+  and one without as an unexpected exception, both followed by the behaviour and the Progress line and
+  neither by the summary; exit status 255. The million bound above is `util.WrongInvocationException`.
 - `RandomElement` (tlc2/module/TLC.java:381-437) builds every set that is not a set of functions,
   records or tuples or an interval (`toSetEnum`), so of `SUBSET S` it needs 2^|S| subsets in memory, and
   refuses 31 or more elements in S (`SubsetValue.size`, V/SubsetValue.java:184-197: "Overflow when

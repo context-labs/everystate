@@ -1044,3 +1044,49 @@ test('an assumption is located as in TLC: a leading parenthesis, the bullet of a
   }
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// A set that TLC cannot count (its size() is an int: 2^31 elements or more) or will not build (a set of
+// functions, records or tuples of more than a million elements, built element by element) ends the
+// search with TLC's error, status 75 and the counts TLC has by then; the sets used to be built, or
+// refused with a text of our own. (The messages, exception classes and counts are those of Java TLC
+// 2026.11.06 for these modules; its "nested expressions" and "unable to fingerprint" sections are not printed.)
+test('sets that TLC cannot count or will not build: its error, exception class and counts', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-huge-'));
+  const RT = 'java.lang.RuntimeException', WI = 'util.WrongInvocationException';
+  const INT = 'Size of interval value exceeds the maximum representable size (32bits): 0..2147483647.';
+  const MANY = 'Attempted to construct a set with too many elements (>1000000).';
+  const OVER = 'Overflow when computing the number of elements in';
+  const java = (type: string, method: string) => `Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.${type} tlc2.module.${method}(tlc2.value.impl.Value),\nbut it produced the following error:\n`;
+  for (const [next, cls, error] of [
+    ["x' = IF (0..2147483647) = {} THEN 1 ELSE 2", RT, INT],
+    ["x' = {<<y>> : y \\in 0..2147483647}", RT, INT],
+    ["x' = IF SUBSET (1..31) = {} THEN 1 ELSE 2", RT, OVER + ':\nSUBSET (1..31)'],
+    ["x' = IF SUBSET [a: 1..70000, b: 1..70000] = {} THEN 1 ELSE 2", RT, OVER + ':\n[a: 1..70000, b: 1..70000]'],
+    ["x = 0 /\\ \\E y \\in SUBSET ((1..70000) \\X (1..70000)) : x' = 1", RT, OVER + ' (1..70000 \\X 1..70000)'],
+    ["x' = CHOOSE y \\in [1..31 -> {0, 1}] : y = y", WI, MANY],
+    ["x' = IF \\A y \\in [a: 1..70000, b: 1..70000] : y = y THEN 1 ELSE 2", WI, MANY],
+    ["x' = IF [1..2 -> SUBSET (1..31)] = {} THEN 1 ELSE 2", WI, MANY],
+    ["x' = Cardinality(0..2147483647)", RT, java('IntValue', 'FiniteSets.Cardinality') + INT],
+    ["x' = Cardinality((SUBSET (1..31)) \\cup {})", RT, java('IntValue', 'FiniteSets.Cardinality') + OVER + ':\nSUBSET (1..31)'],
+    ["x' = Cardinality((1..70000) \\X (1..70000))", RT, java('IntValue', 'FiniteSets.Cardinality') + OVER + ' (1..70000 \\X 1..70000)'],
+    ["x' = Cardinality([1..31 -> {0, 1}] \\ {})", RT, java('IntValue', 'FiniteSets.Cardinality') + MANY],
+    ["x' = RandomElement(0..2147483647)", RT, java('Value', 'TLC.RandomElement') + INT],
+  ]) {
+    fs.writeFileSync(path.join(dir, 'Huge.tla'), `---- MODULE Huge ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == ${next}\n====\n`);
+    fs.writeFileSync(path.join(dir, 'Huge.cfg'), 'INIT Init\nNEXT Next\n');
+    for (const args of [[], ['-workers', '2']]) {
+      const r = spawnSync(bin, [...args, 'Huge.tla'], { cwd: dir, encoding: 'utf8' });
+      assert.equal(r.status, 75, next + '\n' + r.stdout);
+      assert.ok(r.stdout.includes(`\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a ${cls}\n: ${error}\n`), next + '\n' + r.stdout);
+      assert.ok(r.stdout.includes('\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n'), next + '\n' + r.stdout);
+      assert.ok(r.stdout.includes('\n1 states generated, 1 distinct states found, 0 states left on queue.\n'), next + '\n' + r.stdout);
+    }
+  }
+  // an interval that TLC can count is drawn from by position, as in TLC, and not built (32 GB)
+  fs.writeFileSync(path.join(dir, 'Huge.tla'), `---- MODULE Huge ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = IF RandomElement(1..2147483647) > 0 THEN 1 ELSE 2\n====\n`);
+  const r = spawnSync(bin, ['Huge.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout);
+  assert.ok(r.stdout.includes('\n3 states generated, 2 distinct states found, 0 states left on queue.\n'), r.stdout);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
