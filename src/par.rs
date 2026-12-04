@@ -86,43 +86,106 @@ impl Batch {
 pub struct Dict {
     shards: Box<[std::sync::Mutex<DictShard>]>,
 }
+/// The encodings lie one after the other in blocks, not in an allocation each: they are kept to the
+/// end, and among the allocations of the thread that sent them they would keep in use the pages that
+/// the values it lets go leave (`Nums::end_level`).
 #[derive(Default)]
 struct DictShard {
-    by_bytes: HashMap<Arc<[u8]>, u32, FxBuild>,
-    bytes: Vec<Arc<[u8]>>,
+    blocks: Vec<Vec<u8>>,
+    /// by index: the block and the place in it of the encoding (which starts with its length)
+    at: Vec<(u32, u32)>,
+    /// open addressing over the indices: 32 bits of the hash and the index + 1 (0: empty)
+    slots: Vec<(u32, u32)>,
 }
 const DICT_SHARDS: u32 = 64;
+/// the size of the first block of a shard; each block is twice the one before, up to `DICT_BLOCK_MAX`
+const DICT_BLOCK: usize = 1 << 10;
+const DICT_BLOCK_MAX: usize = 1 << 18;
+impl DictShard {
+    fn get(&self, i: usize) -> &[u8] {
+        let (k, o) = self.at[i];
+        let b = &self.blocks[k as usize][o as usize..];
+        let mut pos = 0;
+        let len = get_u(b, &mut pos) as usize;
+        &b[..pos + len]
+    }
+    /// Where the encoding `b`, whose hash is `h`, is: its index, or else the slot for it.
+    fn find(&self, b: &[u8], h: u32) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut j = h as usize & mask;
+        loop {
+            let (g, x) = self.slots[j];
+            if x == 0 {
+                return Err(j);
+            }
+            if g == h && self.get(x as usize - 1) == b {
+                return Ok(x as usize - 1);
+            }
+            j = (j + 1) & mask;
+        }
+    }
+    /// The index of the encoding `b`, whose hash is `h`, which is added if it is not here.
+    fn index(&mut self, b: &[u8], h: u32) -> usize {
+        if self.at.len() * 2 >= self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let old = std::mem::replace(&mut self.slots, vec![(0, 0); cap]);
+            for e in old.into_iter().filter(|e| e.1 != 0) {
+                let mut j = e.0 as usize & (cap - 1);
+                while self.slots[j].1 != 0 {
+                    j = (j + 1) & (cap - 1);
+                }
+                self.slots[j] = e;
+            }
+        }
+        let j = match self.find(b, h) {
+            Ok(i) => return i,
+            Err(j) => j,
+        };
+        if self.blocks.last().is_none_or(|l| l.capacity() - l.len() < b.len()) {
+            let cap = (DICT_BLOCK << self.blocks.len().min(16)).min(DICT_BLOCK_MAX).max(b.len());
+            self.blocks.push(Vec::with_capacity(cap));
+        }
+        let k = self.blocks.len() - 1;
+        let i = self.at.len();
+        self.at.push((k as u32, self.blocks[k].len() as u32));
+        self.blocks[k].extend_from_slice(b);
+        self.slots[j] = (h, i as u32 + 1);
+        i
+    }
+}
 impl Dict {
     fn new() -> Dict {
         Dict { shards: (0..DICT_SHARDS).map(|_| Default::default()).collect() }
+    }
+    /// The number of the value encoded as `b` (`ser_var`), if it has one.
+    fn known(&self, b: &[u8]) -> Option<u32> {
+        let mut h = Fx(0);
+        h.write(b);
+        let h = h.finish();
+        let k = (h >> 40) as u32 % DICT_SHARDS;
+        let sh = self.shards[k as usize].lock().unwrap();
+        if sh.slots.is_empty() {
+            return None;
+        }
+        let i = sh.find(b, h as u32).ok()? as u32;
+        Some(i * DICT_SHARDS + k)
     }
     /// The number of the value encoded as `b` (`ser_var`).
     fn number(&self, b: &[u8]) -> u32 {
         let mut h = Fx(0);
         h.write(b);
-        let k = (h.finish() >> 40) as u32 % DICT_SHARDS;
-        let mut sh = self.shards[k as usize].lock().unwrap();
-        if let Some(&x) = sh.by_bytes.get(b) {
-            return x;
-        }
-        let i = sh.bytes.len() as u32;
+        let h = h.finish();
+        let k = (h >> 40) as u32 % DICT_SHARDS;
+        let i = self.shards[k as usize].lock().unwrap().index(b, h as u32) as u32;
         assert!(i < 1 << 24, "parallel search: more than 2^30 distinct values of variables");
-        let x = i * DICT_SHARDS + k;
-        let a: Arc<[u8]> = b.into();
-        sh.bytes.push(a.clone());
-        sh.by_bytes.insert(a, x);
-        x
-    }
-    /// The encoding of the value numbered `x`.
-    fn bytes(&self, x: u32) -> Arc<[u8]> {
-        self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().bytes[(x / DICT_SHARDS) as usize].clone()
+        i * DICT_SHARDS + k
     }
     /// Appends the encoding of the value numbered `x` (`ser_var`).
     fn encode(&self, x: u32, out: &mut Vec<u8>) {
         if crate::hashcons::is_immediate(x) {
             ser_var(&crate::hashcons::value(x), out, &mut vec![]);
         } else {
-            out.extend_from_slice(&self.bytes(x));
+            out.extend_from_slice(self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().get((x / DICT_SHARDS) as usize));
         }
     }
     /// The value numbered `x`.
@@ -130,10 +193,11 @@ impl Dict {
         if crate::hashcons::is_immediate(x) {
             return crate::hashcons::value(x);
         }
-        let b = self.bytes(x);
+        let sh = self.shards[(x % DICT_SHARDS) as usize].lock().unwrap();
+        let b = sh.get((x / DICT_SHARDS) as usize);
         let mut pos = 0;
-        let _len = get_u(&b, &mut pos);
-        de.value(&b, &mut pos)
+        let _len = get_u(b, &mut pos);
+        de.value(b, &mut pos)
     }
 }
 /// The candidates of `out` from `mark` on that were written as encodings (`ser_state`), as numbers.
@@ -165,8 +229,89 @@ struct Nums {
     ids: Vec<Vec<u32>>,
     /// by id: the number + 1 (0: not met)
     nums: Vec<u32>,
+    /// by id: the level (`level`) in which the value last came or went by its number
+    met: Vec<u32>,
+    /// the numbered levels of this thread so far
+    level: u32,
+    /// the ids met in the level before this one and in this one, each once
+    before: Vec<crate::hashcons::Id>,
+    now: Vec<crate::hashcons::Id>,
+    /// how many values the table of `hashcons` had at the start of the level before this one and of
+    /// this one
+    had: (usize, usize),
+    /// how many values were let go at the end of the level before this one, and how many the table
+    /// had built again by then (`hashcons::revived`)
+    let_go: u64,
+    revived: u64,
+    /// the levels at whose end nothing is let go: those still to come, and how many it was last
+    pause: u32,
+    wait: u32,
 }
 impl Nums {
+    /// The value with id `id` came or went by its number in this level.
+    #[inline]
+    fn meet(&mut self, id: crate::hashcons::Id) {
+        let m = &mut self.met[id as usize];
+        if *m != self.level {
+            *m = self.level;
+            self.now.push(id);
+        }
+    }
+    /// The end of a numbered level. The values that were met in the level before it and not in this
+    /// one are let go: the table of `hashcons` keeps their ids and builds them again from `dict` (the
+    /// one of every level of this thread) if they are asked for. Most are values of states of an
+    /// earlier level that no later state has (a set that only grows), and every worker would keep its
+    /// own copy of them to the end.
+    ///
+    /// A value that comes back costs a decoding. When a quarter of what one level let go was built
+    /// again in the next (a variable that goes back and forth between few values), nothing is let go
+    /// for a while, twice as long each time.
+    fn end_level(&mut self, dict: &Arc<Dict>, tmp: &mut Vec<u8>, out: &mut Vec<u8>) {
+        if self.level == 0 {
+            let (dict, mut de) = (dict.clone(), De::default());
+            crate::hashcons::set_source(Box::new(move |x| dict.value(&mut de, x)));
+        }
+        let revived = crate::hashcons::revived();
+        if (revived - self.revived) * 4 > self.let_go {
+            self.wait = (self.wait * 2).clamp(1, 1 << 16);
+            self.pause = self.wait;
+        } else if self.let_go > 0 {
+            self.wait = 0;
+        }
+        self.revived = revived;
+        self.let_go = 0;
+        let len = crate::hashcons::len() + 1;
+        if self.pause > 0 {
+            self.pause -= 1;
+        } else {
+            for &id in &self.before {
+                if self.met[id as usize] != self.level {
+                    self.let_go += crate::hashcons::release(id, self.nums[id as usize] - 1) as u64;
+                }
+            }
+            // The values interned in the level before this one that have no number here and that
+            // nothing holds: mostly those of successors that were not new (interned to ask a memo
+            // about them). Such a value is the value of a variable in a state some thread found, so
+            // it has a number; one that has none (a part of a value, a key of the step cache) stays.
+            for id in self.had.0 as u32..self.had.1 as u32 {
+                if self.nums.get(id as usize).is_some_and(|&x| x != 0) || !crate::hashcons::alone(id) {
+                    continue;
+                }
+                out.clear();
+                if !ser_var(&crate::hashcons::value(id), out, tmp) {
+                    continue;
+                }
+                if let Some(x) = dict.known(out) {
+                    self.note(x, id);
+                    self.let_go += crate::hashcons::release(id, x) as u64;
+                }
+            }
+        }
+        self.had = (self.had.1.max(1), len);
+        self.before.clear();
+        std::mem::swap(&mut self.before, &mut self.now);
+        self.level += 1;
+    }
     fn note(&mut self, x: u32, id: crate::hashcons::Id) {
         let (k, i) = ((x % DICT_SHARDS) as usize, (x / DICT_SHARDS) as usize);
         if self.ids.len() <= k {
@@ -179,8 +324,11 @@ impl Nums {
         let j = id as usize;
         if self.nums.len() <= j {
             self.nums.resize(j + 1, 0);
+            // (no level has this number: met in none)
+            self.met.resize(j + 1, u32::MAX);
         }
         self.nums[j] = x + 1;
+        self.meet(id);
     }
     /// The id of the value numbered `x` on this thread (interning it); None when it cannot be interned.
     #[inline]
@@ -191,6 +339,7 @@ impl Nums {
         let (k, i) = ((x % DICT_SHARDS) as usize, (x / DICT_SHARDS) as usize);
         if let Some(&y) = self.ids.get(k).and_then(|v| v.get(i)) {
             if y != 0 {
+                self.meet(y - 1);
                 return Some(y - 1);
             }
         }
@@ -206,6 +355,7 @@ impl Nums {
         }
         if let Some(&y) = self.nums.get(id as usize) {
             if y != 0 {
+                self.meet(id);
                 return Some(y - 1);
             }
         }
@@ -642,6 +792,9 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     return;
                 }
             }
+        }
+        if let Some(dict) = &job.dict {
+            scratch.nums.end_level(dict, &mut scratch.tmp, &mut scratch.tmp2);
         }
         // (before `Done`: the main thread reads the counters after the last level)
         busy.ns.fetch_add(t_job.elapsed().as_nanos() as u64, Ordering::Relaxed);

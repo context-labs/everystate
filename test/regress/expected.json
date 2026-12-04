@@ -2193,5 +2193,15 @@
   "exit": 76,
   "generated": 3,
   "distinct": 3
+ },
+ "worker-values-come-back": {
+  "exit": 0,
+  "generated": 197,
+  "distinct": 116
+ },
+ "worker-values-come-back-violated": {
+  "exit": 13,
+  "generated": 146,
+  "distinct": 88
  }
 }

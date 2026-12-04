@@ -338,6 +338,11 @@ Next == x < 3 /\\ x' = x + 1`) })),
        /\\ [G EXCEPT ![4] = x][4] = x`) },
   ...Object.entries({ 'number-among-strings': 'x \\in W', 'string-among-numbers': '"s" \\in {1, 2, 3}', 'string-among-keys': 'F["s"] = 1', 'number-among-model-values-and-a-string': 'x \\in {a, "s", b}' })
     .map(([k, e]) => ({ name: 'search-' + k, cfg: SEARCH_CFG, tla: SEARCH('x < 2 \\/ ' + e) })),
+  // A worker of the parallel search lets go of the values of variables it has not met for a level; here
+  // they come back, by a state, by a step that builds one and by a memo (see the module), also on the
+  // way to a violation
+  { name: 'worker-values-come-back', file: 'Returns.tla' },
+  { name: 'worker-values-come-back-violated', file: 'Returns.tla', cfg: 'SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Grows Twice\nCHECK_DEADLOCK FALSE\n' },
   // Operators of a LET as actions: Next is taken apart through them (L(1), L(2), the two parts of Op for
   // M, T), and the fairness conditions name the same actions through a LET of their own and directly
   ...['P1', 'P2', 'P3'].map(p => ({ name: 'let-operator-actions-' + p.toLowerCase(), cfg: `SPECIFICATION Spec\nPROPERTY ${p}\n`, tla: m('LetLive', 'Naturals', `VARIABLES x, y
