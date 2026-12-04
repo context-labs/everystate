@@ -326,9 +326,10 @@ indented lines, which TLC prints whenever it prints the report); nor is there a 
 
 Environment: actions, invariants and state constraints are compiled before the search, and a cache
 of local steps reuses work between states that agree on what a step reads (a fixed-size table, 32 MB
-per worker, `EVERYSTATE_STEP_CACHE_MB`; used only where it measures faster during the run). Results
-are the same either way. `EVERYSTATE_STEP_CACHE=off` turns the cache off; `EVERYSTATE_EVAL=tree` uses
-the tree-walking interpreter alone.
+per worker, `EVERYSTATE_STEP_CACHE_MB`; used only where it measures faster during the run, and not
+where measuring it would keep more than that of large states in memory). Results are the same
+either way. `EVERYSTATE_STEP_CACHE=off` turns the cache off; `EVERYSTATE_EVAL=tree` uses the
+tree-walking interpreter alone.
 
 ## How it is checked
 

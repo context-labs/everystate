@@ -1229,6 +1229,13 @@ impl<'a> Checker<'a> {
             p.adopt(vs);
         }
     }
+    /// See `Plans::spare`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn spare(&self, on: bool) {
+        if let Some(p) = &self.plans {
+            p.spare(on);
+        }
+    }
     /// The step cache is on: successors can be found as rows of ids (`successors_ids`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn caching(&self) -> bool {
@@ -2775,6 +2782,10 @@ impl<'a> Checker<'a> {
             && self.tlog.is_none()
             && m.inits.iter().chain(&m.constraints).chain(&m.action_constraints).chain(&m.view).all(|p| crate::compile::same_again(p.e))
             && m.actions.iter().all(|a| crate::compile::same_again(a.e));
+        if let Some(p) = &self.plans {
+            // (workers that search on ids intern every state: they take this thread's verdicts as they are)
+            p.spare(self.lean && !self.idmode && !(parallel && self.is_flat() && !self.opts.record_graph));
+        }
         if self.tlog.is_some() {
             self.ev.trace_at.replace(TraceAt::Init);
         }
