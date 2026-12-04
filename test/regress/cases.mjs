@@ -23,6 +23,17 @@ Step == ENABLED (x' = x + 1 /\\ y' = y /\\ TypeOK')
 Init == x \\in 0..1 /\\ y \\in 0..1
 Next == \\/ x < 3 /\\ x' = x + 1 /\\ y' = y
         \\/ y < 3 /\\ y' = y + 1 /\\ x' = x`;
+// searches among values of several kinds (`search-...` below): `a` and `b` are model values
+const SEARCH_CFG = 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS a = a b = b\n';
+const SEARCH = Inv => m('SearchKinds', 'Naturals, TLC', `CONSTANTS a, b
+VARIABLE x
+S == {a, 1, 2, b, 3}
+F == (a :> 10) @@ (1 :> 11) @@ (b :> 12) @@ (2 :> 12) @@ (5 :> 15)
+G == [i \\in {0, 2, 4, 6} |-> i * i]
+W == {"s", "t", "u"}
+Init == x = 0
+Next == x < 7 /\\ x' = x + 1
+Inv == ${Inv}`);
 // evaluation errors: E(v) fails for v = 2, in each place TLC evaluates an expression of the specification.
 // TLC's exit status depends on the kind of error and on what its second pass over the state meets
 // (a general error, one of a standard module's operators, Assert, a stack overflow)
@@ -312,6 +323,21 @@ Next == x < 3 /\\ x' = x + 1`) })),
   // the first function's value stands for a key of both, and the result is a tuple or a record when its
   // domain says so (the search builds each function by `@@` and by a constructor: they must be one state)
   { name: 'function-merge', file: 'FcnMerge.tla' },
+  // The search for a key in a domain or for an element in a set (`value::bsearch`) has a loop of its own
+  // for a number among numbers, a model value among model values and a string among strings. Among
+  // values of other kinds the answer, or TLC's refusal to compare, must be that of the general search.
+  { name: 'search-among-other-kinds', cfg: SEARCH_CFG, tla: SEARCH(`/\\ (x \\in S) = (x \\in 1..3)
+       /\\ a \\in S /\\ b \\in S
+       /\\ F[a] = 10 /\\ F[b] = 12
+       /\\ (x \\in DOMAIN F) = (x \\in {1, 2, 5})
+       /\\ (x \\in DOMAIN F => F[x] = 10 + x)
+       /\\ (x \\in DOMAIN G => G[x] = x * x)
+       /\\ (x \\in DOMAIN G) = (x % 2 = 0)
+       /\\ "s" \\in W /\\ "u" \\in W /\\ "v" \\notin W
+       /\\ [F EXCEPT ![b] = x][b] = x
+       /\\ [G EXCEPT ![4] = x][4] = x`) },
+  ...Object.entries({ 'number-among-strings': 'x \\in W', 'string-among-numbers': '"s" \\in {1, 2, 3}', 'string-among-keys': 'F["s"] = 1', 'number-among-model-values-and-a-string': 'x \\in {a, "s", b}' })
+    .map(([k, e]) => ({ name: 'search-' + k, cfg: SEARCH_CFG, tla: SEARCH('x < 2 \\/ ' + e) })),
   // Operators of a LET as actions: Next is taken apart through them (L(1), L(2), the two parts of Op for
   // M, T), and the fairness conditions name the same actions through a LET of their own and directly
   ...['P1', 'P2', 'P3'].map(p => ({ name: 'let-operator-actions-' + p.toLowerCase(), cfg: `SPECIFICATION Spec\nPROPERTY ${p}\n`, tla: m('LetLive', 'Naturals', `VARIABLES x, y

@@ -3259,6 +3259,11 @@ fn use_cache(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
         stat.count.set(c);
         return true;
     }
+    // (and a unit that does not pay, until it is tried again)
+    if stat.phase.get() == PH_OFF && c < stat.skip.get() && !cx.cache_always {
+        stat.count.set(c);
+        return false;
+    }
     use_cache_slow(cx, stat)
 }
 #[inline(never)]
@@ -3578,12 +3583,13 @@ fn unit_cached_values(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Tab
 /// Up to 24 ids on the stack (the bound values of a unit, or the located values of a template).
 struct SmallIds {
     n: usize,
-    a: [crate::hashcons::Id; 24],
+    /// (the first `n` are set; one of these is made per action and state, and not cleared)
+    a: [std::mem::MaybeUninit<crate::hashcons::Id>; 24],
 }
 impl SmallIds {
     #[inline]
     fn new() -> SmallIds {
-        SmallIds { n: 0, a: [0; 24] }
+        SmallIds { n: 0, a: [std::mem::MaybeUninit::uninit(); 24] }
     }
     /// False when full.
     #[inline]
@@ -3591,13 +3597,14 @@ impl SmallIds {
         if self.n == self.a.len() {
             return false;
         }
-        self.a[self.n] = x;
+        self.a[self.n].write(x);
         self.n += 1;
         true
     }
     #[inline]
     fn as_slice(&self) -> &[crate::hashcons::Id] {
-        &self.a[..self.n]
+        // SAFETY: the first `n` ids were written by `push`
+        unsafe { std::slice::from_raw_parts(self.a.as_ptr() as *const crate::hashcons::Id, self.n) }
     }
 }
 

@@ -1,10 +1,55 @@
 //! everystate command-line binary. `everystate ...` is the model checker; `everystate-java ...` (the
 //! same binary under that name, or `everystate java ...`) stands in for `java -cp tla2tools.jar tlc2.TLC ...`.
 use everystate::host::NativeHost;
+use std::alloc::{GlobalAlloc, Layout};
 use std::rc::Rc;
 
+/// mimalloc. Its crate asks for every block through the entry points that take an alignment, which
+/// go through three calls before they reach the page a small block comes from. A block of `mi_malloc`
+/// has the alignment already when that is at most 16 and at most the size (mimalloc's own test,
+/// `mi_malloc_is_naturally_aligned`), which is nearly every block we ask for: about 24 instructions
+/// for a small block instead of 47, and a search allocates several times per state.
+struct Alloc;
+
+extern "C" {
+    fn mi_malloc(size: usize) -> *mut std::ffi::c_void;
+    fn mi_zalloc(size: usize) -> *mut std::ffi::c_void;
+}
+
+#[inline(always)]
+fn natural(layout: &Layout) -> bool {
+    layout.align() <= 16 && layout.align() <= layout.size()
+}
+
+unsafe impl GlobalAlloc for Alloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if natural(&layout) {
+            mi_malloc(layout.size()) as *mut u8
+        } else {
+            mimalloc::MiMalloc.alloc(layout)
+        }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if natural(&layout) {
+            mi_zalloc(layout.size()) as *mut u8
+        } else {
+            mimalloc::MiMalloc.alloc_zeroed(layout)
+        }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        mimalloc::MiMalloc.dealloc(ptr, layout)
+    }
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        mimalloc::MiMalloc.realloc(ptr, layout, new_size)
+    }
+}
+
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: Alloc = Alloc;
 
 fn main() {
     let mut argv: Vec<String> = std::env::args().collect();

@@ -814,8 +814,17 @@ impl Evaluator {
     }
 
     pub fn set_state(&self, cur: &StateRef, nxt: Option<&StateRef>) {
-        *self.cur.borrow_mut() = cur.clone();
-        *self.nxt.borrow_mut() = nxt.cloned();
+        // (the actions of a state are run one after the other on the same two buffers)
+        let mut c = self.cur.borrow_mut();
+        if !Rc::ptr_eq(&c, cur) {
+            *c = cur.clone();
+        }
+        let mut x = self.nxt.borrow_mut();
+        match (&*x, nxt) {
+            (Some(a), Some(b)) if Rc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => *x = nxt.cloned(),
+        }
     }
 
     /// A state as the record of its variables (TLC's RecordValue of a state).

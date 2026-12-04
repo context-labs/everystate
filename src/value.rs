@@ -1285,6 +1285,35 @@ pub fn scalar_cmp(a: &Value, b: &Value) -> Option<Ordering> {
 }
 
 pub fn bsearch(arr: &[Value], v: &Value) -> R<Option<usize>> {
+    // A number among numbers, a model value among model values, a string among strings: the keys of
+    // most functions and the elements of most sets. The same steps as below without telling the kinds
+    // of the two values at each; at an element of another kind the search starts again below, where
+    // it takes these steps once more and then goes on.
+    macro_rules! among {
+        ($kind:ident, $x:expr) => {{
+            let (mut lo, mut hi) = (0isize, arr.len() as isize - 1);
+            while lo <= hi {
+                let mid = (lo + hi) >> 1;
+                let Value::$kind(y) = &arr[mid as usize] else {
+                    return bsearch_any(arr, v);
+                };
+                match y.cmp($x) {
+                    Ordering::Equal => return Ok(Some(mid as usize)),
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid - 1,
+                }
+            }
+            Ok(None)
+        }};
+    }
+    match v {
+        Value::Int(x) => among!(Int, x),
+        Value::Model(x) if !any_typed() => among!(Model, x),
+        Value::Str(x) => among!(Str, x),
+        _ => bsearch_any(arr, v),
+    }
+}
+fn bsearch_any(arr: &[Value], v: &Value) -> R<Option<usize>> {
     let (mut lo, mut hi) = (0isize, arr.len() as isize - 1);
     while lo <= hi {
         let mid = (lo + hi) >> 1;
