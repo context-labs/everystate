@@ -93,7 +93,7 @@ the string table and the settings as well as for the memory.
 | `src/cfg.rs` | Parser for TLC configuration files. |
 | `src/model.rs` | `build_model`: applies the configuration to the root module (constants, overrides, SPECIFICATION / INIT / NEXT, properties), splits `Next` into actions as TLC does, orders the variables as TLC does. |
 | `src/value.rs` | `Value`, sets (explicit and symbolic), comparison, equality, hashing (`value_word`, `Hasher`), TLC's print format. |
-| `src/hashcons.rs` | Hash-consing: one node per distinct value in a per-thread table, and a dense id for it (Booleans and small integers are immediate ids); the word and shape of a value by id. See "Value ids". |
+| `src/hashcons.rs` | Hash-consing: one node per distinct value in a per-thread table, and a dense id for it (Booleans and small integers are immediate ids); the word and shape of a value by id; letting go of a node whose id stays (`release`). See "Value ids". |
 | `src/intern.rs` | Interned names and strings (see "String order"), the error types (`Fail`, `R<T>`), the worker-thread "impure" flag. |
 | `src/eval.rs` | The tree-walking evaluator and enumerator: `eval`, `enumerate`, ENABLED, lazy values. The reference semantics. |
 | `src/compile.rs` | Actions, invariants and state constraints compiled to closures; the step cache's recording and its on/off policy. |
@@ -104,7 +104,7 @@ the string table and the settings as well as for the memory.
 | `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces, the recorded state graph (`Steps`). |
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. A string is written as a code, its number among the strings written so far in the process (`put_str`): its id is a place among all the tokens TLC interns and would take two or three bytes. |
 | `src/store.rs` | The state store: the provider interface (`StateStore`), the search's side of it (`Stored`: records, chunks), and the SQL providers (`sql`: the schema, the statements, the SQLite file of `-store sqlite:FILE`). See "The state store". |
-| `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads, the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
+| `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads and which values a worker keeps (`Nums::end_level`), the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the predicates evaluated during the search so that the states need not be kept (`LivePlan`, `LiveBits`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
 | `src/simulate.rs` | `-simulate` and `-generate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). |
@@ -207,6 +207,14 @@ parts are interned costs one hash of their words (the fingerprint's, computed on
   (`par::Dict`, see "Parallel search").
 - A node lives as long as the check, so one that interning builds (around the canonical forms of its
   parts) is allocated at its length, with no room to grow.
+- The exception is a worker of the parallel search on ids, which keeps no states: it lets go of the
+  node of a value of a variable that it has not met for a level, when nothing but the table holds it
+  (`hashcons::release`, `par::Nums::end_level`; see "Parallel search"). The id stays what it was, with
+  its word and shape, so everything that was computed from the id still holds (step cache, memos,
+  numbers). `hashcons::value` and the interning of an equal value build the node again, under the
+  same id, from the value that `par::Dict` has (`set_source`, `revive`). Code that reads the table's
+  nodes itself must go through one of the two: `with_ids` first builds every such node again (it is
+  for the thread that keeps the rows), `with_words` gives the words only.
 
 ### String order
 
@@ -437,7 +445,9 @@ the values of the successors that are not new, which it interns to ask by their 
 283 to 302 MB with four, against 106 MB and 232 to 266 MB without the property, and 66 to 122 MB
 and 136 to 158 MB in 0.4.6, which took 53 s of processor time with one worker where this takes
 32 to 36 s (17 s and 12 s on the clock with four). Without the memo (the property evaluated on
-every step, still on ids) it is 106 MB and 51 s.
+every step, still on ids) it is 106 MB and 51 s. (The figures for four workers are from before the
+workers let go of values they no longer meet, "Parallel search": 230 to 234 MB with the property,
+196 to 201 MB without; one worker is as it was.)
 
 An invariant is looked at on every new state, and is treated the same way. It is taken conjunct by
 conjunct (`stepmemo::conjuncts`: a conjunction is taken apart, also behind the name of a definition
@@ -479,12 +489,41 @@ traces are the same with any number of workers. There are two ways:
   each state they expand and send the values with the chunk (`ChunkOut::live`, `aux`).
 - In the flat case with the step cache on (`Par::level_ids`), states cross threads as one number per
   variable (`Dict`: a value gets a number the first time a thread sends it, and each worker keeps ids
-  by number, `Nums`), and workers expand on ids. `Firsts`, a table of the level's new fingerprints with
+  by number, `Nums`), and workers expand on ids. A worker does not keep every value it has met to
+  the end: see below. `Firsts`, a table of the level's new fingerprints with
   the earliest position each was found at, lets a worker drop most occurrences that are not the first.
   At the end of the level the set grows to room for every candidate (by segment, in parallel: `Grow`),
   then each worker inserts the candidates of its groups of segments, chosen by the fingerprint's top
   bits, in level order (`Claim`): the first to insert a fingerprint is the state the one-worker search
   finds first. The main thread then only numbers the new states and appends their parents.
+
+What a worker on ids keeps (`Nums::end_level`). Every worker interns the values of the states it
+expands and of the successors it finds in its own table, and `Dict` has the encoding of each for the
+threads to exchange. Most of the large values are those of a variable that changes with every level
+(a set of messages that only grows): a state two levels on does not have them. So at the end of a
+numbered level a worker lets go of the nodes (`hashcons::release`) of the values that came or went
+by number in the level before and not in this one, and of the values interned in the level before
+that never had a number here and that nothing holds (the successors that were not new, which an
+action property or the invariants' memos made it intern; such a value is found in `Dict` by its
+encoding, and one that is not there, a part of a value or a key of the step cache, stays). The table
+builds a node again from `Dict` when it is asked for. That costs a decoding, so a worker whose
+values come back (a quarter of what one level let go is built again in the next: a variable that
+goes back and forth between few values) lets nothing go for a while, twice as long each time. The
+encodings of `Dict` lie in blocks, not in an allocation each: among the allocations of the thread
+that sent them they would keep the pages in use that the released nodes leave (measured:
+MCPaxosSmall with four workers peaks at 231 to 261 MB with an allocation each, 225 to 236 MB in
+blocks). What this gives: with four workers MCPaxosSmall peaks at 230 to 234 MB where it was 297 to
+302 MB (196 to 201 MB against 236 to 254 MB without the property), and PaxosCommit (1,321,761
+states) at 711 to 735 MB where it was 1,080 to 1,093 MB; SimpleRegular, 140 to 143 MB against 168
+MB. In instructions (callgrind, every level parallel, four workers) MCPaxosTiny is 0.4% cheaper and
+PaxosCommit with three resource managers and one ballot 1.1% cheaper; with one worker MCPaxosTiny
+is the same to 0.002% and a model of small values at most 0.02% dearer (the test for a released
+node in `hashcons::value` and in `intern`, which keeps `node` and `mark` inlined: as calls they
+cost 0.18% there), and the peak is the same (120 MB). A model whose values recur, or whose levels
+are not numbered (not flat, no step cache), is as before in memory: MCbtree 127 MB and SlushSmall
+111 MB with four workers before and after; in instructions it is up to 0.5% dearer with four
+workers (what the workers note of each level, and the values they build again before they stop
+letting go), which is also what two runs differ by.
 
 Simulation and conformance use `Checker::successors` or `Evaluator::enumerate` directly.
 

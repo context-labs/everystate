@@ -1316,7 +1316,7 @@ impl<'a> Checker<'a> {
         use crate::hashcons::NOT_INTERNED;
         let nv = self.nvars;
         out.clear();
-        crate::hashcons::with_ids(|ids| {
+        crate::hashcons::with_words(|ids| {
             s.with(|pv| {
                 for ri in 0..rows.len() {
                     if rows.meta.found[ri].fp != 0 {
