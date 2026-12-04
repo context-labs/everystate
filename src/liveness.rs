@@ -7,7 +7,7 @@ use crate::eval::*;
 use crate::intern::*;
 use crate::model::*;
 use crate::value::{make_record, TupleV, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 // ---- live expressions ----
@@ -1082,10 +1082,15 @@ impl<'a, 'b> Liveness<'a, 'b> {
 
     fn check_group(&mut self, index: usize, tf: &L, pems: &[Pem]) -> R<Option<CheckResult>> {
         let c = self.checker;
-        let tb = self.build_tableau(tf)?;
+        let mut tb = self.build_tableau(tf)?;
+        if !self.view && matches!(&**tf, LE::Bool(true)) {
+            // TLC has no tableau for such a branch: one node per state, and the node of an initial
+            // state is the one its steps lead back to (`tlc_search` starts the cycle there).
+            tb = Tableau { init: vec![0], parts: vec![Part { preds: vec![], asked: vec![], succ: vec![0], set: vec![], next: vec![] }], promises: vec![] };
+        }
         let p_count = tb.parts.len();
         let s_count = self.s;
-        let (n_state, n_part, adj, init_nodes) = if self.view {
+        let (n_state, n_part, mut adj, init_nodes) = if self.view {
             let early = pems.iter().any(|p| p.ae_state.is_empty() && p.ae_action.is_empty() && p.ea.is_empty());
             let skip = c.onfly_lost.filter(|l| l.0 < index).map_or(usize::MAX, |l| l.1);
             self.view_product(&tb, matches!(&**tf, LE::Bool(true)), early, skip)?
@@ -1184,7 +1189,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 None => by_ea.push((k, vec![pi])),
             }
         }
-        for (_, pem_ids) in &by_ea {
+        // (the group, the model and its witnesses, the components and the one that fulfils it)
+        let mut violation: Option<(usize, usize, Vec<(u32, i64)>, Vec<i32>, i32)> = None;
+        'groups: for (gi, (_, pem_ids)) in by_ea.iter().enumerate() {
             let ea: &[L] = &pems[pem_ids[0]].ea;
             // iterative Tarjan
             let mut index: Vec<i32> = vec![-1; n_count];
@@ -1257,14 +1264,23 @@ impl<'a, 'b> Liveness<'a, 'b> {
                         let g = Graph { comp: &comp, cid: ncomp, n_state: &n_state, n_part: &n_part, adj: &adj, init_nodes: &init_nodes, ea };
                         let r = self.check_component(&members, pems, pem_ids, &tb, &g)?;
                         ncomp += 1;
-                        if r.is_some() {
-                            return Ok(r);
+                        if let Some((pi, targets)) = r {
+                            violation = Some((gi, pi, targets, comp, ncomp - 1));
+                            break 'groups;
                         }
                     }
                 }
             }
         }
-        Ok(None)
+        let Some((gi, pi, mut targets, comp, cid)) = violation else { return Ok(None) };
+        // The verdict is in; what is printed is decided here, after the loops, so that they are
+        // the same code as without this.
+        if !self.view && p_count > 1 {
+            tlc_order(&n_state, &mut adj, &init_nodes, s_count, &mut targets);
+        }
+        let ea: &[L] = &pems[by_ea[gi].1[0]].ea;
+        let g = Graph { comp: &comp, cid, n_state: &n_state, n_part: &n_part, adj: &adj, init_nodes: &init_nodes, ea };
+        Ok(Some(self.chosen(&tb, pems, &by_ea[gi..], pi, &targets, &g)?))
     }
 
     // ---- the graph under a VIEW ----
@@ -1526,7 +1542,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
         Ok(true)
     }
 
-    fn check_component(&mut self, members: &[u32], pems: &[Pem], pem_ids: &[usize], tb: &Tableau, g: &Graph) -> R<Option<CheckResult>> {
+    /// The first of the models `pem_ids` that the component fulfils, and a witness of each of its
+    /// conditions (a node, or a node and one of its edges).
+    fn check_component(&mut self, members: &[u32], pems: &[Pem], pem_ids: &[usize], tb: &Tableau, g: &Graph) -> R<Option<(usize, Vec<(u32, i64)>)>> {
         // must contain at least one internal edge
         let mut has_edge = false;
         'outer: for &n in members {
@@ -1605,7 +1623,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             if !ok {
                 continue;
             }
-            return Ok(Some(self.counterexample(&targets, g)?));
+            return Ok(Some((pi, targets)));
         }
         Ok(None)
     }
@@ -1720,14 +1738,441 @@ impl<'a, 'b> Liveness<'a, 'b> {
             cyc_edges.extend_from_slice(&pe);
         }
         // project onto states
-        let e_act = std::mem::take(&mut self.e_act);
-        let act_of = |e: u32| -> Option<usize> {
-            let a = e_act[e as usize];
-            if a >= 0 { Some(a as usize) } else { None }
-        };
-        let r = self.lasso(&pre_nodes, &pre_edges, &cyc_nodes, &cyc_edges, g, &act_of);
-        self.e_act = e_act;
-        r
+        let pre: Vec<i64> = pre_nodes.iter().map(|&n| self.state_of(g, n)).collect();
+        let cyc: Vec<i64> = cyc_nodes.iter().map(|&n| self.state_of(g, n)).collect();
+        let act_of = |e: &u32| Some(self.e_act[*e as usize]).filter(|a| *a >= 0).map(|a| a as usize);
+        let pre_acts: Vec<Option<usize>> = pre_edges.iter().map(act_of).collect();
+        let cyc_acts: Vec<Option<usize>> = cyc_edges.iter().map(act_of).collect();
+        self.lasso(&pre, &pre_acts, &cyc, &cyc_acts)
+    }
+
+    /// The state a node is shown as: under a VIEW the one kept for its fingerprint.
+    fn state_of(&self, g: &Graph, n: u32) -> i64 {
+        (if self.view { self.n_class[n as usize] } else { g.n_state[n as usize] }) as i64
+    }
+
+    // ---- the counterexample TLC prints ----
+    // Once a component is known to hold a counterexample, TLC's own search is followed to find the one
+    // TLC prints (tlc2.tool.liveness.LiveWorker: checkSccs, checkComponent, printTrace with dfsPostFix
+    // and bfsPostFix; TableauDiskGraph.getPath). It differs from the search above in what decides the
+    // result: the models of a branch are taken one after the other, each with a depth-first search
+    // from the initial nodes that takes the last edge of a node first; the cycle starts at the node
+    // of the component that this search met first; the prefix is a shortest path to that very node.
+    // TLC keeps the successors of a state in the order of a hash table of their fingerprints, so the
+    // order of the edges here is not TLC's, and the result is TLC's only where that order does not
+    // decide it.
+
+    /// The counterexample to print once the component of `g` is known to fulfil model `pi` with the
+    /// witnesses `targets`. Which one that is, is for TLC's own search to say (`tlc_choice`); the
+    /// lasso through the witnesses is what is left when that search cannot finish (a predicate that
+    /// cannot be evaluated). Kept out of `check_group`, which a run without a violation never leaves
+    /// this way.
+    #[cold]
+    #[inline(never)]
+    fn chosen(&mut self, tb: &Tableau, pems: &[Pem], groups: &[(String, Vec<usize>)], pi: usize, targets: &[(u32, i64)], g: &Graph) -> R<CheckResult> {
+        match self.tlc_choice(tb, pems, groups, pi, g) {
+            Ok(Some(r)) => Ok(r),
+            _ => self.counterexample(targets, g),
+        }
+    }
+
+    /// TLC's counterexample when model `upto` is fulfilled by some component and the models before
+    /// it in `groups` may be (those with the same `<>[]` conditions together): that of the first
+    /// model, in the order of the models, that some component fulfils. The models of a group meet
+    /// the same components in the same order, so one search does for all of them.
+    fn tlc_choice(&mut self, tb: &Tableau, pems: &[Pem], groups: &[(String, Vec<usize>)], upto: usize, g: &Graph) -> R<Option<CheckResult>> {
+        // (the model, the node its component was entered by, the component)
+        let mut best: Option<(usize, u32, Vec<u32>)> = None;
+        for (_, ids) in groups {
+            let below = best.as_ref().map_or(upto + 1, |b| b.0);
+            let ids: Vec<usize> = ids.iter().copied().filter(|i| *i < below).collect();
+            if !ids.is_empty() {
+                best = self.tlc_search(tb, pems, &ids, g)?.or(best);
+            }
+        }
+        let Some((i, root, members)) = best else { return Ok(None) };
+        let mut link: Vec<u32> = vec![0; g.n_state.len()];
+        for &m in &members {
+            link[m as usize] = TLC_COM;
+        }
+        Ok(Some(self.tlc_trace(tb, &pems[i], g, root, &members, &link)?))
+    }
+
+    /// LiveWorker.checkSccs for the models `ids`, which have the same `<>[]` conditions: the
+    /// components in the order TLC completes them. The first of the models that some component
+    /// fulfils, with the first such component and the node the search entered it by.
+    fn tlc_search(&mut self, tb: &Tableau, pems: &[Pem], ids: &[usize], g: &Graph) -> R<Option<(usize, u32, Vec<u32>)>> {
+        let ea: &[L] = &pems[ids[0]].ea;
+        let mut found: Option<(usize, u32, Vec<u32>)> = None;
+        let n_count = g.n_state.len();
+        // 0: not met; the number of the node in the order they are met; and when its component is done
+        let mut link: Vec<u32> = vec![0; n_count];
+        let mut low: Vec<u32> = vec![0; n_count];
+        let mut met = 0u32;
+        // where a search starts: the initial nodes, then the nodes that an edge the model rules out
+        // led to (TLC's nodeQueue)
+        let mut roots: VecDeque<u32> = g.init_nodes.iter().copied().collect();
+        let mut com: Vec<u32> = vec![];
+        // (node, how many of its edges are still to take: the last one first)
+        let mut frames: Vec<(u32, u32)> = vec![];
+        while let Some(root) = roots.pop_front() {
+            if link[root as usize] != 0 {
+                continue;
+            }
+            let mut enter = Some(root);
+            loop {
+                if let Some(n) = enter.take() {
+                    let nu = n as usize;
+                    met += 1;
+                    link[nu] = met;
+                    low[nu] = met;
+                    let s = g.n_state[nu] as usize;
+                    let mut dead = false;
+                    if g.adj.len(nu) > 0 {
+                        // what the model asks of the state alone rules out every edge at once
+                        for x in ea.iter().take_while(|x| lvl(x) <= 1) {
+                            if !self.eval_le(x, s, -1)? {
+                                dead = true;
+                                break;
+                            }
+                        }
+                    }
+                    if dead {
+                        for &w in &g.adj.to[g.adj.start[nu]..g.adj.start[nu + 1]] {
+                            if link[w as usize] == 0 {
+                                roots.push_back(w);
+                            }
+                        }
+                        link[nu] = TLC_DONE;
+                        continue;
+                    }
+                    com.push(n);
+                    if !ea.is_empty() {
+                        for j in 0..g.adj.len(nu) {
+                            let w = g.adj.to(nu, j);
+                            if link[w as usize] == 0 && !self.edge_ok(ea, g.n_state, g.adj, nu, j)? {
+                                roots.push_back(w);
+                            }
+                        }
+                    }
+                    frames.push((n, g.adj.len(nu) as u32));
+                }
+                let Some(&(n, left)) = frames.last() else { break };
+                let nu = n as usize;
+                if left > 0 {
+                    let j = left as usize - 1;
+                    frames.last_mut().unwrap().1 -= 1;
+                    let w = g.adj.to(nu, j) as usize;
+                    if link[w] == TLC_DONE || (!ea.is_empty() && !self.edge_ok(ea, g.n_state, g.adj, nu, j)?) {
+                        continue;
+                    }
+                    if link[w] == 0 {
+                        enter = Some(w as u32);
+                    } else if link[w] < low[nu] {
+                        low[nu] = link[w];
+                    }
+                    continue;
+                }
+                frames.pop();
+                if low[nu] == link[nu] && com.last() == Some(&n) && !self.tlc_stutters(ea, g, nu)? {
+                    // by itself and without a step to itself: no component to look at
+                    com.pop();
+                    link[nu] = TLC_DONE;
+                } else if low[nu] == link[nu] {
+                    // the component of `n`, the node met last first (the order TLC's table of the
+                    // component has them in)
+                    let at = com.iter().rposition(|m| *m == n).unwrap();
+                    let members: Vec<u32> = com.drain(at..).rev().collect();
+                    for &m in &members {
+                        link[m as usize] = TLC_COM;
+                    }
+                    // (only a model before the one found already is of interest)
+                    let below = found.as_ref().map_or(usize::MAX, |f| f.0);
+                    let mut hit = None;
+                    for &i in ids.iter().take_while(|i| **i < below) {
+                        if self.tlc_fulfils(tb, &pems[i], g, &members, &link)? {
+                            hit = Some(i);
+                            break;
+                        }
+                    }
+                    for &m in &members {
+                        link[m as usize] = TLC_DONE;
+                    }
+                    if let Some(i) = hit {
+                        found = Some((i, n, members));
+                        if i == ids[0] {
+                            return Ok(found);
+                        }
+                    }
+                }
+                if let Some(&(p, _)) = frames.last() {
+                    if low[nu] < low[p as usize] {
+                        low[p as usize] = low[nu];
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// LiveWorker.isStuttering: node `n` has an edge to itself that the conditions `ea` allow (under
+    /// SYMMETRY, where every step is an edge, it may have several).
+    fn tlc_stutters(&mut self, ea: &[L], g: &Graph, n: usize) -> R<bool> {
+        for j in (0..g.adj.len(n)).filter(|j| g.adj.to(n, *j) as usize == n) {
+            if self.edge_ok(ea, g.n_state, g.adj, n, j)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// LiveWorker.checkComponent: whether the component `members` (marked in `link`) fulfils every
+    /// condition of the model and every promise. (The order the nodes are asked in does not
+    /// matter to the answer: the node the component was entered by first, where `tlc_trace` starts.)
+    fn tlc_fulfils(&mut self, tb: &Tableau, pem: &Pem, g: &Graph, members: &[u32], link: &[u32]) -> R<bool> {
+        for (pev, pbody) in &tb.promises {
+            let fulfilling = |n: &u32| {
+                let set = &tb.parts[g.n_part[*n as usize] as usize].set;
+                !set.contains(pev) || set.contains(pbody)
+            };
+            if !members.iter().any(fulfilling) {
+                return Ok(false);
+            }
+        }
+        for x in &pem.ae_state {
+            let mut found = false;
+            for &n in members.iter().rev() {
+                if self.eval_le(x, g.n_state[n as usize] as usize, -1)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        for x in &pem.ae_action {
+            let mut found = false;
+            'find: for &n in members.iter().rev() {
+                let nu = n as usize;
+                for j in 0..g.adj.len(nu) {
+                    if link[g.adj.to(nu, j) as usize] == TLC_COM
+                        && self.edge_ok(&pem.ea, g.n_state, g.adj, nu, j)?
+                        && self.eval_le(x, g.n_state[nu] as usize, g.adj.edge(nu, j, g.n_state, &self.e_start) as i64)?
+                    {
+                        found = true;
+                        break 'find;
+                    }
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// LiveWorker.printTrace for the component `members` (marked in `link`) that the search entered
+    /// at `root`.
+    fn tlc_trace(&mut self, tb: &Tableau, pem: &Pem, g: &Graph, root: u32, members: &[u32], link: &[u32]) -> R<CheckResult> {
+        const NONE: u32 = u32::MAX;
+        let ea: &[L] = &pem.ea;
+        let lost = || err::<CheckResult>("error", "internal error: no path while building a liveness counterexample".into());
+        // The prefix (getPath): breadth first from the initial nodes, over every edge, to `root` itself.
+        let mut pre: Vec<u32> = vec![root];
+        if !g.init_nodes.contains(&root) {
+            let mut from: Vec<u32> = vec![NONE; g.n_state.len()];
+            let mut queue: VecDeque<u32> = VecDeque::new();
+            for &i in g.init_nodes {
+                if from[i as usize] == NONE {
+                    from[i as usize] = i;
+                    queue.push_back(i);
+                }
+            }
+            let mut at = NONE;
+            'prefix: while let Some(c) = queue.pop_front() {
+                for &w in &g.adj.to[g.adj.start[c as usize]..g.adj.start[c as usize + 1]] {
+                    if w == root {
+                        at = c;
+                        break 'prefix;
+                    }
+                    if from[w as usize] == NONE {
+                        from[w as usize] = c;
+                        queue.push_back(w);
+                    }
+                }
+            }
+            if at == NONE {
+                return lost();
+            }
+            loop {
+                pre.push(at);
+                if from[at as usize] == at {
+                    break;
+                }
+                at = from[at as usize];
+            }
+            pre.reverse();
+        }
+        // The walk (dfsPostFix): from `root` along edges of the component until every condition of
+        // the model and every promise has been met on the way. An edge that meets a new condition is
+        // taken at once; a node that met one is left by its last edge; otherwise the walk goes to
+        // the last node not visited since the last condition was met, and back when there is none.
+        let mut got_state = vec![false; pem.ae_state.len()];
+        let mut got_action = vec![false; pem.ae_action.len()];
+        let mut got_promise = vec![false; tb.promises.len()];
+        let mut open = got_state.len() + got_action.len() + got_promise.len();
+        // (a node is seen when it has the number of the round: a round ends when a condition is met)
+        let mut seen: Vec<u32> = vec![0; g.n_state.len()];
+        let mut round = 1;
+        seen[root as usize] = round;
+        let mut walk: Vec<u32> = vec![];
+        let mut cur = root;
+        while open > 0 {
+            let open0 = open;
+            loop {
+                let cu = cur as usize;
+                let s = g.n_state[cu] as usize;
+                for (i, x) in pem.ae_state.iter().enumerate() {
+                    if !got_state[i] && self.eval_le(x, s, -1)? {
+                        got_state[i] = true;
+                        open -= 1;
+                    }
+                }
+                let set = &tb.parts[g.n_part[cu] as usize].set;
+                for (i, (pev, pbody)) in tb.promises.iter().enumerate() {
+                    if !got_promise[i] && (!set.contains(pev) || set.contains(pbody)) {
+                        got_promise[i] = true;
+                        open -= 1;
+                    }
+                }
+                if open == 0 {
+                    break;
+                }
+                let open1 = open;
+                let (mut last_in, mut last_new) = (NONE, NONE);
+                for j in 0..g.adj.len(cu) {
+                    let w = g.adj.to(cu, j);
+                    if link[w as usize] != TLC_COM || !self.edge_ok(ea, g.n_state, g.adj, cu, j)? {
+                        continue;
+                    }
+                    last_in = w;
+                    let e = g.adj.edge(cu, j, g.n_state, &self.e_start) as i64;
+                    for (k, x) in pem.ae_action.iter().enumerate() {
+                        if !got_action[k] && self.eval_le(x, s, e)? {
+                            got_action[k] = true;
+                            open -= 1;
+                        }
+                    }
+                    if open < open1 {
+                        break;
+                    }
+                    if seen[w as usize] != round {
+                        last_new = w;
+                    }
+                }
+                if open < open0 {
+                    if last_in == NONE {
+                        return lost();
+                    }
+                    walk.push(cur);
+                    cur = last_in;
+                    round += 1;
+                    break;
+                }
+                while last_new == NONE {
+                    // (going back, TLC takes the first node not visited, whatever the edge)
+                    cur = match walk.pop() {
+                        Some(b) => b,
+                        None => return lost(),
+                    };
+                    let cu = cur as usize;
+                    last_new = (0..g.adj.len(cu)).map(|j| g.adj.to(cu, j)).find(|w| link[*w as usize] == TLC_COM && seen[*w as usize] != round).unwrap_or(NONE);
+                }
+                walk.push(cur);
+                cur = last_new;
+                seen[cur as usize] = round;
+            }
+        }
+        // Back to `root` (bfsPostFix): breadth first over the states of the component, each with all
+        // its nodes in the component, to the first edge that leads to `root`.
+        let mut back: Vec<i64> = vec![];
+        if cur != root {
+            drop(seen);
+            // the nodes of the component by the state they are shown as, in the order of `members`
+            // (the first of a state, and the next after each)
+            let most = members.iter().map(|m| self.state_of(g, *m)).max().unwrap_or(0) as usize;
+            let mut first: Vec<u32> = vec![NONE; most + 1];
+            let mut next: Vec<u32> = vec![NONE; g.n_state.len()];
+            for &m in members.iter().rev() {
+                next[m as usize] = std::mem::replace(&mut first[self.state_of(g, m) as usize], m);
+            }
+            // (the state a state was reached from; the first one from itself)
+            let start = self.state_of(g, cur);
+            let mut parent: Vec<u32> = vec![NONE; first.len()];
+            parent[start as usize] = start as u32;
+            let mut queue: VecDeque<i64> = VecDeque::new();
+            let mut at = start;
+            'back: loop {
+                let mut m = first[at as usize];
+                while m != NONE {
+                    let mu = m as usize;
+                    for j in 0..g.adj.len(mu) {
+                        let w = g.adj.to(mu, j);
+                        if w == m || !self.edge_ok(ea, g.n_state, g.adj, mu, j)? {
+                            continue;
+                        }
+                        if w == root {
+                            break 'back;
+                        }
+                        let t = self.state_of(g, w);
+                        if first.get(t as usize).is_some_and(|m| *m != NONE) && parent[t as usize] == NONE {
+                            parent[t as usize] = at as u32;
+                            queue.push_back(t);
+                        }
+                    }
+                    m = next[mu];
+                }
+                at = match queue.pop_front() {
+                    Some(t) => t,
+                    None => return lost(),
+                };
+            }
+            while at != start {
+                back.push(at);
+                at = parent[at as usize] as i64;
+            }
+            back.push(start);
+        }
+        // The cycle: the walk, then the way back; TLC drops a state that repeats the one before it.
+        for &n in walk.iter().rev() {
+            let t = self.state_of(g, n);
+            if back.last() != Some(&t) {
+                back.push(t);
+            }
+        }
+        let first = self.state_of(g, root);
+        if back.last() == Some(&first) {
+            back.pop();
+        }
+        let mut cyc: Vec<i64> = vec![first];
+        cyc.extend(back.iter().rev());
+        if cyc.len() > 1 {
+            cyc.push(first);
+        }
+        let pre: Vec<i64> = pre.iter().map(|&n| self.state_of(g, n)).collect();
+        let pre_acts: Vec<Option<usize>> = pre.windows(2).map(|w| self.step_action(w[0], w[1])).collect();
+        let cyc_acts: Vec<Option<usize>> = cyc.windows(2).map(|w| self.step_action(w[0], w[1])).collect();
+        self.lasso(&pre, &pre_acts, &cyc, &cyc_acts)
+    }
+
+    /// The action of the first step from state `s` to state `t` (not asked under a VIEW).
+    fn step_action(&self, s: i64, t: i64) -> Option<usize> {
+        if self.view || s == t {
+            return None;
+        }
+        let edges = self.e_start[s as usize] as usize..self.e_start[s as usize + 1] as usize;
+        edges.into_iter().find(|e| self.e_to[*e] as i64 == t).and_then(|e| Some(self.e_act[e]).filter(|a| *a >= 0).map(|a| a as usize))
     }
 
     /// State `s` for a counterexample.
@@ -1738,20 +2183,18 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
     }
 
-    /// The counterexample that goes along `pre_nodes` and then round `cyc_nodes`, projected onto states.
-    fn lasso(&mut self, pre_nodes: &[u32], pre_edges: &[u32], cyc_nodes: &[u32], cyc_edges: &[u32], g: &Graph, act_of: &dyn Fn(u32) -> Option<usize>) -> R<CheckResult> {
+    /// The counterexample that goes through the states `pre` and then round the states `cyc`, each
+    /// step by the action given for it (under a VIEW `view_shown` finds the step and its action).
+    fn lasso(&mut self, pre: &[i64], pre_acts: &[Option<usize>], cyc: &[i64], cyc_acts: &[Option<usize>]) -> R<CheckResult> {
         let c = self.checker;
         let mut steps: Vec<TraceStep> = vec![];
         let mut last: i64 = -1;
         let view = self.view;
-        let class = std::mem::take(&mut self.n_class);
-        let state_of = |n: u32| if view { class[n as usize] } else { g.n_state[n as usize] } as i64;
-        for (i, &n) in pre_nodes.iter().enumerate() {
-            let s = state_of(n);
+        for (i, &s) in pre.iter().enumerate() {
             if s == last {
                 continue;
             }
-            let mut step = TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s };
+            let mut step = TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { pre_acts[i - 1] }, id: s };
             if let (true, Some(prev)) = (view, steps.last()) {
                 match self.view_shown(&prev.state, &step.state)? {
                     Some((t, a)) => (step.state, step.action) = (t, Some(a)),
@@ -1764,17 +2207,17 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let loop_start = steps.len() - 1;
         let mut loop_action: Option<usize> = None;
         let mut have_loop_action = false;
-        for i in 1..cyc_nodes.len() {
-            let s = state_of(cyc_nodes[i]);
+        for i in 1..cyc.len() {
+            let s = cyc[i];
             if s == last {
                 continue;
             }
-            let mut step = TraceStep { state: self.shown(s as usize)?, action: act_of(cyc_edges[i - 1]), id: s };
+            let mut step = TraceStep { state: self.shown(s as usize)?, action: cyc_acts[i - 1], id: s };
             if view {
                 match self.view_shown(&steps.last().unwrap().state, &step.state)? {
                     Some((t, a)) => (step.state, step.action) = (t, Some(a)),
                     // (TLC looks for the step back to the cycle's first state after it has printed the rest)
-                    None if i == cyc_nodes.len() - 1 => {
+                    None if i == cyc.len() - 1 => {
                         let mut r = c.result("liveness");
                         self.name_violated(&mut r, &steps, loop_start as i64);
                         r.trace = Some(steps);
@@ -1783,7 +2226,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     None => return Ok(not_recovered(c, None)),
                 }
             }
-            if i == cyc_nodes.len() - 1 {
+            if i == cyc.len() - 1 {
                 // returns to the entry state
                 loop_action = step.action;
                 have_loop_action = loop_action.is_some();
@@ -1820,6 +2263,11 @@ fn not_recovered(c: &Checker, shown: Option<CheckResult>) -> CheckResult {
     r.print_summary = false;
     r
 }
+
+/// Marks of a node in `Liveness::tlc_search`, above the numbers of the nodes: its component is the
+/// one being looked at, or has been.
+const TLC_COM: u32 = u32::MAX - 1;
+const TLC_DONE: u32 = u32::MAX;
 
 /// The edges of the product graph: those of node `n` are `start[n]..start[n + 1]` in `to` (the node
 /// reached) and `place` (the edge of the state graph it comes from, as its place among the edges of
@@ -1863,6 +2311,14 @@ impl Places {
             Places::B4(v) => v[i],
         }
     }
+    /// Moves the last `k` of the numbers `from..to` before the others.
+    fn rotate(&mut self, from: usize, to: usize, k: usize) {
+        match self {
+            Places::B1(v) => v[from..to].rotate_right(k),
+            Places::B2(v) => v[from..to].rotate_right(k),
+            Places::B4(v) => v[from..to].rotate_right(k),
+        }
+    }
 }
 impl Adj {
     #[inline]
@@ -1878,6 +2334,70 @@ impl Adj {
     #[inline]
     fn edge(&self, n: usize, j: usize, n_state: &[u32], e_start: &[u32]) -> u32 {
         e_start[n_state[n] as usize] + self.place.get(self.start[n] + j)
+    }
+}
+
+/// Puts the edges of the product graph of a tableau in the order TLC has them in, as far as that
+/// order is TLC's own choice. TLC gives a node its edges when its state is expanded, the successor
+/// states in the order of a hash table (TableauLiveChecker.addNextState: nothing to follow there, the
+/// edges stay as they are). But a node that is first met when its state has been expanded already
+/// gets them at once, from the steps of the state taken again: the stuttering step first, then the
+/// steps in the order of the actions (the other addNextState). Which nodes those are does not depend
+/// on the order of anything: the states are expanded in the order of their numbers, and what is met
+/// before a state is expanded is all that the nodes of the earlier states lead to. The witnesses
+/// `targets` that are edges are found again where they have moved to.
+#[cold]
+#[inline(never)]
+fn tlc_order(n_state: &[u32], adj: &mut Adj, init_nodes: &[u32], s_count: usize, targets: &mut [(u32, i64)]) {
+    const NONE: u32 = u32::MAX;
+    let at: Vec<u32> = targets.iter().map(|t| if t.1 < 0 { 0 } else { adj.place.get(adj.start[t.0 as usize] + t.1 as usize) }).collect();
+    let to: Vec<u32> = targets.iter().map(|t| if t.1 < 0 { 0 } else { adj.to(t.0 as usize, t.1 as usize) }).collect();
+    // the nodes met of each state that is still to be expanded, as a list through `next`
+    let mut head: Vec<u32> = vec![NONE; s_count];
+    let mut next: Vec<u32> = vec![NONE; n_state.len()];
+    let mut met: Vec<bool> = vec![false; n_state.len()];
+    for &n in init_nodes.iter().rev() {
+        met[n as usize] = true;
+        next[n as usize] = std::mem::replace(&mut head[n_state[n as usize] as usize], n);
+    }
+    let mut late: Vec<u32> = vec![];
+    let mut todo: Vec<u32> = vec![];
+    for s in 0..s_count {
+        let mut n = head[s];
+        while n != NONE {
+            todo.push(n);
+            n = next[n as usize];
+        }
+        while let Some(n) = todo.pop() {
+            for &w in &adj.to[adj.start[n as usize]..adj.start[n as usize + 1]] {
+                if met[w as usize] {
+                    continue;
+                }
+                met[w as usize] = true;
+                let t = n_state[w as usize] as usize;
+                if t > s {
+                    next[w as usize] = std::mem::replace(&mut head[t], w);
+                } else {
+                    late.push(w);
+                    todo.push(w);
+                }
+            }
+        }
+    }
+    drop((head, next, met));
+    // met late: the edges that stay in the node's state go first
+    for w in late {
+        let (from, to) = (adj.start[w as usize], adj.start[w as usize + 1]);
+        let stays = |e: &usize| n_state[adj.to[*e] as usize] == n_state[w as usize];
+        if let Some(a) = (from..to).find(stays) {
+            let k = (a..to).take_while(stays).count();
+            adj.to[from..a + k].rotate_right(k);
+            adj.place.rotate(from, a + k, k);
+        }
+    }
+    for (i, t) in targets.iter_mut().enumerate().filter(|t| t.1 .1 >= 0) {
+        let n = t.0 as usize;
+        t.1 = (0..adj.len(n)).find(|j| adj.to(n, *j) == to[i] && adj.place.get(adj.start[n] + j) == at[i]).unwrap() as i64;
     }
 }
 
