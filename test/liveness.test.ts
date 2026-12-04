@@ -230,13 +230,14 @@ for (const [spec, prop, status, states] of PADDED) {
   }
 }
 // A predicate that prints, by way of a name its LET defines: the search must not evaluate it in every state
-// it expands, or the output changes. The check on kept states asks for it in 32 states before it finds
-// the counterexample (TLC, which evaluates every predicate in every state, prints 154 lines).
+// it expands, or the output changes. The check on kept states asks for it in 33 states before it has
+// TLC's counterexample (32 to find one, and one more on the way to TLC's; TLC, which evaluates every
+// predicate in every state, prints 154 lines).
 test('Padded Half Says: a predicate with an effect is evaluated when the check asks, as on kept states', () => {
   const cfg = padded('Half', 'Says', '');
   const one = check('Padded', cfg);
   assert.equal(one.status, 13, one.stdout);
-  assert.equal((one.stdout.match(/^<<"count", \d>>$/gm) ?? []).length, 32);
+  assert.equal((one.stdout.match(/^<<"count", \d>>$/gm) ?? []).length, 33);
   assert.equal(scrub(check('Padded', cfg + 'CONSTRAINT NoLimit\n').stdout), scrub(one.stdout));
   assert.equal(scrub(check('Padded', cfg, ['-workers', '3'], PAR).stdout), scrub(one.stdout));
 });
@@ -292,6 +293,38 @@ test('Ring: the 20,000 states of a counterexample are found again by the ways th
   assert.match(one.stdout, /^40003 states generated, 40000 distinct states found, 0 states left on queue\.$/m);
   assert.equal(scrub(check('Ring', cfg + 'CONSTRAINT NoLimit\n').stdout), scrub(one.stdout));
 });
+
+// Which counterexample is printed: the component TLC completes first, the shortest way to the node it
+// was entered by, and TLC's walk through it and back. In these TLC prints the same behaviour whatever
+// -fp is (27 values tried, Java TLC 2026.11.06), and that is the one expected: the states as x y f, the
+// steps, and the line that closes it. Before, other ones were printed.
+const LASSO: [string, string, string, string, string][] = [
+  ['S5', 'P4', '', '0 0 <<0, 0>>|0 0 <<0, 1>>', 'Initial predicate|Bump(2)|Back to state 1: <Clear'],
+  ['S1', 'P2', 'VIEW W\n', '0 0 <<0, 0>>|1 0 <<0, 0>>|2 0 <<0, 0>>', 'Initial predicate|Inc|Inc|Back to state 1: <Reset'],
+  ['S9', 'P5', 'VIEW W\n', '0 0 <<0, 0>>|1 0 <<0, 0>>|2 0 <<0, 0>>', 'Initial predicate|Inc|Inc|Back to state 1: <Reset'],
+  ['S4', 'P8', 'VIEW W\n', '0 0 <<0, 0>>|1 0 <<0, 0>>|2 0 <<0, 0>>', 'Initial predicate|Inc|Inc|Back to state 1: <Reset'],
+  ['S5', 'P4', 'VIEW V\n', '0 0 <<0, 0>>', 'Initial predicate|State 2: Stuttering'],
+  ['S6', 'P6', 'VIEW V\n', '0 0 <<0, 0>>', 'Initial predicate|State 2: Stuttering'],
+  // without fairness TLC stutters in the initial state, also when several properties are violated
+  // (before: three more states and back to the second, or one more state)
+  ['Base', 'P2', '', '0 0 <<0, 0>>', 'Initial predicate|State 2: Stuttering'],
+  ['Base', 'P2 P4 P1', '', '0 0 <<0, 0>>', 'Initial predicate|State 2: Stuttering'],
+];
+for (const [spec, prop, view, states, steps] of LASSO) {
+  test(`Lasso ${spec} ${prop}${view ? ' ' + view.trim() : ''}: the counterexample is the one TLC chooses`, () => {
+    const cfg = `SPECIFICATION ${spec}\nPROPERTY ${prop}\nCHECK_DEADLOCK FALSE\n${view}`;
+    const one = check('Lasso', cfg);
+    assert.equal(one.status, 13, one.stdout);
+    const got = [...one.stdout.matchAll(/^\/\\ f = (.*)\n\/\\ x = (\d)\n\/\\ y = (\d)$/gm)].map((m) => `${m[2]} ${m[3]} ${m[1]}`);
+    assert.equal(got.join('|'), states, one.stdout);
+    const lines = [...one.stdout.matchAll(/^State \d+: <([^ >]+(?: predicate)?)|^(Back to state \d+: <\w+)|^(State \d+: Stuttering)$/gm)].map((m) => m[1] ?? m[2] ?? m[3]);
+    assert.equal(lines.join('|'), steps, one.stdout);
+    // with the states kept, with several workers, and when the check comes only at the end
+    assert.equal(scrub(check('Lasso', cfg + 'CONSTRAINT NoLimit\n').stdout), scrub(one.stdout));
+    assert.equal(scrub(check('Lasso', cfg, ['-workers', '3'], PAR).stdout), scrub(one.stdout));
+    assert.equal(scrub(check('Lasso', cfg, ['-lncheck', 'final']).stdout), scrub(one.stdout));
+  });
+}
 
 // Peak resident memory without the states: 46,656 states under the VIEW, each with a payload of 600
 // numbers of which the states share little. The run needs 100 MB with one worker and 300 MB with four;

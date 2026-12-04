@@ -752,8 +752,35 @@ SYMMETRY also the state each step really leads to, as a row of value ids). `live
 properties" into a disjunction of branches, each a tableau formula plus possible-error models of `[]<>`
 and `<>[]` conditions, as TLC does. A check (`check_group`) builds the product of the state graph and the
 tableau, finds its strongly connected components (edges that break a `<>[]` condition are left out) and
-looks for one that fulfils every promise and every `[]<>` condition; the counterexample is a shortest
-path into the component and a cycle through the witnesses.
+looks for one that fulfils every promise and every `[]<>` condition.
+
+Which component, which way into it and which cycle are TLC's choices, and they are made again once a
+violation is known (`Liveness::tlc_choice`; a run without a violation does none of this). TLC checks
+the models one after the other, each over the whole graph (`LiveWorker.checkSccs`): a depth-first
+search from the initial nodes that follows the last edge of a node first and puts off what lies
+behind an edge the model rules out, and the first component completed that fulfils the model is the
+one (`tlc_search`; models that rule out the same edges meet the same components in the same order,
+so one search does for all of them). The counterexample is a shortest path to the node the component was entered by,
+then a walk from there that goes for each condition in turn and a shortest way back
+(`tlc_trace`, after `printTrace`, `dfsPostFix` and `bfsPostFix`); a walk that goes nowhere is
+printed as stuttering. All of this depends on the order of a node's edges. TLC has the successors
+of a state in the order of a hash table of fingerprints, which differs with `-fp` and cannot be
+followed; only a node first met after its state was expanded gets its edges in an order of TLC's
+own, the stuttering step first and then the steps by action (`tlc_order`), and without a tableau
+there is one node per state. So the counterexample is TLC's where TLC prints the same one whatever
+`-fp` is (measured with six values of `-fp` on two corpora of small models whose predicates can
+always be evaluated: all 100 such configurations with and without a VIEW, 9 of 11 under SYMMETRY,
+where every step is an edge here and TLC leaves some out), and one built by the same rules otherwise, which need not be one TLC prints
+(it is one of the six in 309 of 469 such configurations, 28 of 69 under SYMMETRY). Not followed:
+when the way back ends in a state with the fingerprint of the first one, TLC prints that state again
+and a stuttering line. If the second search fails (it may ask for a predicate in a state where the
+first did not, and that may be an error), the counterexample is the old one: a shortest path into
+the component the first search found and a cycle through its witnesses (`counterexample`). The
+second search is one more pass over the graph for each group of models up to the one violated. It
+costs about what the old search for the lasso did: on models of 20,000 states with trivial steps a
+run that finds a violation takes from 19 % fewer to 1.8 % more instructions than before (the most
+for a `~>` property, where the graph has a tableau; the behaviour printed is another one and often
+shorter, which is most of the difference), and a run that finds none does the same work as before.
 
 Where the values of the predicates come from is one of two things, decided before the search
 (`PreparedLiveness::plan`, in `model_check`):
@@ -842,8 +869,9 @@ before it that has the node's fingerprint (`view_shown`), as TLC recovers it. Wh
 graph has the step of another state with that view) TLC fails, and so does the run here: a liveness
 check ends with TLC's exception and exit status 1 (`not_recovered`); during the search TLC drops the
 counterexample and goes on with graphs that lack something (`Checker::onfly_lost`, which
-`view_product` takes into account). Which counterexample is printed is not always TLC's choice, with
-or without a VIEW, so the run may fail this way where TLC prints another one, or the reverse. SYMMETRY is not treated
+`view_product` takes into account). Which counterexample is printed is TLC's choice only where TLC's
+does not depend on `-fp` (see above), so the run may fail this way where TLC prints another one, or
+the reverse. SYMMETRY is not treated
 this way: every step is an edge there, as before. Cost on `test/liveness/Padded` (N = 6, K = 5,
 P = 600, `Fair`, `Finishes`, `VIEW View`, 46,656 states, one worker): 10.90 instead of 10.31 billion
 instructions, 104 instead of 102 MB; with the states kept (P = 100 and a CONSTRAINT) 5.49 instead of
