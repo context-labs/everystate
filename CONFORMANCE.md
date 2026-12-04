@@ -66,8 +66,14 @@ from the Java implementation, and the community-module operators (21 of 21 runna
 
 ## Known differences from TLC
 
-- A liveness violation prints "Temporal properties were violated." as TLC 2.19 does; newer TLC
-  names the violated properties.
+- `-json` has one name for a liveness violation, the first of the properties that the counterexample
+  violates; the text names them all, as TLC does. (The Java stand-in prints "Temporal properties
+  were violated." as TLC 2.19 does.)
+- A temporal property that reads `TLCGet("level")`: the verdict can differ, with a VIEW and without.
+  TLC takes the level from the state it has at hand when it evaluates a predicate: the level the
+  state was found at for a state it expands, one more than that of the state it comes from for a
+  successor, which is how the tableau sees most states. everystate evaluates a predicate once for a
+  state and not with those levels. (Invariants and action properties agree.)
 - TLC's warnings and the "Trace exploration spec path" line are not printed.
 - Error messages about a value. TLC has some three hundred, and breaks the value into lines of 80 columns
   in nearly all of them. Here the messages of the standard modules' operators about an argument ("The
@@ -166,9 +172,6 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   `java -cp install tlc2.TLC ...` (`IOExec`) runs everystate where `java` is everystate's stand-in;
   a real Java refuses the binary ("Invalid or corrupt jarfile") and the specification gets its
   exit value 1.
-- An action inside an instance with substitutions (`I!Step`, or `Step` after `INSTANCE M`): TLC
-  names every step by it after the operator and locates it at the INSTANCE statement; everystate
-  locates it where the part of the action is written in the instantiated module.
 - The value of `DOMAIN f` is printed by what `f` is equal to: `1..n` when the domain is `1..n`, an
   enumerated set otherwise. TLC prints it by how `f` was made: `1..n` for a tuple or a sequence,
   `a..b` for `[i \in a..b |-> e]` (also after EXCEPT), an enumerated set for `[i \in {1, 2} |-> e]`
@@ -176,10 +179,15 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   `G == [i \in {1, 2} |-> i]`, `DOMAIN F` is `{2, 3, 4}` here and `2..4` in TLC, and `DOMAIN G` is
   `1..2` here and `{1, 2}` in TLC. (`DOMAIN` written in front of the constructor itself is the
   constructor's set in both.) The sets are equal and states have the same fingerprints.
-- An action that is a conjunction list with one item (`A == /\ x' = 1`, or such a list as a
-  disjunct): TLC names the step after the definition the list is in and locates it from the bullet;
-  everystate locates it at the item, and names it after an operator the item applies. The line of
-  the coverage report has TLC's position.
+- `conform` knows the actions by their own names also where they are parts of one action to TLC: an
+  operator of an instance with substitutions (`I!Step`: a step is `Send`, not `I!Step`), a
+  conjunction list with one item (`N == /\ A`: a step is `A`, not `N`).
+- An operator of an instance that is defined in a LET (`LET J == INSTANCE M WITH ... IN J!Step`): TLC
+  names the step `J!Step` and locates it at the definition of `J`; everystate names it after the
+  definition the LET is in and locates it where the operator is applied.
+- An operator constant replaced by a definition (`CONSTANT Op <- MyOp`) and applied as an action: TLC
+  names the step `MyOp(3)` and locates it in the body of `MyOp`; everystate names it after the
+  definition `Op(3)` is written in and locates it there.
 - A POSTCONDITION whose definition is a constant, such as `Post == FALSE`: TLC rejects it after a
   run without a violation ("The post condition Post cannot be a constant.") and, after a violation,
   silently evaluates no postcondition at all. everystate evaluates it like any other.

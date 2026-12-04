@@ -6,6 +6,7 @@
 // `also` lists further module files the root module extends or instantiates.
 const m = (name, ext, body) => `---- MODULE ${name} ----\nEXTENDS ${ext}\n${body}\n====\n`;
 const INV = 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n';
+const INV0 = 'INIT Init\nNEXT Next\nINVARIANT Inv\n';
 // issue 10: a definition whose value is a lazy filtered set, first read inside Print, kept its first value
 const stale = (R, Inv, extra = '') => m('T', 'TLC, FiniteSets, Naturals', `VARIABLE b\n${extra}\nR == ${R}\nId(x) == x\nInit == b = FALSE\nNext == b' = TRUE\nInv == ${Inv}`);
 const P = 'Print(0, R = {})';
@@ -123,6 +124,12 @@ export const cases = [
   { name: 'step-predicate-action-constraint', file: 'StepPair.tla', cfg: 'SPECIFICATION Spec\nACTION_CONSTRAINT C1\nCHECK_DEADLOCK FALSE\n' },
   // labels and subexpression selectors (TLA+ version 2), and three uses that SANY rejects
   { name: 'labels-and-subexpression-selectors', file: 'Labels.tla', also: ['LabelsBase.tla'] },
+  // what TLC does not take apart (test/cli.test.ts has the names of the steps)
+  { name: 'conjunction-lists-with-one-item', file: 'Bullets.tla' },
+  { name: 'actions-of-instances', file: 'Held.tla', cfg: INV0, also: ['HeldInner.tla', 'HeldMid.tla'] },
+  { name: 'actions-of-an-instance-as-the-specification', file: 'Held.tla', cfg: 'SPECIFICATION Through\n', also: ['HeldInner.tla', 'HeldMid.tla'] },
+  { name: 'actions-of-an-instance-without-a-name', file: 'HeldBare.tla', cfg: INV0, also: ['HeldInner.tla'] },
+  { name: 'actions-of-instances-without-with', file: 'HeldSame.tla', cfg: INV0, also: ['HeldInner.tla'] },
   ...[['label-not-found', 'F == lab:: 1', 'F!other'], ['label-without-bound-identifier', 'F == \\A i \\in {1} : lab:: i = 1', 'F!lab'], ['selector-of-missing-operand', 'F == <<1, 2>>', 'F!3']]
     .map(([n, def, e]) => ({ name: n, cfg: 'INIT Init\nNEXT Next\n', tla: m('T', 'Naturals', `VARIABLE b\n${def}\nInit == b = ${e}\nNext == UNCHANGED b`) })),
   // issue 59: `X <- [M]Def` where the specification reaches the standard module M only through another one

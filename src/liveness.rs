@@ -826,25 +826,41 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
         })
     }
-    /// The property that a counterexample is reported for, as TLC decides it: the first PROPERTY of the
-    /// configuration that the behaviour violates (`loop_to`: where it goes on from after its last
-    /// state; negative: it stutters). None when that cannot be told.
-    fn violated(&self, steps: &[TraceStep], loop_to: i64) -> Option<String> {
+    /// The properties that a counterexample is reported for, as TLC decides it: every PROPERTY of the
+    /// configuration that the behaviour violates, in that order (`loop_to`: where it goes on from after
+    /// its last state; negative: it stutters). TLC evaluates each one on the states it prints, so there
+    /// may be none: under a VIEW they need not be a behaviour that the graph has.
+    fn violated(&self, steps: &[TraceStep], loop_to: i64) -> Vec<String> {
         let names = &self.model.live_props;
-        if names.iter().all(|p| p.name == names[0].name) {
-            return names.first().map(|p| p.name.clone());
+        // (one property, and the states are a behaviour of the graph: it is the one, and a predicate
+        // that prints is not evaluated once more)
+        if self.model.view.is_none() && self.model.symmetry.is_none() && names.iter().all(|p| p.name == names[0].name) {
+            return names.first().map(|p| p.name.clone()).into_iter().collect();
         }
         let st: Vec<StateRef> = steps.iter().map(|s| s.state.clone()).collect();
-        let back = if loop_to < 0 { st.len().checked_sub(1)? } else { loop_to as usize };
+        let back = if loop_to < 0 { st.len().saturating_sub(1) } else { loop_to as usize };
+        let mut out: Vec<String> = vec![];
         if back >= st.len() || self.props.len() != names.len() {
-            return None;
+            return out;
         }
         for (p, x) in names.iter().zip(&self.props) {
-            if !*self.on_lasso(x, &st, back).ok()?.first()? {
-                return Some(p.name.clone());
+            // (a property that cannot be evaluated here is left out, as in TLC)
+            if !out.contains(&p.name) && matches!(self.on_lasso(x, &st, back).as_deref(), Ok([false, ..])) {
+                out.push(p.name.clone());
             }
         }
-        None
+        out
+    }
+    /// Puts the properties that the counterexample of `r` violates into it. `-json` has one name: the
+    /// first of them, or the only PROPERTY there is.
+    fn name_violated(&self, r: &mut CheckResult, steps: &[TraceStep], loop_to: i64) {
+        r.violated = self.violated(steps, loop_to);
+        let names = &self.model.live_props;
+        r.name = match r.violated.first() {
+            Some(n) => Some(n.clone()),
+            None if names.iter().all(|p| p.name == names[0].name) => names.first().map(|p| p.name.clone()),
+            None => None,
+        };
     }
 
     /// Normalise the temporal formulas; returns the number of tableau branches (0 = nothing to check).
@@ -1760,6 +1776,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     // (TLC looks for the step back to the cycle's first state after it has printed the rest)
                     None if i == cyc_nodes.len() - 1 => {
                         let mut r = c.result("liveness");
+                        self.name_violated(&mut r, &steps, loop_start as i64);
                         r.trace = Some(steps);
                         return Ok(not_recovered(c, Some(r)));
                     }
@@ -1782,7 +1799,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let stutter = steps.len() - 1 == loop_start && !have_loop_action;
         let mut r = c.result("liveness");
         let loop_to = if stutter { -1 } else { loop_start as i64 };
-        r.name = self.violated(&steps, loop_to);
+        self.name_violated(&mut r, &steps, loop_to);
         r.trace = Some(steps);
         r.loop_to = Some(loop_to);
         r.loop_action = loop_action;
@@ -2340,7 +2357,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
                     continue;
                 }
                 let mut r = c.result("liveness");
-                r.name = live.violated(&steps, -1);
+                live.name_violated(&mut r, &steps, -1);
                 r.trace = Some(steps);
                 r.loop_to = Some(-1);
                 r.finite = true;
@@ -2602,10 +2619,11 @@ fn action_record(model: &Model, a: Option<usize>) -> Value {
         None => return make_record(&names, vec![Value::Str(str_id("UnnamedAction")), at(&[0; 4], "--TLA+ BUILTINS--")]),
     };
     let mut vals = vec![Value::Str(str_id(&a.name)), at(&a.loc, &a.module)];
-    if !a.param_vals.is_empty() {
-        let params: Vec<StrId> = a.param_vals.iter().map(|(n, _)| str_id(n)).collect();
+    let context = a.context();
+    if !context.is_empty() {
+        let params: Vec<StrId> = context.iter().map(|(n, _)| str_id(n)).collect();
         names.push(str_id("context"));
-        vals.push(make_record(&params, a.param_vals.iter().map(|(_, v)| v.clone()).collect()));
+        vals.push(make_record(&params, context.iter().map(|(_, v)| v.clone()).collect()));
         names.push(str_id("parameters"));
         vals.push(Value::Tuple(TupleV::rc(params.iter().map(|n| Value::Str(*n)).collect())));
     }

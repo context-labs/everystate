@@ -2098,5 +2098,30 @@
   "exit": 13,
   "generated": 29,
   "distinct": 8
+ },
+ "conjunction-lists-with-one-item": {
+  "exit": 12,
+  "generated": 17,
+  "distinct": 17
+ },
+ "actions-of-instances": {
+  "exit": 12,
+  "generated": 15,
+  "distinct": 15
+ },
+ "actions-of-an-instance-as-the-specification": {
+  "exit": 11,
+  "generated": 3,
+  "distinct": 3
+ },
+ "actions-of-an-instance-without-a-name": {
+  "exit": 12,
+  "generated": 6,
+  "distinct": 6
+ },
+ "actions-of-instances-without-with": {
+  "exit": 12,
+  "generated": 5,
+  "distinct": 5
  }
 }

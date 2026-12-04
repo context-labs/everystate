@@ -25,6 +25,46 @@ pub struct Action {
     pub e: N,
     pub ctx: C,
     pub cover: Cover,
+    /// What this part of the next-state relation is by itself, where the fields above are those of
+    /// something TLC does not take apart (`Builder::hold`).
+    pub part: Option<Box<Part>>,
+}
+/// An action's own name, parameters with their values, and position.
+pub struct Part {
+    pub name: String,
+    pub params: String,
+    pub param_vals: Vec<(String, Value)>,
+    pub loc: Loc,
+    pub module: String,
+}
+impl Action {
+    /// What `conform` knows the action by: its own name and parameters, also inside something that is
+    /// one action to TLC.
+    pub fn part_name(&self) -> &str {
+        self.part.as_ref().map_or(&self.name, |p| &p.name)
+    }
+    pub fn part_params(&self) -> &str {
+        self.part.as_ref().map_or(&self.params, |p| &p.params)
+    }
+    pub fn part_vals(&self) -> &[(String, Value)] {
+        self.part.as_ref().map_or(&self.param_vals, |p| &p.param_vals)
+    }
+    /// The parameters as TLC's record of the action has them (its context, by name): of two with one
+    /// name, a parameter of an instance and one of its operator, the first.
+    pub fn context(&self) -> Vec<&(String, Value)> {
+        let mut out: Vec<&(String, Value)> = vec![];
+        for p in &self.param_vals {
+            if !out.iter().any(|q| q.0 == p.0) {
+                out.push(p);
+            }
+        }
+        out
+    }
+    /// The line of a behaviour for a step by the action alone (`conform -behavior`).
+    pub fn part_label(&self) -> String {
+        let (loc, module) = self.part.as_ref().map_or((&self.loc, &self.module), |p| (&p.loc, &p.module));
+        format!("<{}{} line {}, col {} to line {}, col {} of module {}>", self.part_name(), self.part_params(), loc[0], loc[1], loc[2], loc[3], module)
+    }
 }
 /// What TLC's coverage report (`-coverage`) knows an action or an initial predicate by. TLC does not
 /// always cut the next-state relation where `split` does: an operator of an instance with substitutions
@@ -302,10 +342,38 @@ impl Builder {
         (format!("({})", vals.join(",")), pairs)
     }
 
+    /// What TLC does not take apart (`InDef::held`) is one action to it: an operator of an instance with
+    /// substitutions, named after the operator and located at the INSTANCE statement, and a conjunction
+    /// with one item, an action of the definition it is in, from its bullet (Tool.getActions). The
+    /// actions made of it, those from `from` on, are shown as that one; `part` keeps what they are.
+    fn hold(&mut self, from: usize, name: &str, params: (String, Vec<(String, Value)>), loc: Loc, module: Name) {
+        for a in &mut self.actions[from..] {
+            let own = Part {
+                name: std::mem::replace(&mut a.name, name.to_string()),
+                params: std::mem::replace(&mut a.params, params.0.clone()),
+                param_vals: std::mem::replace(&mut a.param_vals, params.1.clone()),
+                loc: std::mem::replace(&mut a.loc, loc),
+                module: std::mem::replace(&mut a.module, name_str(module).to_string()),
+            };
+            // (inside something held that is itself inside something held: what it was first)
+            a.part.get_or_insert_with(|| Box::new(own));
+        }
+    }
+
     /// `nm` and `params`: the definition `e` is in, as TLC names an action of it.
     fn split(&mut self, e: N, ctx: &C, nm: &str, params: &'static [Param], module: &str, within: &InDef) -> R<()> {
+        let inner = within.through(e, module);
+        let from = self.actions.len();
+        self.parts(e, ctx, nm, params, module, &inner)?;
+        if let (None, Some((_, loc, m))) = (within.held, inner.held) {
+            let shown = self.param_str(params, ctx);
+            self.hold(from, nm, shown, loc, m);
+        }
+        Ok(())
+    }
+    /// `split`, past what stands in front of `e`.
+    fn parts(&mut self, e: N, ctx: &C, nm: &str, params: &'static [Param], module: &str, within: &InDef) -> R<()> {
         let ev = self.ev;
-        let within = &within.through(e, module);
         match &e.e {
             E::Let { defs, body } => return self.split(body, &ev.bind_let(defs, ctx), nm, params, module, within),
             E::App { .. } => {
@@ -332,7 +400,7 @@ impl Builder {
                         }
                     }
                     let cover = InDef { body: None, ..inner }.cover(e, module);
-                    self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
+                    self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
                     return Ok(());
                 }
                 if let Res::Def(rd) = r {
@@ -345,7 +413,20 @@ impl Builder {
                                     while let Some(inst) = &orig.inst {
                                         orig = inst.orig;
                                     }
-                                    self.split(b, &c, &an.to_string(), &orig.params, &orig.module.to_string(), &InDef::of(d, within))?;
+                                    let inner = InDef::of(d, within);
+                                    let from = self.actions.len();
+                                    self.split(b, &c, &an.to_string(), &orig.params, &orig.module.to_string(), &inner)?;
+                                    if let (None, Some((_, loc, m))) = (within.held, inner.held) {
+                                        // (the parameters of the instances come first: `J(k)!Op(a)` is `J!Op(k,a)`)
+                                        let mut vals = vec![];
+                                        for (p, a) in d.params.iter().zip(args).take(d.params.len() - orig.params.len()) {
+                                            vals.push((p.name.to_string(), ev.eval(a, ctx).unwrap_or(Value::Undef)));
+                                        }
+                                        vals.extend(self.param_str(&orig.params, &c).1);
+                                        let shown: Vec<String> = vals.iter().map(|(_, v)| if matches!(v, Value::Undef) { "?".to_string() } else { fmt(v) }).collect();
+                                        let text = if shown.is_empty() { String::new() } else { format!("({})", shown.join(",")) };
+                                        self.hold(from, &an.to_string(), (text, vals), loc, m);
+                                    }
                                     return Ok(true);
                                 }
                                 Ok(false)
@@ -359,7 +440,7 @@ impl Builder {
                         }
                         // (to TLC this is a part of the definition it is written in, named after the operator applied)
                         let cover = if within.held.is_some() { within.cover(e, module) } else { InDef { body: None, ..InDef::of(rd, within) }.cover(e, module) };
-                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
+                        self.actions.push(Action { name: an.to_string(), params: String::new(), param_vals: vec![], loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
                         return Ok(());
                     }
                 }
@@ -407,7 +488,7 @@ impl Builder {
             },
             None => within.cover(e, module),
         };
-        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover });
+        self.actions.push(Action { name: nm.to_string(), params, param_vals, loc: e.loc, module: module.to_string(), e, ctx: ctx.clone(), cover, part: None });
         Ok(())
     }
 
@@ -820,6 +901,9 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         let nm = if nm.is_empty() { "Action".to_string() } else { nm };
         let held = b.next_subs.take().map(|(loc, m)| (e as *const Node as usize, loc, m));
         b.split(e, &ctx, &nm, &[], root_name, &InDef { held, ..InDef::default() })?;
+        if let Some((_, loc, m)) = held {
+            b.hold(0, &nm, (String::new(), vec![]), loc, m);
+        }
     }
 
     // ---- properties ----

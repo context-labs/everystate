@@ -726,7 +726,9 @@ are not (Flips S5 P3 under V: holds with most indexes, violated with 7 and 57).
   successor of the previously printed state with that fingerprint. The graph may have a step there
   that this state does not take (the step of another state with its view); then `getState` throws
   `EvalException(TLC_FAILED_TO_RECOVER_NEXT)`, "Failed to recover the next state from its
-  fingerprint.":
+  fingerprint." (the exception's text is made by `MP.getMessage(2117)`, so in `-tool` mode it is
+  framed, `@!@!@STARTMSG 2117:0 @!@!@ ... @!@!@ENDMSG 2117 @!@!@`, inside the message 1000 that
+  reports the exception):
   - in a liveness counterexample (L/LiveWorker.java `printTrace`) TLC ends with "TLC threw an
     unexpected exception ... tlc2.tool.EvalException", exit status 1 and no last lines: before it
     prints anything when a state of the prefix or of the cycle is missing, after the states when
