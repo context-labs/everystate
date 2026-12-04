@@ -850,6 +850,10 @@ pub struct Checker<'a> {
     /// Safety-shaped temporal properties, checked as each state is expanded (liveness.rs, `Onfly`); None
     /// when the model has none, which is all other models pay (one test per expanded state).
     pub(crate) onfly: Option<Box<crate::liveness::Onfly>>,
+    /// Under a VIEW: the branch whose counterexample TLC could not print during the search, and the
+    /// state that was expanded then (liveness.rs, `expanded`); the graphs TLC checks afterwards lack
+    /// what that cost them (`Liveness::view_product`).
+    pub(crate) onfly_lost: Option<(usize, usize)>,
     /// Temporal properties whose predicates are evaluated as each state is expanded (liveness.rs,
     /// `LiveBits`): the graph is recorded there with their values, not in `steps`, and the states are
     /// released as in `lean`.
@@ -1019,6 +1023,7 @@ impl<'a> Checker<'a> {
             live: None,
             live_next: usize::MAX,
             onfly: None,
+            onfly_lost: None,
             bits: None,
             live_hit: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2716,6 +2721,34 @@ impl<'a> Checker<'a> {
         }
         Err(Box::new(Fail::Check { status: "error", message: "a step of the state graph was not found again".into() }))
     }
+    /// The steps of `from` inside the model, in the order the search takes them: the states they lead
+    /// to, their actions, and the number of the state the search kept for each fingerprint (u32::MAX:
+    /// one it never met, which a state that is not kept for its own fingerprint may lead to).
+    pub(crate) fn steps_from(&self, from: &StateRef) -> R<(Vec<StateRef>, Vec<u32>, Vec<u32>)> {
+        let m = self.model;
+        let (mut succs, mut acts) = (vec![], vec![]);
+        let extra = self.ev.extra_generated.get();
+        let r = self.successors(from, &mut succs, &mut acts);
+        self.ev.extra_generated.set(extra);
+        r?;
+        let (mut to, mut by, mut class) = (vec![], vec![], vec![]);
+        'next: for (t, a) in succs.into_iter().zip(acts) {
+            for c in &m.constraints {
+                if !self.eval_pred(c, &t, None)? {
+                    continue 'next;
+                }
+            }
+            for c in &m.action_constraints {
+                if !self.eval_pred(c, from, Some(&t))? {
+                    continue 'next;
+                }
+            }
+            class.push(self.fps.get(self.fingerprint(&t)?).unwrap_or(u32::MAX));
+            to.push(t);
+            by.push(a);
+        }
+        Ok((to, by, class))
+    }
     /// Taking the steps of the search again gives the same states and has no effect, and nothing
     /// reads the states the search has left behind: a state that was released can be found again.
     pub(crate) fn can_take_again(&self) -> bool {
@@ -3155,6 +3188,11 @@ impl<'a> Checker<'a> {
                             b.to.push(id as u32);
                             b.act.push(ai as u32);
                             b.aux.push(b.plan.step_word(&s, &t, ai) | class as u64);
+                            if b.plan.view {
+                                let mut b = self.bits.take().unwrap();
+                                b.plan.eval_step(self, &t, &mut b.srow);
+                                self.bits = Some(b);
+                            }
                             if keep_steps {
                                 step_states.push(t.clone());
                             }

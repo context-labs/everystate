@@ -887,6 +887,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         rep.msg(2189, 0, "Computing initial states...");
     }
     report(&rep, &model, &res, t0);
+    if res.exit == Some(1) {
+        return 1; // liveness.rs, `not_recovered`: TLC ends with the exception, without its last line
+    }
     finish(exit_of(&res))
 }
 
@@ -1094,6 +1097,11 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             rep.msg(2116, 1, "Temporal properties were violated.\n");
             rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
             print_trace(rep, model, res);
+            if let (Some(m), Some(code)) = (&res.message, res.code) {
+                // under a VIEW: TLC did not find the step back to the cycle (liveness.rs, `not_recovered`)
+                rep.msg(code, 1, m);
+                return;
+            }
             if res.finite {
                 // found during the search: the behaviour ends in its last state (TLC prints no stuttering line)
                 post(res);

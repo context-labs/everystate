@@ -695,6 +695,53 @@ EAAction[])` indexing shared `checkState` / `checkAction` arrays. Message 2212
    `Back to state N: <action location>` where N is the cycle state's number and the action is the one
    leading back to it (non-tool template `"Back to state %1%: %2%\n"`, O/MP.java:728-746).
 
+### 7.5 Temporal properties under a VIEW
+
+The behaviour graph is keyed by the fingerprint, which under a VIEW is that of the view's value, so
+states with one view are one node (L/LiveCheck.java `addNextState`, L/TableauNodePtrTable.java). The
+graph is built from what the search hands over: the state it expands (the first state found with
+that fingerprint) and the set of its successors inside the model (`SetOfStates`, without repeated
+states, **iterated in the order of its hash buckets**, which depends on `-fp`; the default index is
+random). Consequently verdicts and counterexamples can differ from run to run with one worker. Run
+on the models of `test/liveness` (Turns, Flips): some verdicts are the same for every `-fp`, others
+are not (Flips S5 P3 under V: holds with most indexes, violated with 7 and 57).
+
+- **Without a tableau** (`LiveChecker`): a node per fingerprint. A transition to a successor's
+  fingerprint is added if that node has not been written yet (`ptr == -1`: also the node itself) or
+  no transition to it exists; predicates and actions are evaluated on the expanded state and the
+  real successor (`checkState`, `checkAction`).
+- **With a tableau** (`TableauLiveChecker`): a node per (fingerprint, tableau node). Whether a tableau
+  node goes with a successor is asked of the **real successor state** (`isConsistent`), and one
+  transition is kept per target node. A target (fp, tableau node) that is new is recorded; if the
+  state with `fp` has been expanded already (`isDone`), it is expanded at once by the recursive
+  `addNextState(s1, fp1, tnode1)` **with the real successor `s1`**: first the stuttering step, then
+  `s1`'s own successors (`tool.getNextStates`), with `s1`'s truth values. Otherwise it waits and is
+  expanded with the state the search keeps for `fp`. Initial nodes exist for the kept initial states.
+- The on-the-fly report of a safety-shaped property (exit 12) happens only in the recursive part,
+  when `tnode1.isAccepting()` and the model has an empty possible-error model; the path is
+  `TableauDiskGraph.getPath`, a breadth-first search from the initial nodes.
+- A node whose state the search has not met when a recursive expansion steps to it is recorded all
+  the same (`recordNode`), and is expanded with the kept state if the search meets it later.
+- A printed state is recovered from its fingerprint by `Tool.getState(fp, previous state)`: the first
+  successor of the previously printed state with that fingerprint. The graph may have a step there
+  that this state does not take (the step of another state with its view); then `getState` throws
+  `EvalException(TLC_FAILED_TO_RECOVER_NEXT)`, "Failed to recover the next state from its
+  fingerprint.":
+  - in a liveness counterexample (L/LiveWorker.java `printTrace`) TLC ends with "TLC threw an
+    unexpected exception ... tlc2.tool.EvalException", exit status 1 and no last lines: before it
+    prints anything when a state of the prefix or of the cycle is missing, after the states when
+    only the step back to the first state of the cycle is;
+  - in the on-the-fly report (`printErrorTrace`) `printedLivenessErrorStack` is set already, so
+    T/Worker.java `doNextCheckLiveness` drops the exception and the search goes on. Nothing of this
+    kind is reported any more, `errorGraphNode` stays set (that checker never stops at an accepting
+    node again; the node it stopped at keeps no transitions), and the checkers after it in
+    `LiveCheck.addNextState` never see the state that was being expanded: in their graphs it is not
+    done and its nodes have no transitions. Run: `test/liveness/Unkept` (Gone: Q2 alone and before
+    P2 exit 0, where P2 alone fails).
+
+So a behaviour through a state that the search did not keep can be absent from the graph, and a
+property that hides nothing from the view is the only kind whose verdict is that of the specification.
+
 Liveness is run by `liveCheck.finalCheck` at the end (T/ModelChecker.java:268-282) and periodically
 from `doPeriodicWork` (T/ModelChecker.java:708-752): the main thread waits 3 s (T/AbstractChecker.java
 runTLC), then calls it every `progressInterval` (60 s). With `-lncheck` other than `final`, `seqfinal`

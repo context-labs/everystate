@@ -257,6 +257,8 @@ struct ChunkOut {
     /// of its step
     live: Vec<u8>,
     aux: Vec<u64>,
+    /// under a VIEW: `LivePlan::eval_step` of the step of each entry
+    slive: Vec<u8>,
     /// `-coverage`: the action of every successor generated, state after state, and per state where
     /// its successors end (`ChunkOut::acts_of`)
     acts: Vec<u32>,
@@ -570,7 +572,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     break;
                 }
                 let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], acts: vec![], acts_end: vec![] };
+                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
@@ -600,7 +602,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                         de.state(sb, nvars)
                     };
                     let mark = (out.ent.len(), out.bytes.len(), out.nums.len());
-                    let live_mark = (out.live.len(), out.aux.len());
+                    let live_mark = (out.live.len(), out.aux.len(), out.slive.len());
                     let firsts = job.firsts.as_ref().map(|f| (f, i as u64));
                     let numbers = job.dict.as_deref().map(|d| (d, if lazy { xs } else { None }));
                     let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, fps, &mut local, firsts, numbers, &mut de, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
@@ -618,6 +620,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                         out.nums.truncate(mark.2);
                         out.live.truncate(live_mark.0);
                         out.aux.truncate(live_mark.1);
+                        out.slive.truncate(live_mark.2);
                         for g in out.by_group.iter_mut() {
                             while g.last().is_some_and(|x| x.1 as usize >= mark.0) {
                                 g.pop();
@@ -783,6 +786,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                         scratch.live_at.push(i);
                     }
                     out.aux.push(plan.step_word(s, t, act as usize) | class as u64);
+                    if plan.view {
+                        plan.eval_step(ck, t, &mut out.slive);
+                    }
                 }
             }
         }
@@ -1384,6 +1390,10 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
             b.to.push(id);
             b.act.push(e.act);
             b.aux.push(c.aux[at.ent - 1]);
+            if b.plan.view {
+                let w = b.plan.width();
+                b.srow.extend_from_slice(&c.slive[(at.ent - 1) * w..at.ent * w]);
+            }
         } else if record {
             ck.steps.push(id, e.act);
             ck.steps.push_real(|| de.borrow_mut().state(bytes, nvars));
