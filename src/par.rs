@@ -534,6 +534,8 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
     let mut sbuf: Vec<u8> = vec![];
     let nvars = model.vars.len();
     let idmode = ck.is_flat() && !flags.record && ck.caching();
+    // (a worker on values keeps no state: what it interns, it interns for the step cache)
+    ck.spare(!idmode);
     loop {
         let job = match rx.recv() {
             Ok(ToWorker::Level(job)) => job,

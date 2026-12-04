@@ -212,10 +212,14 @@ test('Ring: the 20,000 states of a counterexample are found again by the ways th
 });
 
 // Peak resident memory without the states: 46,656 states under the VIEW, each with a payload of 600
-// numbers of which the states share little. The run needs 100 MB with one worker and 380 MB with four
-// (the states the workers have found and the main thread has not yet taken); when the states were
-// kept for the check it needed 515 MB and 900 MB.
-for (const [workers, limit] of [[1, 250], [4, 650]]) {
+// numbers of which the states share little. The run needs 100 MB with one worker and 300 MB with four;
+// when the states were kept for the check it needed 515 MB and 900 MB. What it needs beyond the 70 and
+// 120 MB of a run with EVERYSTATE_STEP_CACHE=off is what the trial of the step cache interns in each
+// thread, which the table of values then keeps: the trial ends when that reaches the cache's budget
+// (32 MB of values per thread, `Plans::spare`), so the peak does not follow how the times of a trial
+// happen to fall. Before that bound four workers needed 340 to 450 MB from one run to the next, and
+// 510 to 980 MB with a cheaper interning that made the trials longer.
+for (const [workers, limit] of [[1, 250], [4, 450]]) {
   test(`Padded with ${workers} worker${workers > 1 ? 's' : ''}: the states are not kept (peak memory)`, { skip: !fs.existsSync('/proc/self/status') }, async () => {
     const { status, out, peak } = await peakOf('Padded', padded('Fair', 'Finishes', 'VIEW View\n', 6, 5, 600), ['-workers', String(workers)], { EVERYSTATE_PAR_MIN: '1' });
     assert.equal(status, 0, out.slice(-2000));

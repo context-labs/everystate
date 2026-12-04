@@ -1017,6 +1017,8 @@ pub struct UnitStat {
     /// evaluations whose result was stored, and that count when the warm-up began
     stored: Cell<u64>,
     mark_s: Cell<u64>,
+    /// what the thread's table of values held when the warm-up began (`hashcons::kept`)
+    mark_k: Cell<usize>,
 }
 type Loc4 = [u32; 4];
 /// What the measurements of one unit of the step cache concluded (`Plans::verdicts`), with where the
@@ -2805,7 +2807,7 @@ impl Comp {
         let clear = self.cache_slots.clone();
         let id = (self.plan_id << 16) | self.units;
         self.units += 1;
-        let stat = Rc::new(UnitStat { loc: n.loc, lookups: Cell::new(0), hits: Cell::new(0), off: Cell::new(false), skip: Cell::new(0), penalty: Cell::new(0), phase: Cell::new(PH_WARM), count: Cell::new(0), acc: Default::default(), seen: Cell::new(0), arm: Cell::new(false), last: Cell::new((0.0, 0.0)), trials: Cell::new(0), again: Cell::new(1 << 20), held: Cell::new(false), mark: Cell::new(0), mark_l: Cell::new(0), stored: Cell::new(0), mark_s: Cell::new(0) });
+        let stat = Rc::new(UnitStat { loc: n.loc, lookups: Cell::new(0), hits: Cell::new(0), off: Cell::new(false), skip: Cell::new(0), penalty: Cell::new(0), phase: Cell::new(PH_WARM), count: Cell::new(0), acc: Default::default(), seen: Cell::new(0), arm: Cell::new(false), last: Cell::new((0.0, 0.0)), trials: Cell::new(0), again: Cell::new(1 << 20), held: Cell::new(false), mark: Cell::new(0), mark_l: Cell::new(0), stored: Cell::new(0), mark_s: Cell::new(0), mark_k: Cell::new(0) });
         self.unit_stats.push(stat.clone());
         let node = Rc::new(UnitNode { id, bound, clear, inner, stat, n });
         self.skel = Some(Skel::Unit(node.clone()));
@@ -3250,6 +3252,11 @@ fn use_cache_slow(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
     // or when 4096 evaluations missed more than one time in five, and keeps it unless that trial goes
     // against it; a unit that does not pay is evaluated without the cache for as long, longer when it
     // fails again (up to 4 million evaluations; at once 4 million when it is far from paying).
+    // Time is not all a trial costs. A state taken with the cache is interned, and so are the values of
+    // its successors, and the table keeps them (`hashcons`). Where nothing else would (`Meas::spare`),
+    // a warm-up and trial that have made the table keep more than the cache's own budget end without
+    // the cache: with large states that share little this comes before the times can tell, and then
+    // how much memory a run takes does not depend on how its trials happen to go.
     if cx.cache_always {
         // EVERYSTATE_STEP_CACHE=always (for testing): every unit uses the cache, whether or not it pays
         return true;
@@ -3268,6 +3275,11 @@ fn use_cache_slow(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
                 stat.mark.set(stat.hits.get());
                 stat.mark_l.set(stat.lookups.get());
                 stat.mark_s.set(stat.stored.get());
+                stat.mark_k.set(crate::hashcons::kept());
+            }
+            if cx.meas.kept_too_much(stat) {
+                stat.turn_off(true);
+                return false;
             }
             if c == 32 && stat.hits.get() == stat.mark.get() && stat.stored.get() == stat.mark_s.get() {
                 // nothing could be stored in 32 evaluations (the tree-walker was needed, or the key is too
@@ -3284,6 +3296,11 @@ fn use_cache_slow(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
             true
         }
         PH_TRIAL => {
+            if !stat.held.get() && cx.meas.kept_too_much(stat) {
+                cx.meas.active.set(cx.meas.active.get() - 1);
+                stat.turn_off(true);
+                return false;
+            }
             let e = cx.meas.exp.get();
             if stat.seen.get() != e {
                 stat.seen.set(e);
@@ -3329,10 +3346,19 @@ pub struct Meas {
     t0: Cell<u64>,
     exp: Cell<u64>,
     touched: RefCell<Vec<Rc<UnitStat>>>,
+    /// the values this thread interns are kept by the table only (`Plans::spare`), and how many bytes
+    /// of them a unit may add before it has the cache
+    spare: Cell<bool>,
+    room: usize,
 }
 impl Meas {
     fn new() -> Meas {
-        Meas { active: Cell::new(0), t0: Cell::new(0), exp: Cell::new(1), touched: RefCell::new(Vec::new()) }
+        Meas { active: Cell::new(0), t0: Cell::new(0), exp: Cell::new(1), touched: RefCell::new(Vec::new()), spare: Cell::new(false), room: cache_budget() }
+    }
+    /// The table of values has grown by more than `room` since the warm-up of `stat` began, on a
+    /// thread where that is memory the cache costs.
+    fn kept_too_much(&self, stat: &UnitStat) -> bool {
+        self.spare.get() && crate::hashcons::kept().saturating_sub(stat.mark_k.get()) > self.room
     }
     /// A state is about to be expanded: the time since the last such moment goes to the units on trial
     /// that were evaluated in between. (No clock is read while no unit is on trial.)
@@ -4177,6 +4203,12 @@ impl Plans {
                 VerdictKind::Unknown => {}
             }
         }
+    }
+    /// Whether the values this thread interns are of use to the step cache only: the search runs on
+    /// values and lets its states go, so a state that is interned is kept by the table of `hashcons`
+    /// and by nothing else. A trial then counts that memory (`use_cache_slow`).
+    pub fn spare(&self, on: bool) {
+        self.meas.spare.set(on);
     }
     /// To be called before each state is expanded (the step cache measures the time between such calls).
     #[inline]

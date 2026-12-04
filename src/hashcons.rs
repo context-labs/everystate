@@ -74,18 +74,33 @@ struct Table {
     /// open addressing over ids, 0 = empty
     slots: Vec<u32>,
     mask: usize,
+    /// bytes of the composite nodes interned so far, about (`kept`)
+    kept: usize,
 }
 
 impl Table {
     fn new() -> Table {
         let epoch = (NEXT_EPOCH.fetch_add(1, Ordering::Relaxed) as u64) << 32;
         EPOCH.with(|e| e.set(epoch));
-        Table { epoch, vals: vec![Value::Undef], words: vec![0], shapes: vec![0], slots: vec![0; 1 << 12], mask: (1 << 12) - 1 }
+        Table { epoch, vals: vec![Value::Undef], words: vec![0], shapes: vec![0], slots: vec![0; 1 << 12], mask: (1 << 12) - 1, kept: 0 }
     }
 
     #[inline]
     fn is_mine(&self, tag: u64) -> bool {
         tag & !0xFFFF_FFFF == self.epoch
+    }
+
+    /// Whether `v` is canonical as it is: `canon` would return a copy of it.
+    #[inline]
+    fn is_canon(&self, v: &Value) -> bool {
+        match v {
+            Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => true,
+            Value::Tuple(t) => self.is_mine(t.canon.get()),
+            Value::Record(r) => self.is_mine(r.canon.get()),
+            Value::Fcn(f) => self.is_mine(f.canon.get()),
+            Value::Set(s) => self.is_mine(s.canon.get()),
+            _ => false,
+        }
     }
 
     /// The canonical value equal to `v`, interning it (and its children) if needed.
@@ -106,6 +121,11 @@ impl Table {
     fn canon_all(&mut self, vs: &[Value]) -> Option<Option<Vec<Value>>> {
         let mut out: Option<Vec<Value>> = None;
         for (i, x) in vs.iter().enumerate() {
+            // most elements are canonical already (numbers, the parts a state shares with its parent):
+            // those are looked at, not copied
+            if out.is_none() && self.is_canon(x) {
+                continue;
+            }
             let c = self.canon(x)?;
             if out.is_none() && !ident_child(&c, x) {
                 out = Some(vs[..i].to_vec());
@@ -207,13 +227,30 @@ impl Table {
             i = (i + 1) & self.mask;
         }
         let tag = self.epoch | self.vals.len() as u64;
-        match &node {
-            Value::Tuple(t) => t.canon.set(tag),
-            Value::Record(r) => r.canon.set(tag),
-            Value::Fcn(f) => f.canon.set(tag),
-            Value::Set(s) => s.canon.set(tag),
+        // (a function's domain is mostly shared with other functions: not counted)
+        let len = match &node {
+            Value::Tuple(t) => {
+                t.canon.set(tag);
+                t.e.len()
+            }
+            Value::Record(r) => {
+                r.canon.set(tag);
+                r.vals.len()
+            }
+            Value::Fcn(f) => {
+                f.canon.set(tag);
+                f.vals.len()
+            }
+            Value::Set(s) => {
+                s.canon.set(tag);
+                match &s.k {
+                    SetK::Enum(e) => e.len(),
+                    _ => 0,
+                }
+            }
             _ => unreachable!(),
-        }
+        };
+        self.kept += NODE_BYTES + len * std::mem::size_of::<Value>();
         self.insert_at(i, node.clone(), w);
         Some(node)
     }
@@ -231,6 +268,9 @@ impl Table {
         }
     }
 }
+
+/// What a node takes besides its elements, about: its header and the table's entry for it.
+const NODE_BYTES: usize = 64;
 
 /// Spreads a word over the table's index bits (words of small tuples differ mostly in their high bits).
 #[inline]
@@ -517,6 +557,12 @@ pub fn len() -> usize {
     TABLE.with(|t| t.borrow().vals.len() - 1)
 }
 
+/// Bytes of the composite values interned on this thread since the last `reset`, about. The table
+/// keeps them until the next one, whether or not anything else does.
+pub fn kept() -> usize {
+    TABLE.with(|t| t.borrow().kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +615,23 @@ mod tests {
         // `a` is from the old epoch: not identical to `b`, and not known to differ either
         assert_eq!(ident(&a, &b), None);
         assert_eq!(len(), 1); // <<7>> (a scalar gets a slot only when its id is asked for)
+    }
+
+    #[test]
+    fn kept_counts_new_nodes_only() {
+        reset();
+        assert_eq!(kept(), 0);
+        let v = tup((0..100).map(Value::Int).collect());
+        canon(&v).unwrap();
+        let k = kept();
+        assert!(k >= 100 * std::mem::size_of::<Value>());
+        // the same value again, as another node and as the canonical one: nothing new is kept
+        canon(&tup((0..100).map(Value::Int).collect())).unwrap();
+        canon(&canon(&v).unwrap()).unwrap();
+        assert_eq!(kept(), k);
+        // a node around a canonical child is kept, the child is not kept twice
+        canon(&tup(vec![canon(&v).unwrap()])).unwrap();
+        assert!(kept() > k && kept() < k + 200);
     }
 
     #[test]

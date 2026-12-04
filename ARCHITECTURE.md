@@ -362,9 +362,21 @@ without the cache by a hash of its number, and the time to the next expansion is
 means. The unit keeps the cache when the mean with it is lower by 2.5 standard errors, or by one after
 4096 states per side; otherwise it runs without for a while and is tried again later. No clock is read
 while no unit is on trial. Which units have the cache can therefore differ between runs; the results
-cannot, because a hit yields exactly what the evaluation would. `EVERYSTATE_STEP_CACHE=off` turns the
-cache off, `=always` gives it to every unit regardless of the measurement (for testing). The WebAssembly
-build has no clock, so the cache is off there.
+cannot, because a hit yields exactly what the evaluation would.
+
+A trial also costs memory, which the times do not show: a state taken with the cache is interned, with
+the values of its successors, and the table of `hashcons` keeps them for the rest of the check. Where
+the search runs on ids or keeps its states that is the memory the states take anyway. Where it runs on
+values and lets them go (`Plans::spare`: a worker that expands on values, and one thread under a VIEW,
+SYMMETRY or a constraint when the states are released), it is memory nothing else would hold, so there
+a warm-up and trial that have added more than the cache's budget to the table (`hashcons::kept`) end
+without the cache. With large states that share little (600 numbers each in `test/liveness/Padded.tla`)
+this comes before the times can decide; without it the memory of such a run followed the length of
+the trial in each worker (340 to 450 MB from run to run with four workers, and 510 to 980 MB once
+interning got cheaper and the trials longer; 300 MB now).
+
+`EVERYSTATE_STEP_CACHE=off` turns the cache off, `=always` gives it to every unit regardless of the
+measurement (for testing). The WebAssembly build has no clock, so the cache is off there.
 
 **4. The flat path (`checker.rs`, `flat`).** How the search loop consumes successors. When nothing but
 the fingerprint set looks at a generated state (no CONSTRAINT, ACTION_CONSTRAINT, VIEW, SYMMETRY,
@@ -912,7 +924,7 @@ Read by the binary:
 |---|---|
 | `EVERYSTATE_EVAL=tree` | Tree-walker only: no compiled plans, no step cache. |
 | `EVERYSTATE_STEP_CACHE` | `off`: no step cache. `always`: every unit uses it whether or not it pays (testing). `on`: as the default, and also with `EVERYSTATE_EVAL=tree` (which then still compiles). |
-| `EVERYSTATE_STEP_CACHE_MB` | Budget of the step cache per worker in MB (default 32). |
+| `EVERYSTATE_STEP_CACHE_MB` | Budget of the step cache per worker in MB (default 32); also what a trial may add to the table of values on a thread that keeps no states. |
 | `EVERYSTATE_EVAL_STATS` | Print on standard error, at the end, how many evaluations were compiled, redone or fell back, and the step cache's counters. |
 | `EVERYSTATE_EVAL_DEBUG` | Print why an action is not compiled, each fallback site the first time it runs, and with `EVERYSTATE_EVAL_STATS` the verdict per unit. |
 | `EVERYSTATE_PAR_MIN` | Smallest level searched in parallel (default 64); setting it also starts the workers at once. Test hook. |
