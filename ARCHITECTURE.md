@@ -767,6 +767,32 @@ On a model of 1.27 million states and 6.5 million steps with six branches of thr
 about 380 MB of the 580 MB allocated at the peak (670 MB resident); the product's edges are the
 largest part of it.
 
+Under a VIEW the graph is the one TLC builds, not the graph of the states (`Liveness::view_product`;
+docs/TLC_NOTES.md 7.5 says what TLC does and where it was read). TLC has one node for each value of the
+view and particle, and one edge per pair of nodes, but it evaluates the tableau's predicates in the
+state a step really leads to, and it expands a pair first met after its class was expanded from that
+state, not from the one the search kept. So the product is built by following TLC's order: the classes
+in the order of their numbers, the steps of each in the order of its actions, and a state that is not
+the kept one of its class (`Liveness::extra`, numbered after the kept ones) gets its own steps from
+`Checker::steps_from`. What this gives is TLC's verdict, which is not always the one of the
+specification: a behaviour through a state that was not kept may be missing or cut short. Without the
+states (`LiveBits`) the search also evaluates the particle predicates in every state a step leads to
+(`LivePlan::eval_step`, a row per step in `LiveBits::step_rows`), and a state that is asked for
+anything else is found again by taking the step again. `Onfly` follows the same pairs
+(`OnflyGroup::step_view`; a node of a state the search has not met yet waits by its fingerprint,
+`unmet`). The printed state of a node is the first successor of the state printed
+before it that has the node's fingerprint (`view_shown`), as TLC recovers it. When there is none (the
+graph has the step of another state with that view) TLC fails, and so does the run here: a liveness
+check ends with TLC's exception and exit status 1 (`not_recovered`); during the search TLC drops the
+counterexample and goes on with graphs that lack something (`Checker::onfly_lost`, which
+`view_product` takes into account). Which counterexample is printed is not always TLC's choice, with
+or without a VIEW, so the run may fail this way where TLC prints another one, or the reverse. SYMMETRY is not treated
+this way: every step is an edge there, as before. Cost on `test/liveness/Padded` (N = 6, K = 5,
+P = 600, `Fair`, `Finishes`, `VIEW View`, 46,656 states, one worker): 10.90 instead of 10.31 billion
+instructions, 104 instead of 102 MB; with the states kept (P = 100 and a CONSTRAINT) 5.49 instead of
+4.85 billion, 139 instead of 135 MB. Without a VIEW nothing changes (the same model, 233,281 states:
+14.76 and 14.80 billion).
+
 When the check runs is TLC's `-lncheck` (`CheckOptions::lncheck`):
 
 - `final`: once, on the complete graph.
@@ -859,6 +885,11 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   the model, so `PreparedLiveness::new` and `plan` must number atoms and places the same way on every
   thread. With debug assertions the sequential loop evaluates every derived fairness atom as well and
   compares (`LivePlan::verify`).
+- **The graph under a VIEW**: `Liveness::view_product` (the checks of the graph) and
+  `OnflyGroup::step_view` (during the search) follow one order of TLC's and must give the same pairs
+  and edges, and stop at the same node (`hit`); the search without the states evaluates in the state of every step what `step_cons`
+  reads (`LivePlan::eval_step` in `Checker::search` and `par::expand`, handed over in `ChunkOut::slive`
+  and `par::merge_state`). `test/liveness.test.ts` (Turns, Flips, Unkept) compares all of them.
 - **The recorded graph** (`Steps`): `begin` is called once for every expanded state, in the order of the
   state numbers, by the loop of `Checker::search` and by `par::merge_state`, and `push_real` once per
   step when the real successor states are kept. `liveness::build_graph` and `eval_le` rely on it: with

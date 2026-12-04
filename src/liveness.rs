@@ -161,6 +161,31 @@ pub struct Liveness<'a, 'b> {
     /// already, and a state that is needed after all (an evaluation that failed, the counterexample)
     /// is found again, by the steps that led the search to it. The states found again so far.
     again: Option<HashMap<u32, StateRef>>,
+    /// Under a VIEW the graph is the one TLC builds (`view_product`). A node of it may stand for a
+    /// state that the search did not keep for its fingerprint: those states are numbered from `s`
+    /// on, with their steps after those of the kept states in `e_to` and `e_act` (the state each
+    /// step leads to is in `extra_to`). They last for one check of one branch.
+    view: bool,
+    extra: Vec<StateRef>,
+    extra_to: Vec<Vec<StateRef>>,
+    /// the state kept for the fingerprint of each node of the graph being checked
+    n_class: Vec<u32>,
+    /// without the states (`again`): what the search evaluated in the state each step really leads
+    /// to (`LiveBits::step_rows`), and the place of each atom in such a row (`LivePlan::slot`)
+    step_rows: Vec<u8>,
+    step_slot: Vec<u32>,
+    step_w: usize,
+}
+
+/// TLC's graph under a VIEW while it is built: the nodes by (kept state, particle), their edges (node,
+/// place among the steps of the node's state), and for a state that is not expanded yet the particles
+/// its nodes have, in the order they were found.
+struct ViewGraph {
+    rec: HashMap<u64, u32>,
+    n_state: Vec<u32>,
+    n_part: Vec<u32>,
+    edges: Vec<Vec<(u32, u32)>>,
+    pending: HashMap<u32, Vec<u32>>,
 }
 
 impl<'a, 'b> Liveness<'a, 'b> {
@@ -182,6 +207,13 @@ impl<'a, 'b> Liveness<'a, 'b> {
             props: vec![],
             tautology: false,
             again: None,
+            view: model.view.is_some() && checker.steps.keeps_real(),
+            extra: vec![],
+            extra_to: vec![],
+            n_class: vec![],
+            step_rows: vec![],
+            step_slot: vec![],
+            step_w: 0,
         }
     }
 
@@ -594,12 +626,17 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
             LE::Atom { id, lvl } => {
                 if *lvl <= 1 {
-                    if self.state_cache[*id].is_empty() {
-                        self.state_cache[*id] = vec![0; self.s];
+                    if self.state_cache[*id].len() <= s {
+                        self.state_cache[*id].resize(self.s + self.extra.len(), 0);
                     }
                     let hit = self.state_cache[*id][s];
                     if hit != 0 {
                         return Ok(hit == 2);
+                    }
+                    if self.view && s >= self.s {
+                        let v = self.eval_atom(*id, &self.extra[s - self.s], None)?;
+                        self.state_cache[*id][s] = if v { 2 } else { 1 };
+                        return Ok(v);
                     }
                     if self.again.is_some() {
                         return self.eval_again(*id, s, None);
@@ -614,12 +651,19 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     return config_err("TLC cannot handle a temporal formula with an action in a state-level position.".into());
                 }
                 let e = e as usize;
-                if self.edge_cache[*id].is_empty() {
-                    self.edge_cache[*id] = vec![0; self.e_to.len()];
+                if self.edge_cache[*id].len() <= e {
+                    self.edge_cache[*id].resize(self.e_to.len(), 0);
                 }
                 let hit = self.edge_cache[*id][e];
                 if hit != 0 {
                     return Ok(hit == 2);
+                }
+                if self.view && s >= self.s {
+                    let cur = &self.extra[s - self.s];
+                    let next = self.extra_to[s - self.s].get(e - self.e_start[s] as usize).unwrap_or(cur);
+                    let v = self.eval_atom(*id, cur, Some(next))?;
+                    self.edge_cache[*id][e] = if v { 2 } else { 1 };
+                    return Ok(v);
                 }
                 if self.again.is_some() {
                     return self.eval_again(*id, s, Some(e));
@@ -1020,91 +1064,98 @@ impl<'a, 'b> Liveness<'a, 'b> {
         Ok(Tableau { init, parts, promises })
     }
 
-    fn check_group(&mut self, tf: &L, pems: &[Pem]) -> R<Option<CheckResult>> {
+    fn check_group(&mut self, index: usize, tf: &L, pems: &[Pem]) -> R<Option<CheckResult>> {
         let c = self.checker;
         let tb = self.build_tableau(tf)?;
         let p_count = tb.parts.len();
         let s_count = self.s;
-        // product nodes: reachable (state, particle) pairs
-        // a table when it is small next to the graph, a map for a large tableau
-        let dense = p_count <= 8;
-        let mut node_tab: Vec<u32> = if dense { vec![u32::MAX; s_count * p_count] } else { vec![] };
-        let mut node_id: HashMap<u64, u32> = HashMap::new();
-        let mut n_state: Vec<u32> = vec![];
-        let mut n_part: Vec<u32> = vec![];
-        let most = (0..s_count).map(|s| self.e_start[s + 1] - self.e_start[s]).max().unwrap_or(0);
-        let mut adj = Adj { start: vec![], to: vec![], place: Places::new(most) };
-        let mut cons_cache: Vec<u8> = vec![0; s_count * p_count];
-        macro_rules! cons {
-            ($s:expr, $p:expr) => {{
-                let k = $s * p_count + $p;
-                if cons_cache[k] == 0 {
-                    let mut ok = true;
-                    for pr in &tb.parts[$p].preds {
-                        if !self.eval_le(pr, $s, -1)? {
-                            ok = false;
-                            break;
+        let (n_state, n_part, adj, init_nodes) = if self.view {
+            let early = pems.iter().any(|p| p.ae_state.is_empty() && p.ae_action.is_empty() && p.ea.is_empty());
+            let skip = c.onfly_lost.filter(|l| l.0 < index).map_or(usize::MAX, |l| l.1);
+            self.view_product(&tb, matches!(&**tf, LE::Bool(true)), early, skip)?
+        } else {
+            // product nodes: reachable (state, particle) pairs
+            // a table when it is small next to the graph, a map for a large tableau
+            let dense = p_count <= 8;
+            let mut node_tab: Vec<u32> = if dense { vec![u32::MAX; s_count * p_count] } else { vec![] };
+            let mut node_id: HashMap<u64, u32> = HashMap::new();
+            let mut n_state: Vec<u32> = vec![];
+            let mut n_part: Vec<u32> = vec![];
+            let most = (0..s_count).map(|s| self.e_start[s + 1] - self.e_start[s]).max().unwrap_or(0);
+            let mut adj = Adj { start: vec![], to: vec![], place: Places::new(most) };
+            let mut cons_cache: Vec<u8> = vec![0; s_count * p_count];
+            macro_rules! cons {
+                ($s:expr, $p:expr) => {{
+                    let k = $s * p_count + $p;
+                    if cons_cache[k] == 0 {
+                        let mut ok = true;
+                        for pr in &tb.parts[$p].preds {
+                            if !self.eval_le(pr, $s, -1)? {
+                                ok = false;
+                                break;
+                            }
                         }
+                        cons_cache[k] = if ok { 2 } else { 1 };
                     }
-                    cons_cache[k] = if ok { 2 } else { 1 };
-                }
-                cons_cache[k] == 2
-            }};
-        }
-        macro_rules! get_node {
-            ($s:expr, $p:expr) => {{
-                let k = $s * p_count + $p;
-                let known = if dense { node_tab[k] } else { node_id.get(&(k as u64)).copied().unwrap_or(u32::MAX) };
-                if known != u32::MAX {
-                    known
-                } else {
-                    let id = n_state.len() as u32;
-                    if dense {
-                        node_tab[k] = id;
+                    cons_cache[k] == 2
+                }};
+            }
+            macro_rules! get_node {
+                ($s:expr, $p:expr) => {{
+                    let k = $s * p_count + $p;
+                    let known = if dense { node_tab[k] } else { node_id.get(&(k as u64)).copied().unwrap_or(u32::MAX) };
+                    if known != u32::MAX {
+                        known
                     } else {
-                        node_id.insert(k as u64, id);
+                        let id = n_state.len() as u32;
+                        if dense {
+                            node_tab[k] = id;
+                        } else {
+                            node_id.insert(k as u64, id);
+                        }
+                        n_state.push($s as u32);
+                        n_part.push($p as u32);
+                        id
                     }
-                    n_state.push($s as u32);
-                    n_part.push($p as u32);
-                    id
-                }
-            }};
-        }
-        let mut init_nodes: Vec<u32> = vec![];
-        for &s in &c.inits {
-            if s as usize >= s_count {
-                continue;
+                }};
             }
-            for &p in &tb.init {
-                if cons!(s as usize, p) {
-                    init_nodes.push(get_node!(s as usize, p));
+            let mut init_nodes: Vec<u32> = vec![];
+            for &s in &c.inits {
+                if s as usize >= s_count {
+                    continue;
+                }
+                for &p in &tb.init {
+                    if cons!(s as usize, p) {
+                        init_nodes.push(get_node!(s as usize, p));
+                    }
                 }
             }
-        }
-        let mut n = 0;
-        while n < n_state.len() {
-            let (s, p) = (n_state[n] as usize, n_part[n] as usize);
+            let mut n = 0;
+            while n < n_state.len() {
+                let (s, p) = (n_state[n] as usize, n_part[n] as usize);
+                adj.start.push(adj.to.len());
+                for e in self.e_start[s]..self.e_start[s + 1] {
+                    let t = self.e_to[e as usize] as usize;
+                    if t >= s_count {
+                        continue; // partial graph: a state that has not been expanded yet
+                    }
+                    for &q in &tb.parts[p].succ {
+                        if !cons!(t, q) {
+                            continue;
+                        }
+                        let id = get_node!(t, q);
+                        adj.to.push(id);
+                        adj.place.push(e - self.e_start[s]);
+                    }
+                }
+                n += 1;
+            }
             adj.start.push(adj.to.len());
-            for e in self.e_start[s]..self.e_start[s + 1] {
-                let t = self.e_to[e as usize] as usize;
-                if t >= s_count {
-                    continue; // partial graph: a state that has not been expanded yet
-                }
-                for &q in &tb.parts[p].succ {
-                    if !cons!(t, q) {
-                        continue;
-                    }
-                    let id = get_node!(t, q);
-                    adj.to.push(id);
-                    adj.place.push(e - self.e_start[s]);
-                }
-            }
-            n += 1;
-        }
-        adj.start.push(adj.to.len());
-        drop(node_tab);
-        drop(node_id);
-        drop(cons_cache);
+            drop(node_tab);
+            drop(node_id);
+            drop(cons_cache);
+            (n_state, n_part, adj, init_nodes)
+        };
         let n_count = n_state.len();
         // group PEMs by their EA constraints
         let mut by_ea: Vec<(String, Vec<usize>)> = vec![];
@@ -1195,6 +1246,256 @@ impl<'a, 'b> Liveness<'a, 'b> {
                         }
                     }
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    // ---- the graph under a VIEW ----
+    /// The states of the last check that are not kept states, and their steps, go.
+    fn drop_extras(&mut self) {
+        self.n_class.clear();
+        if self.extra.is_empty() {
+            return;
+        }
+        let e = self.e_start[self.s] as usize;
+        self.e_start.truncate(self.s + 1);
+        self.e_to.truncate(e);
+        self.e_act.truncate(e);
+        for v in self.state_cache.iter_mut() {
+            v.truncate(self.s);
+        }
+        for v in self.edge_cache.iter_mut() {
+            v.truncate(e);
+        }
+        self.extra.clear();
+        self.extra_to.clear();
+    }
+    /// `st`, a state with the fingerprint of kept state `class`, as a state of the graph: its steps
+    /// are computed here, since the search took those of the kept state only.
+    fn add_extra(&mut self, st: StateRef, class: u32) -> R<usize> {
+        let (to, by, cls) = self.checker.steps_from(&st)?;
+        self.e_to.extend_from_slice(&cls);
+        self.e_act.extend(by.iter().map(|&a| a as i32));
+        // stuttering self-loop
+        self.e_to.push(class);
+        self.e_act.push(-1);
+        self.e_start.push(self.e_to.len() as u32);
+        self.extra.push(st);
+        self.extra_to.push(to);
+        Ok(self.s + self.extra.len() - 1)
+    }
+    /// The state that step `place` of state `s` really leads to (not the stuttering step).
+    fn step_to(&mut self, s: usize, place: usize) -> R<StateRef> {
+        let c = self.checker;
+        if s >= self.s {
+            return Ok(self.extra_to[s - self.s][place].clone());
+        }
+        match &mut self.again {
+            Some(memo) => c.step_again(&c.state_again(s, memo)?, place),
+            None => Ok(c.steps.real(c.steps.of(s).start + place).unwrap()),
+        }
+    }
+    /// Is the state that step `place` of state `s` leads to consistent with particle `p`
+    /// (TBGraphNode.isConsistent)? The state itself for the stuttering step, which is the last.
+    fn step_cons(&mut self, tb: &Tableau, s: usize, place: usize, p: usize) -> R<bool> {
+        let e = self.e_start[s] as usize + place;
+        if e + 1 == self.e_start[s + 1] as usize {
+            for pr in &tb.parts[p].preds {
+                if !self.eval_le(pr, s, -1)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if s < self.s && self.again.is_some() {
+            // the search evaluated the predicates there (every state before `s` has a stuttering step)
+            let w = self.step_w;
+            let at = (e - s) * w;
+            let mut open = false;
+            for pr in &tb.parts[p].preds {
+                match row_le(pr, &self.step_rows[at..at + w], &self.step_slot) {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        open = true;
+                        break;
+                    }
+                }
+            }
+            if !open {
+                return Ok(true);
+            }
+        }
+        let t = self.step_to(s, place)?;
+        for pr in &tb.parts[p].preds {
+            if !eval_plain(self, pr, &t)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// The graph TLC checks under a VIEW. TLC names a node by the fingerprint of the view and a
+    /// particle, and builds the graph while it searches (LiveCheck.addNextState), from the states it
+    /// has at hand at that moment; they are not always the states the search keeps:
+    /// - whether a step leads to a node is asked of the state the step really leads to, and the
+    ///   first step that leads to a node makes the only edge to it;
+    /// - a node first met before its state was expanded gets the steps of the kept state when that
+    ///   is expanded; a node first met afterwards is expanded at once, with the state the step
+    ///   really led to, its own steps (the stuttering step first) and its own values of the
+    ///   predicates;
+    /// - without a tableau (`plain`) every kept state is one node, and of the steps to a state that
+    ///   was expanded earlier only the first is an edge.
+    /// So the result need not be a graph of behaviours of the specification, and a property may hold
+    /// or fail here that does not in the specification; it is what TLC reports. TLC takes the steps
+    /// of a state in the order of a hash table of the successors, we take them in the order of the
+    /// search: where that changes the result, TLC's changes from run to run with its fingerprint seed.
+    ///
+    /// Two things TLC does while it searches leave their mark on the graph when the search goes on
+    /// (`expanded`). `early`: the branch has the shape of a safety property; the first node expanded
+    /// with a state of its own that can stay in that state with the empty particle would have ended
+    /// the search with a counterexample, and is left without steps. `skip`: a state this branch was
+    /// never told of (`Checker::onfly_lost`); its nodes have no steps.
+    fn view_product(&mut self, tb: &Tableau, plain: bool, early: bool, skip: usize) -> R<(Vec<u32>, Vec<u32>, Adj, Vec<u32>)> {
+        let c = self.checker;
+        let s_count = self.s;
+        self.drop_extras();
+        let mut g = ViewGraph { rec: HashMap::new(), n_state: vec![], n_part: vec![], edges: vec![], pending: HashMap::new() };
+        let mut init_nodes: Vec<u32> = vec![];
+        if plain {
+            g.n_state = (0..s_count as u32).collect();
+            g.n_part = vec![0; s_count];
+            self.n_class = g.n_state.clone();
+            init_nodes = c.inits.iter().copied().filter(|&s| (s as usize) < s_count).collect();
+            for i in 0..s_count {
+                let count = if i == skip { 0 } else { (self.e_start[i + 1] - self.e_start[i]) as usize };
+                let mut out: Vec<(u32, u32)> = Vec::with_capacity(count);
+                for place in 0..count {
+                    let t = self.e_to[self.e_start[i] as usize + place];
+                    if t as usize >= s_count {
+                        continue; // partial graph: a state that has not been expanded yet
+                    }
+                    // (LiveChecker.addNextState: a node that is written already gets one edge)
+                    if t as usize >= i || t as usize == skip || !out.iter().any(|x| x.0 == t) {
+                        out.push((t, place as u32));
+                    }
+                }
+                g.edges.push(out);
+            }
+        } else {
+            let node = |g: &mut ViewGraph, n_class: &mut Vec<u32>, t: u32, p: usize| -> u32 {
+                let id = g.n_state.len() as u32;
+                g.rec.insert((t as u64) << 32 | p as u64, id);
+                g.n_state.push(t);
+                g.n_part.push(p as u32);
+                g.edges.push(vec![]);
+                n_class.push(t);
+                id
+            };
+            let mut n_class = vec![];
+            for &s in &c.inits {
+                if s as usize >= s_count {
+                    continue;
+                }
+                for &p in &tb.init {
+                    let mut holds = true;
+                    for pr in &tb.parts[p].preds {
+                        holds = holds && self.eval_le(pr, s as usize, -1)?;
+                    }
+                    if holds {
+                        init_nodes.push(node(&mut g, &mut n_class, s, p));
+                        g.pending.entry(s).or_default().push(p as u32);
+                    }
+                }
+            }
+            // (node, its state, the step and the particle to look at next, the stuttering step first)
+            let mut todo: Vec<(u32, usize, usize, usize, bool)> = vec![];
+            let mut hit = false;
+            for i in (0..s_count).filter(|i| *i != skip) {
+                for p in g.pending.remove(&(i as u32)).unwrap_or_default() {
+                    todo.push((g.rec[&((i as u64) << 32 | p as u64)], i, 0, 0, false));
+                    while let Some(f) = todo.last_mut() {
+                        let (n, s) = (f.0, f.1);
+                        let count = (self.e_start[s + 1] - self.e_start[s]) as usize;
+                        let succ = &tb.parts[g.n_part[n as usize] as usize].succ;
+                        if f.2 == count {
+                            todo.pop();
+                            continue;
+                        }
+                        if f.3 == succ.len() {
+                            f.2 += 1;
+                            f.3 = 0;
+                            continue;
+                        }
+                        let place = if !f.4 { f.2 } else if f.2 == 0 { count - 1 } else { f.2 - 1 };
+                        let q = succ[f.3];
+                        f.3 += 1;
+                        let t = self.e_to[self.e_start[s] as usize + place];
+                        if t == u32::MAX {
+                            continue; // a state the search never met: nothing is known of it
+                        }
+                        let known = g.rec.get(&((t as u64) << 32 | q as u64)).copied();
+                        if known.is_some_and(|k| g.edges[n as usize].iter().any(|x| x.0 == k)) {
+                            continue;
+                        }
+                        if !self.step_cons(tb, s, place, q)? {
+                            continue;
+                        }
+                        if early && !hit && f.4 && place + 1 == count && tb.parts[q].set.is_empty() {
+                            hit = true;
+                            todo.pop();
+                            continue;
+                        }
+                        let k = match known {
+                            Some(k) => k,
+                            None => node(&mut g, &mut n_class, t, q),
+                        };
+                        g.edges[n as usize].push((k, place as u32));
+                        if known.is_none() {
+                            if t as usize <= i && t as usize != skip {
+                                // its state is expanded already: the node is expanded here
+                                let at = if place + 1 == count {
+                                    s
+                                } else {
+                                    let st = self.step_to(s, place)?;
+                                    self.add_extra(st, t)?
+                                };
+                                g.n_state[k as usize] = at as u32;
+                                todo.push((k, at, 0, 0, true));
+                            } else {
+                                g.pending.entry(t).or_default().push(q as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            self.n_class = n_class;
+        }
+        let most = (0..s_count + self.extra.len()).map(|s| self.e_start[s + 1] - self.e_start[s]).max().unwrap_or(0);
+        let mut adj = Adj { start: Vec::with_capacity(g.edges.len() + 1), to: vec![], place: Places::new(most) };
+        for out in &g.edges {
+            adj.start.push(adj.to.len());
+            for &(k, place) in out {
+                adj.to.push(k);
+                adj.place.push(place);
+            }
+        }
+        adj.start.push(adj.to.len());
+        Ok((g.n_state, g.n_part, adj, init_nodes))
+    }
+    /// The state TLC prints after `prev` in a counterexample under a VIEW for the kept state `kept`,
+    /// and its action: the first state with that fingerprint that `prev` steps to (Tool.getState).
+    fn view_shown(&self, prev: &StateRef, kept: &StateRef) -> R<Option<(StateRef, usize)>> {
+        let c = self.checker;
+        let (mut succs, mut acts) = (vec![], vec![]);
+        let extra = c.ev.extra_generated.get();
+        let r = c.successors(prev, &mut succs, &mut acts);
+        c.ev.extra_generated.set(extra);
+        r?;
+        let fp = c.fingerprint(kept)?;
+        for (t, a) in succs.into_iter().zip(acts) {
+            if c.fingerprint(&t)? == fp {
+                return Ok(Some((t, a as usize)));
             }
         }
         Ok(None)
@@ -1426,29 +1727,52 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let c = self.checker;
         let mut steps: Vec<TraceStep> = vec![];
         let mut last: i64 = -1;
+        let view = self.view;
+        let class = std::mem::take(&mut self.n_class);
+        let state_of = |n: u32| if view { class[n as usize] } else { g.n_state[n as usize] } as i64;
         for (i, &n) in pre_nodes.iter().enumerate() {
-            let s = g.n_state[n as usize] as i64;
+            let s = state_of(n);
             if s == last {
                 continue;
             }
-            steps.push(TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s });
+            let mut step = TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s };
+            if let (true, Some(prev)) = (view, steps.last()) {
+                match self.view_shown(&prev.state, &step.state)? {
+                    Some((t, a)) => (step.state, step.action) = (t, Some(a)),
+                    None => return Ok(not_recovered(c, None)),
+                }
+            }
+            steps.push(step);
             last = s;
         }
         let loop_start = steps.len() - 1;
         let mut loop_action: Option<usize> = None;
         let mut have_loop_action = false;
         for i in 1..cyc_nodes.len() {
-            let s = g.n_state[cyc_nodes[i] as usize] as i64;
+            let s = state_of(cyc_nodes[i]);
             if s == last {
                 continue;
             }
+            let mut step = TraceStep { state: self.shown(s as usize)?, action: act_of(cyc_edges[i - 1]), id: s };
+            if view {
+                match self.view_shown(&steps.last().unwrap().state, &step.state)? {
+                    Some((t, a)) => (step.state, step.action) = (t, Some(a)),
+                    // (TLC looks for the step back to the cycle's first state after it has printed the rest)
+                    None if i == cyc_nodes.len() - 1 => {
+                        let mut r = c.result("liveness");
+                        r.trace = Some(steps);
+                        return Ok(not_recovered(c, Some(r)));
+                    }
+                    None => return Ok(not_recovered(c, None)),
+                }
+            }
             if i == cyc_nodes.len() - 1 {
                 // returns to the entry state
-                loop_action = act_of(cyc_edges[i - 1]);
+                loop_action = step.action;
                 have_loop_action = loop_action.is_some();
                 break;
             }
-            steps.push(TraceStep { state: self.shown(s as usize)?, action: act_of(cyc_edges[i - 1]), id: s });
+            steps.push(step);
             last = s;
         }
         if !have_loop_action && steps.len() - 1 > loop_start && steps[steps.len() - 1].id == steps[loop_start].id {
@@ -1464,6 +1788,20 @@ impl<'a, 'b> Liveness<'a, 'b> {
         r.loop_action = loop_action;
         Ok(r)
     }
+}
+
+/// Under a VIEW a step of TLC's graph need not be a step of the state TLC has printed before it (the
+/// graph has the steps of whichever state with that view was at hand). TLC then ends with this error
+/// (Tool.getState, EC 2117) and exit status 1: before it prints anything, or, when the step is the one
+/// back to the first state of the cycle, after the states (`shown`).
+fn not_recovered(c: &Checker, shown: Option<CheckResult>) -> CheckResult {
+    let text = "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: Failed to recover the next state from its fingerprint.";
+    let mut r = shown.unwrap_or_else(|| c.error(String::new(), None));
+    r.message = Some(text.into());
+    r.code = Some(1000);
+    r.exit = Some(1);
+    r.print_summary = false;
+    r
 }
 
 /// The edges of the product graph: those of node `n` are `start[n]..start[n + 1]` in `to` (the node
@@ -1625,6 +1963,21 @@ struct OnflyGroup {
     pend: Vec<Vec<(u32, u32)>>,
     n_state: Vec<u32>,
     n_parent: Vec<u32>,
+    /// under a VIEW (`step_view`): the particles without predicates and with themselves as their only
+    /// future, the nodes by (kept state, particle), the edges of each node, and the nodes of the
+    /// initial states (None until the first state is expanded); `pend` then holds (particle, node)
+    sink: Vec<bool>,
+    rec: HashMap<u64, u32>,
+    edges: Vec<Vec<u32>>,
+    inits: Option<Vec<u32>>,
+    /// under a VIEW: by fingerprint, the (particle, node) of the nodes whose state the search has
+    /// not met yet (a state that is not kept may step to one); they wait for the search to meet it
+    unmet: HashMap<u64, Vec<(u32, u32)>>,
+    /// under a VIEW: the number of the branch, a counterexample has been found (TLC looks for no
+    /// other, `errorGraphNode`), and the state this branch was not told of (`Checker::onfly_lost`)
+    index: usize,
+    hit: bool,
+    skipped: usize,
 }
 pub struct Onfly {
     atoms: Vec<Atom>,
@@ -1742,6 +2095,179 @@ impl OnflyGroup {
     }
 }
 
+impl OnflyGroup {
+    /// `step` under a VIEW: TLC's graph as `Liveness::view_product` describes it, built as TLC builds
+    /// it (TableauLiveChecker.addNextState). A counterexample ends at a node that is expanded with a
+    /// state of its own, not when the kept state is expanded, and has the empty particle as a future.
+    fn step_view(&mut self, live: &Liveness, ck: &Checker, sid: usize, load: &mut dyn FnMut(&Checker, usize) -> StateRef) -> R<Option<u32>> {
+        let n = ck.states.len();
+        if self.pend.len() < n {
+            self.pend.resize_with(n, Vec::new);
+        }
+        if self.inits.is_none() {
+            let mut inits = vec![];
+            for &i in &ck.inits {
+                let st = load(ck, i as usize);
+                for k in 0..self.init.len() {
+                    let p = self.init[k];
+                    if self.consistent(live, p, &st)? {
+                        let m = self.add(i as usize, NO_PAIR);
+                        self.rec.insert((i as u64) << 32 | p as u64, m);
+                        self.edges.push(vec![]);
+                        self.pend[i as usize].push((p, m));
+                        inits.push(m);
+                    }
+                }
+            }
+            self.inits = Some(inits);
+        }
+        if !self.unmet.is_empty() {
+            // the search has met some of them since: their nodes wait for those states now, ahead
+            // of the nodes found from here on, as in TLC's table
+            let met: Vec<(u64, u32)> = self.unmet.keys().filter_map(|&fp| ck.fps.get(fp).map(|t| (fp, t))).collect();
+            for (fp, t) in met {
+                for (q, x) in self.unmet.remove(&fp).unwrap() {
+                    self.rec.insert((t as u64) << 32 | q as u64, x);
+                    self.n_state[x as usize] = t;
+                    self.pend[t as usize].push((q, x));
+                }
+            }
+        }
+        let cand = std::mem::take(&mut self.pend[sid]);
+        if cand.is_empty() {
+            return Ok(None);
+        }
+        // the steps of a state: the states they really lead to, and the states kept for those
+        type Steps = Rc<(Vec<StateRef>, Vec<u32>)>;
+        let s = load(ck, sid);
+        let steps = ck.steps.of(sid);
+        let mut to: Vec<StateRef> = steps.clone().map(|j| ck.steps.real(j).unwrap()).collect();
+        let mut class = ck.steps.to(sid).to_vec();
+        to.push(s.clone());
+        class.push(sid as u32);
+        let first: Steps = Rc::new((to, class));
+        struct Frame {
+            node: u32,
+            p: u32,
+            steps: Rc<(Vec<StateRef>, Vec<u32>)>,
+            k: usize,
+            j: usize,
+        }
+        let mut found = None;
+        let mut todo: Vec<Frame> = vec![];
+        for (p, m) in cand {
+            todo.push(Frame { node: m, p, steps: first.clone(), k: 0, j: 0 });
+            while let Some(f) = todo.last_mut() {
+                let succ = &self.succ[f.p as usize];
+                if f.k == f.steps.0.len() {
+                    todo.pop();
+                    continue;
+                }
+                if f.j == succ.len() {
+                    f.k += 1;
+                    f.j = 0;
+                    continue;
+                }
+                let q = succ[f.j];
+                f.j += 1;
+                let (node, t, k) = (f.node, f.steps.1[f.k], f.k);
+                let st = f.steps.0[k].clone();
+                // (a node expanded with its own state looks at the stuttering step first)
+                let own = !Rc::ptr_eq(&f.steps, &first);
+                // (a state the search has not met has no number: its nodes are known by its fingerprint)
+                let fp = if t == u32::MAX { ck.fingerprint(&st)? } else { 0 };
+                let known = if t == u32::MAX { self.unmet.get(&fp).and_then(|v| v.iter().find(|x| x.0 == q)).map(|x| x.1) } else { self.rec.get(&((t as u64) << 32 | q as u64)).copied() };
+                if known.is_some_and(|x| self.edges[node as usize].contains(&x)) {
+                    continue;
+                }
+                if !self.consistent(live, q, &st)? {
+                    continue;
+                }
+                if t == u32::MAX {
+                    let x = match known {
+                        Some(x) => x,
+                        None => {
+                            let x = self.add(NO_PAIR as usize, node);
+                            self.unmet.entry(fp).or_default().push((q, x));
+                            self.edges.push(vec![]);
+                            x
+                        }
+                    };
+                    self.edges[node as usize].push(x);
+                    continue;
+                }
+                if own && k == 0 && self.sink[q as usize] && !self.hit {
+                    self.hit = true;
+                    found = Some(node);
+                    todo.pop();
+                    continue;
+                }
+                let x = match known {
+                    Some(x) => x,
+                    None => {
+                        let x = self.add(t as usize, node);
+                        self.rec.insert((t as u64) << 32 | q as u64, x);
+                        self.edges.push(vec![]);
+                        x
+                    }
+                };
+                self.edges[node as usize].push(x);
+                if known.is_none() {
+                    if t as usize <= sid && t as usize != self.skipped {
+                        let steps: Steps = if own && k == 0 {
+                            f.steps.clone()
+                        } else {
+                            let (mut to, _, mut class) = ck.steps_from(&st)?;
+                            to.insert(0, st.clone());
+                            class.insert(0, t);
+                            Rc::new((to, class))
+                        };
+                        todo.push(Frame { node: x, p: q, steps, k: 0, j: 0 });
+                    } else {
+                        self.pend[t as usize].push((q, x));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+    /// The states of TLC's path to node `m` under a VIEW (TableauDiskGraph.getPath): a shortest one
+    /// from a node of an initial state.
+    fn path_view(&self, m: u32) -> Vec<usize> {
+        let inits = self.inits.as_deref().unwrap_or(&[]);
+        let mut from: Vec<u32> = vec![NO_PAIR; self.n_state.len()];
+        let mut queue: Vec<u32> = vec![];
+        let mut seen = vec![false; self.n_state.len()];
+        for &i in inits {
+            seen[i as usize] = true;
+            queue.push(i);
+        }
+        let mut h = 0;
+        while !seen[m as usize] && h < queue.len() {
+            let x = queue[h];
+            h += 1;
+            for &y in &self.edges[x as usize] {
+                if !seen[y as usize] {
+                    seen[y as usize] = true;
+                    from[y as usize] = x;
+                    queue.push(y);
+                }
+            }
+        }
+        let mut ids = vec![];
+        let mut x = m;
+        while x != NO_PAIR {
+            let s = self.n_state[x as usize] as usize;
+            if ids.last() != Some(&s) {
+                ids.push(s);
+            }
+            x = from[x as usize];
+        }
+        ids.reverse();
+        ids
+    }
+}
+
 /// State `sid` has just been expanded (its successors are recorded, `ck.head` is past it). Returns the
 /// result that ends the run: a counterexample to a safety-shaped temporal property that this state
 /// completes, or an error in evaluating one. `load` gives an expanded state by its number.
@@ -1752,9 +2278,17 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
     live.atoms = std::mem::take(&mut of.atoms);
     live.props = of.props.clone();
     let mut found: R<Option<CheckResult>> = Ok(None);
+    let view = live.view;
+    let mut lost = c.onfly_lost;
     for g in of.groups.iter_mut() {
-        match g.step(&live, c, sid, load) {
+        if lost.is_some_and(|l| l.1 == sid && l.0 < g.index) {
+            g.skipped = sid; // TLC's exception left the later branches without this state
+            continue;
+        }
+        match if view { g.step_view(&live, c, sid, load) } else { g.step(&live, c, sid, load) } {
             Ok(None) => {}
+            // (TLC prints one counterexample, also when it did not get to the end of it)
+            Ok(Some(_)) if lost.is_some() => {}
             Err(e) => {
                 found = Err(e);
                 break;
@@ -1762,21 +2296,48 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
             Ok(Some(mut m)) => {
                 // the path to the pair, in states, without the repetitions of stuttering
                 let mut ids: Vec<usize> = vec![];
-                loop {
-                    let s = g.n_state[m as usize] as usize;
-                    if ids.last() != Some(&s) {
-                        ids.push(s);
+                if view {
+                    ids = g.path_view(m);
+                } else {
+                    loop {
+                        let s = g.n_state[m as usize] as usize;
+                        if ids.last() != Some(&s) {
+                            ids.push(s);
+                        }
+                        m = g.n_parent[m as usize];
+                        if m == NO_PAIR {
+                            break;
+                        }
                     }
-                    m = g.n_parent[m as usize];
-                    if m == NO_PAIR {
-                        break;
-                    }
+                    ids.reverse();
                 }
-                ids.reverse();
                 let mut steps: Vec<TraceStep> = vec![];
                 for (i, &s) in ids.iter().enumerate() {
                     let action = if i == 0 { None } else { c.steps.to(ids[i - 1]).iter().position(|t| *t as usize == s).map(|j| c.steps.act(ids[i - 1])[j] as usize) };
-                    steps.push(TraceStep { state: load(c, s), action, id: s as i64 });
+                    let mut step = TraceStep { state: load(c, s), action, id: s as i64 };
+                    if let (true, Some(prev)) = (view, steps.last()) {
+                        match live.view_shown(&prev.state, &step.state) {
+                            Ok(Some((t, a))) => (step.state, step.action) = (t, Some(a)),
+                            Ok(None) => {
+                                // The state TLC has printed does not take this step of the graph
+                                // (`not_recovered`). Here TLC drops the exception and searches on
+                                // (Worker.doNextCheckLiveness), and reports nothing more of this kind.
+                                lost = Some((g.index, sid));
+                                break;
+                            }
+                            Err(e) => {
+                                found = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    steps.push(step);
+                }
+                if found.is_err() {
+                    break;
+                }
+                if lost.is_some() {
+                    continue;
                 }
                 let mut r = c.result("liveness");
                 r.name = live.violated(&steps, -1);
@@ -1796,6 +2357,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
         Err(e) => Some(c.error(c.describe_err(&e, true), None)),
     };
     ck.onfly = Some(of);
+    ck.onfly_lost = lost;
     r
 }
 
@@ -1934,6 +2496,9 @@ pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckRes
 pub fn postconditions_after(model: &Model, res: &CheckResult) -> Option<(u32, String)> {
     if model.postconditions.is_empty() || res.trace.is_none() || !matches!(res.status, "invariant" | "invariant-init" | "implied-init" | "action-property" | "deadlock" | "liveness") {
         return None;
+    }
+    if res.status == "liveness" && res.message.is_some() {
+        return None; // `not_recovered`: TLC has no counterexample to give
     }
     match counterexample_of(model, res) {
         Ok(ce) => eval_postconditions(model, Some(ce)),
@@ -2140,6 +2705,8 @@ pub(crate) struct LivePlan {
     /// by action of the model: the v (a bit each) of the conditions it is an action of; only a step
     /// by such an action is asked whether it changes v
     need: Vec<u64>,
+    /// the model has a VIEW: the search calls `eval_step` for every step
+    pub(crate) view: bool,
 }
 const NO_SLOT: u32 = u32::MAX;
 /// How many different v the word of a step has room for (two bits each, above the 32 of the class).
@@ -2300,6 +2867,20 @@ impl LivePlan {
             self.atom(ck, id, s, row);
         }
     }
+    /// Under a VIEW: the predicates of the tableau in `t`, the state a step really leads to (TLC asks
+    /// them of that state, which need not be the one kept for its fingerprint).
+    pub(crate) fn eval_step(&self, ck: &Checker, t: &StateRef, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.resize(at + self.slots.len(), 0);
+        let row = &mut out[at..];
+        for preds in &self.parts {
+            for x in preds {
+                if self.eval(ck, x, t, row) != Some(true) {
+                    break;
+                }
+            }
+        }
+    }
     /// What `LiveBits::state_done` needs of the step from `s` to `t` by action `act` besides its
     /// class: for every v of a fairness condition on that action whether v' = v there (0), not (1), or
     /// the comparison fails (2), as `Evaluator::unchanged_val` finds it.
@@ -2368,6 +2949,37 @@ impl LivePlan {
     }
 }
 
+/// A state-level expression by the row of a state (`LivePlan::eval_state`); None when the row does
+/// not have the value of an atom it comes to.
+fn row_le(x: &LE, row: &[u8], slot: &[u32]) -> Option<bool> {
+    match x {
+        LE::Bool(v) => Some(*v),
+        LE::Not(a, _) => row_le(a, row, slot).map(|v| !v),
+        LE::And(xs, _) => {
+            for y in xs {
+                if !row_le(y, row, slot)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        LE::Or(xs, _) => {
+            for y in xs {
+                if row_le(y, row, slot)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        LE::Atom { id, .. } => match slot.get(*id).map_or(0, |&k| if k == NO_SLOT { 0 } else { row[k as usize] }) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Are the two states equal, variable by variable?
 pub(crate) fn same_state(a: &StateRef, b: &StateRef) -> bool {
     a.with(|x| b.with(|y| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| matches!(crate::value::val_eq(p, q), Ok(true)))))
@@ -2414,6 +3026,9 @@ pub(crate) struct LiveBits {
     pub(crate) to: Vec<u32>,
     pub(crate) act: Vec<u32>,
     pub(crate) aux: Vec<u64>,
+    /// under a VIEW: `LivePlan::eval_step` of each of those steps, and of all steps so far
+    pub(crate) srow: Vec<u8>,
+    step_rows: Vec<u8>,
     /// scratch of `state_done`: the states reached so far with their edges, and the steps on which
     /// some v changes (the edge, or with `real` the class; the upper half of the word; the action)
     first: Vec<(u32, u32, u32)>,
@@ -2424,7 +3039,7 @@ pub(crate) struct LiveBits {
 impl LiveBits {
     pub(crate) fn new(plan: LivePlan, real: bool) -> LiveBits {
         let n = plan.atoms.len();
-        LiveBits { plan, real, s: 0, e_start: vec![], e_to: vec![], e_act: vec![], state_cache: vec![vec![]; n], edge_cache: vec![vec![]; n], row: vec![], to: vec![], act: vec![], aux: vec![], first: vec![], marked: vec![], seen: Filter::default() }
+        LiveBits { plan, real, s: 0, e_start: vec![], e_to: vec![], e_act: vec![], state_cache: vec![vec![]; n], edge_cache: vec![vec![]; n], row: vec![], to: vec![], act: vec![], aux: vec![], srow: vec![], step_rows: vec![], first: vec![], marked: vec![], seen: Filter::default() }
     }
     /// The number of states expanded so far.
     pub(crate) fn done(&self) -> usize {
@@ -2541,6 +3156,8 @@ impl LiveBits {
             self.state_cache[d.en].push(en);
         }
         self.s += 1;
+        self.step_rows.extend_from_slice(&self.srow);
+        self.srow.clear();
         self.row.clear();
         self.to.clear();
         self.act.clear();
@@ -2599,7 +3216,7 @@ impl PreparedLiveness {
     pub(crate) fn onfly<'a>(&self, model: &'a Model, checker: &Checker<'a>) -> Option<Box<Onfly>> {
         let live = Liveness::new(model, checker);
         let mut groups = vec![];
-        for g in &self.groups {
+        for (index, g) in self.groups.iter().enumerate() {
             if matches!(&*g.tf, LE::Bool(_)) || !g.pems.iter().any(|p| p.ae_state.is_empty() && p.ae_action.is_empty() && p.ea.is_empty()) {
                 continue;
             }
@@ -2621,6 +3238,14 @@ impl PreparedLiveness {
                 pend: vec![],
                 n_state: vec![],
                 n_parent: vec![],
+                sink,
+                rec: HashMap::new(),
+                edges: vec![],
+                inits: None,
+                unmet: HashMap::new(),
+                index,
+                hit: false,
+                skipped: usize::MAX,
             });
         }
         if groups.is_empty() {
@@ -2637,7 +3262,7 @@ impl PreparedLiveness {
         let mut live = Liveness::new(model, checker);
         live.atoms = self.atoms.clone();
         let n = self.atoms.len();
-        let mut plan = LivePlan { atoms: vec![], parts: vec![], whole: vec![], always: vec![], slot: vec![NO_SLOT; n], slots: vec![], derived: vec![], vs: vec![], need: vec![] };
+        let mut plan = LivePlan { atoms: vec![], parts: vec![], whole: vec![], always: vec![], slot: vec![NO_SLOT; n], slots: vec![], derived: vec![], vs: vec![], need: vec![], view: model.view.is_some() };
         let mut steps: Vec<L> = vec![];
         for g in &self.groups {
             let t = live.build_tableau(&g.tf).ok()?;
@@ -2787,6 +3412,10 @@ impl PreparedLiveness {
         match &mut bits {
             Some(bits) => {
                 live.again = Some(HashMap::new());
+                live.view = bits.plan.view;
+                live.step_rows = std::mem::take(&mut bits.step_rows);
+                live.step_slot = bits.plan.slot.clone();
+                live.step_w = bits.plan.width();
                 live.s = bits.s;
                 live.e_start = std::mem::take(&mut bits.e_start);
                 live.e_start.push(bits.e_to.len() as u32);
@@ -2815,8 +3444,8 @@ impl PreparedLiveness {
             }
         }
         let mut found = Ok(None);
-        for g in &self.groups {
-            match live.check_group(&g.tf, &g.pems) {
+        for (i, g) in self.groups.iter().enumerate() {
+            match live.check_group(i, &g.tf, &g.pems) {
                 Ok(None) => {}
                 r => {
                     found = r;
@@ -2835,11 +3464,13 @@ impl PreparedLiveness {
                 }));
             }
         }
+        live.drop_extras();
         self.atoms = live.atoms;
         self.atom_ids = live.atom_ids;
         match bits {
             Some(bits) => {
                 live.e_start.pop();
+                bits.step_rows = live.step_rows;
                 bits.e_start = live.e_start;
                 bits.e_to = live.e_to;
                 bits.e_act = live.e_act;

@@ -69,6 +69,81 @@ for (const [prop, view, status, counts] of HIDDEN) {
   });
 }
 
+// A VIEW that hides a variable a property or a fairness condition speaks of. TLC builds the graph it
+// checks from the one state the search keeps for each value of the view (docs/TLC_NOTES.md), and its
+// verdict is given here, with the states kept or not, with any number of workers, and with a check
+// after every few states. Java TLC 2026.11.06 with one worker and each of 35 values of -fp: the exit
+// status and the counts below (before, P4 and P7 were reported violated).
+const VIEWED: [string, string, number, RegExp][] = [
+  ...['S1', 'S2', 'S8'].map((s): [string, string, number, RegExp] => ['Turns', `SPECIFICATION ${s}\nPROPERTY P4\nCONSTANT Procs = {a, b, c}\nCHECK_DEADLOCK FALSE\nVIEW V\n`, 0, /^105 states generated, 20 distinct states found, 0 states left on queue\.$/m]),
+  ['Flips', 'SPECIFICATION S4\nPROPERTY P7\nCHECK_DEADLOCK FALSE\nVIEW W\n', 0, /^81 states generated, 12 distinct states found, 0 states left on queue\.$/m],
+];
+// The same for properties with the shape of a safety property, which are checked while the states are
+// found: TLC stops with these counts and exit status 12 (before, the search ran to its end and the
+// properties held). The fourth number is the length of TLC's counterexample where every -fp gives one length.
+const VIEWED_EARLY: [string, string, string, number | null][] = [
+  ['Q2', 'V', '22 states generated, 6 distinct states found, 3 states left', null], ['Q3', 'W', '22 states generated, 8 distinct states found, 5 states left', null],
+  ['Q4', 'V', '29 states generated, 6 distinct states found, 2 states left', 2], ['Q4', 'W', '35 states generated, 10 distinct states found, 5 states left', 5],
+  ['Q5', 'V', '35 states generated, 6 distinct states found, 1 states left', null], ['Q6', 'V', '41 states generated, 6 distinct states found, 0 states left', 4],
+  ['Q6', 'W', '35 states generated, 10 distinct states found, 5 states left', 5],
+];
+function everyWay(spec: string, cfg: string, status: number, counts: RegExp) {
+  const one = check(spec, cfg);
+  assert.equal(one.status, status, one.stdout);
+  assert.match(one.stdout, counts);
+  const kept = cfg + 'CONSTRAINT NoLimit\n';
+  for (const other of [check(spec, kept), check(spec, cfg, ['-workers', '3'], PAR), check(spec, kept, ['-workers', '3'], PAR)]) assert.equal(scrub(other.stdout), scrub(one.stdout));
+  const often = check(spec, cfg, [], OFTEN);
+  assert.equal(often.status, status, often.stdout);
+  assert.match(often.stdout, counts);
+  for (const other of [check(spec, kept, [], OFTEN), check(spec, cfg, ['-workers', '3'], { ...PAR, ...OFTEN })]) assert.equal(scrub(other.stdout), scrub(often.stdout));
+  return one;
+}
+for (const [spec, cfg, status, counts] of VIEWED) {
+  test(`${spec} ${cfg.split('\n').slice(0, 2).join(' ')}: a VIEW hides a variable of the property, TLC's verdict`, () => {
+    everyWay(spec, cfg, status, counts);
+  });
+}
+for (const [prop, view, counts, states] of VIEWED_EARLY) {
+  test(`Flips ${prop} under the VIEW ${view}: a safety-shaped property and a hidden variable, where TLC stops`, () => {
+    const one = everyWay('Flips', `SPECIFICATION Base\nPROPERTY ${prop}\nCHECK_DEADLOCK FALSE\nVIEW ${view}\n`, 12, new RegExp(`^${counts} on queue\\.$`, 'm'));
+    if (states !== null) assert.equal((one.stdout.match(/^State \d+: </gm) ?? []).length, states);
+  });
+}
+
+// The same when a step of TLC's graph is a step of a state the search did not keep (Unkept.tla says
+// what happens in each). Java TLC 2026.11.06, one worker, each of 35 values of -fp: the exit status,
+// the counts and the number of states printed. A check after every few states is left out: it may
+// find another counterexample in the part of the graph it has.
+const lost = /^Error: TLC threw an unexpected exception\.\nThis was probably caused by an error in the spec or model\.\nSee the User Output or TLC Console for clues to what happened\.\nThe exception was a tlc2\.tool\.EvalException\n: Failed to recover the next state from its fingerprint\.\n$/m;
+const UNKEPT: [string, string, number, number, RegExp][] = [
+  // (before: 13, with a stuttering state at the end)
+  ['Late', 'Q1', 12, 4, /^8 states generated, 6 distinct states found, 0 states left on queue\.$/m],
+  // (before: 12, with a state that the one before it does not step to)
+  ['Gone', 'Q2', 0, 0, /^6 states generated, 4 distinct states found, 0 states left on queue\.$/m],
+  // (P2 alone fails, with exit status 13; after Q2 its graph has lost the state with x = 2)
+  ['Gone', 'Q2 P2', 0, 0, /^6 states generated, 4 distinct states found, 0 states left on queue\.$/m],
+  // (before: 13, and "Back to state 2" by a step its state cannot take)
+  ['Back', 'P3', 1, 3, lost],
+  ['Fore', 'P4', 1, 0, lost],
+];
+for (const [spec, props, status, states, text] of UNKEPT) {
+  test(`Unkept ${spec} ${props}: a step of a state that was not kept, TLC's result`, () => {
+    const cfg = `SPECIFICATION ${spec}\nPROPERTY ${props}\nCHECK_DEADLOCK FALSE\nVIEW V\n`;
+    const one = check('Unkept', cfg);
+    assert.equal(one.status, status, one.stdout);
+    assert.match(one.stdout, text);
+    assert.equal((one.stdout.match(/^State \d+: </gm) ?? []).length, states);
+    // TLC ends with the exception
+    if (status === 1) assert.ok(one.stdout.endsWith('fingerprint.\n'), one.stdout);
+    const kept = cfg + 'CONSTRAINT NoLimit\n';
+    for (const other of [check('Unkept', kept), check('Unkept', cfg, ['-workers', '3'], PAR), check('Unkept', kept, ['-workers', '3'], PAR), check('Unkept', cfg, ['-lncheck', 'final'])]) {
+      assert.equal(other.status, status, other.stdout);
+      assert.equal(scrub(other.stdout), scrub(one.stdout));
+    }
+  });
+}
+
 const gossip = (cap: number, spec: string, props: string) => `CONSTANTS N = 3\nK = 1\nCap = ${cap}\nSPECIFICATION ${spec}\nINVARIANT TypeOK\nPROPERTY ${props}\nCHECK_DEADLOCK FALSE\n`;
 // TLC -lncheck final, Cap = 2: Spec exit 0, Lazy exit 13, both "123943 states generated, 55910 distinct states found"
 for (const [spec, props, status] of [['Spec', 'Converge Spread', 0], ['Lazy', 'Converge', 13]] as [string, string, number][]) {
