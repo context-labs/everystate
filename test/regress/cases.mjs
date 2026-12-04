@@ -82,6 +82,12 @@ const incomplete = Object.entries({ 'second-action': "(x < 3 /\\ x' = x + 1 /\\ 
   'one-action': "x < 3 /\\ \\E i \\in 1..3 : x' = x + i /\\ (i # 2 => y' = y)" }).map(([n, next]) => ({
   name: 'incomplete-successor-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('M', 'Naturals', `VARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == ${next}`),
 }));
+// a set that TLC cannot count (2^31 elements or more) or will not build (a set of functions or records of more
+// than a million elements), met in the third state: a general error with the states counted by then
+const hugeSets = Object.entries({ interval: '(0..2147483647) = {}', subset: 'SUBSET (1..31) = {}', 'choose-functions': '(CHOOSE f \\in [1..31 -> {0, 1}] : TRUE) = <<>>',
+  'cardinality-product': 'Cardinality((1..70000) \\X (1..70000)) = 0', 'forall-records': '\\A r \\in [a: 1..70000, b: 1..70000] : r = r', 'image-interval': '{<<i>> : i \\in 0..2147483647} = {}' }).map(([n, e]) => ({
+  name: 'huge-set-' + n, cfg: 'INIT Init\nNEXT Next\n', tla: m('M', 'Naturals, FiniteSets', `VARIABLE x\nInit == x = 0\nNext == (x < 4 /\\ x' = x + 1) \\/ (x = 2 /\\ ${e} /\\ x' = 0)`),
+}));
 const INVS = invs => `INIT Init\nNEXT Next\nINVARIANTS ${invs}\nCHECK_DEADLOCK FALSE\n`;
 // a process that logs where it started: strings, numbers and tuples in the state
 const LOG = "VARIABLES phase, n, log\nInit == phase = \"idle\" /\\ n = 0 /\\ log = <<>>\nStart == phase = \"idle\" /\\ n < 4 /\\ phase' = \"busy\" /\\ log' = <<phase, n>> /\\ UNCHANGED n\nStep == phase = \"busy\" /\\ phase' = (IF n = 3 THEN \"late\" ELSE \"idle\") /\\ n' = n + 1 /\\ UNCHANGED log\nReset == phase = \"late\" /\\ phase' = \"idle\" /\\ n' \\in 0..2 /\\ log' = <<>>\nNext == Start \\/ Step \\/ Reset";
@@ -298,7 +304,7 @@ Next == x < 3 /\\ x' = x + 1`) })),
   { name: 'issue63-many-combinations-quiet', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0", 'x') },
   { name: 'issue63-many-combinations-violated', cfg: WIDE_CFG, tla: WIDE("x' + y' > x + y /\\ ~(x = 39 /\\ y = 37 /\\ x' = 40)") },
   { name: 'issue63-many-combinations-quiet-violated', cfg: WIDE_CFG, tla: WIDE("x' > x /\\ y >= 0 /\\ ~(x = 39 /\\ y = 37)", 'x') },
-  ...evalErrors, ...javaErrors, ...incomplete,
+  ...evalErrors, ...javaErrors, ...incomplete, ...hugeSets,
   // `f @@ g` over keys that are all numbers or all strings is one merging pass, any other keys are sorted:
   // the first function's value stands for a key of both, and the result is a tuple or a record when its
   // domain says so (the search builds each function by `@@` and by a constructor: they must be one state)

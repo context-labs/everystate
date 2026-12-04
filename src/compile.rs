@@ -1914,6 +1914,7 @@ impl Comp {
                     let s = as_set(set(cx)?)?;
                     let mut out: Vec<Value> = Vec::new();
                     if let SetK::Interval(lo, hi) = &s.k {
+                        s.counted()?; // (2^31 integers or more: TLC's error for the interval)
                         for i in *lo..=*hi {
                             cx.f.set(slot, Value::Int(i));
                             out.push(e(cx)?);
@@ -1949,6 +1950,7 @@ impl Comp {
                         }
                         return Ok(if vals.is_empty() { empty_tuple() } else { Value::Tuple(TupleV::rc(vals)) });
                     }
+                    s.counted()?; // (as the tree-walker)
                     let dom = s.elems()?;
                     let mut vals = Vec::with_capacity(dom.len());
                     for d in dom {

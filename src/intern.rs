@@ -350,6 +350,34 @@ pub fn eval_err<T>(msg: String) -> R<T> {
 pub fn module_err<T>(msg: String) -> R<T> {
     err("module", msg)
 }
+/// The error for a set with more elements than TLC counts or keeps: a general error, with a kind of
+/// its own for the operators that report it as the error of their Java method (`Cardinality`).
+pub fn count_err<T>(msg: String) -> R<T> {
+    err("count", msg)
+}
+/// The same where TLC raises it under an error code (TLC_MODULE_OVERFLOW: SubsetValue.size,
+/// SetOfRcdsValue.size). The search reports it as a general error all the same; a simulation
+/// prints it as it is (`Sim::thrown`).
+pub fn count_coded_err<T>(msg: String) -> R<T> {
+    err("count-coded", msg)
+}
+/// The error for a set of more elements than TLC keeps of a set it builds element by element
+/// (TLCGlobals.setBound, a million). General as well, but TLC's exception for it has a class of its
+/// own, which its report names and which a simulation reports with the statistics.
+pub fn bound_err<T>() -> R<T> {
+    err("count-bound", "Attempted to construct a set with too many elements (>1000000).".into())
+}
+/// The class TLC names in its report of a general error of this kind, when not RuntimeException.
+pub fn exception_of(e: &Fail) -> Option<&'static str> {
+    matches!(e, Fail::Tla(t) if t.kind == "count-bound").then_some("util.WrongInvocationException")
+}
+/// The text of an error of one of these three kinds.
+pub fn count_msg(e: &Fail) -> Option<&str> {
+    match e {
+        Fail::Tla(t) if t.kind.starts_with("count") => Some(&t.msg),
+        _ => None,
+    }
+}
 /// The error of a module's operator as a general one: where TLC's Java method for the operator fails
 /// with an exception that is not the module's own, whatever our text for it says.
 pub fn general<T>(r: R<T>) -> R<T> {

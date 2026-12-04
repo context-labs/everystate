@@ -401,6 +401,7 @@ impl LazyFcn {
         if !d.enumerable() || d.long_pass() {
             return Ok(Value::LazyFcn(self.clone())); // stays lazy: only application and EXCEPT are possible
         }
+        d.counted()?;
         let dom = d.elems()?;
         let mut vals = Vec::with_capacity(dom.len());
         for x in dom {
@@ -578,6 +579,11 @@ enum GenElems<'a> {
 }
 impl<'a> GenElems<'a> {
     fn of(s: &'a SetV) -> R<GenElems<'a>> {
+        // TLC counts the elements first (Enumerable.elements with Ordering.RANDOMIZED), and a set
+        // of 2^31 elements or more ends the run there
+        if s.enumerable() {
+            s.counted()?;
+        }
         if let Some(ix) = s.by_index() {
             return Ok(GenElems::At(ix));
         }
@@ -1670,6 +1676,10 @@ impl Evaluator {
                 if names.len() == 1 {
                     // an integer interval is walked without materializing its elements
                     let nm = names[0];
+                    if !walk {
+                        // (kept by the caller: TLC's error for 2^31 integers or more)
+                        self.at_node(s.counted(), set)?;
+                    }
                     for i in *lo..=*hi {
                         if f(&cons(nm, Value::Int(i), ctx))? {
                             return Ok(true);
@@ -2592,6 +2602,8 @@ impl Evaluator {
                 }
                 return Ok(if vals.is_empty() { empty_tuple() } else { Value::Tuple(TupleV::rc(vals)) });
             }
+            // (TLC counts the domain of a function it builds: FcnLambdaValue.toFcnRcd)
+            s.counted()?;
             let dom = s.elems()?;
             let mut vals = Vec::with_capacity(dom.len());
             match &b.tuple {
@@ -2628,6 +2640,7 @@ impl Evaluator {
         for (bi, b) in bounds.iter().enumerate() {
             let set = b.set.as_ref().unwrap();
             let s = bsets[bi].clone();
+            s.counted()?;
             self.elems_at(&s, set)?;
             match &b.tuple {
                 Some(t) => {
@@ -2857,7 +2870,7 @@ impl Evaluator {
                     made.until(&mut |x| {
                         if self.filter_pred(f, x)? {
                             if out.len() == most {
-                                return eval_err(format!("Attempted to construct a set with too many elements (>{}).", most));
+                                return bound_err();
                             }
                             out.push(x.clone());
                         }
@@ -3381,6 +3394,15 @@ impl Evaluator {
         Ok(())
     }
 
+    /// The elements of the set of a bound of `gen_exists`. An error is located at the bound, but
+    /// not that of a set TLC cannot count, which it raises without an expression.
+    fn gen_elems<'a>(&self, s: &'a SetV, set: N) -> R<GenElems<'a>> {
+        match GenElems::of(s) {
+            Err(e) if count_msg(&e).is_some() => Err(e),
+            r => self.at_node(r, set),
+        }
+    }
+
     /// `-generate`: `\E` with the values of each bound variable in a random order (`GenOrder`), the
     /// first variable changing fastest, until one binding has given the successor. Each set is
     /// evaluated once, as for any `\E` (it may print or count), and no binding is made before its turn.
@@ -3397,10 +3419,10 @@ impl Evaluator {
         for (b, s) in bounds.iter().zip(&sets) {
             let set = b.set.as_ref().unwrap();
             match (&b.tuple, &b.names) {
-                (Some(t), _) => vars.push((None, Some(t), self.at_node(GenElems::of(s), set)?)),
+                (Some(t), _) => vars.push((None, Some(t), self.gen_elems(s, set)?)),
                 (None, names) => {
                     for nm in names.iter().flatten() {
-                        vars.push((Some(*nm), None, self.at_node(GenElems::of(s), set)?));
+                        vars.push((Some(*nm), None, self.gen_elems(s, set)?));
                     }
                 }
             }

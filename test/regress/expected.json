@@ -2123,5 +2123,35 @@
   "exit": 12,
   "generated": 5,
   "distinct": 5
+ },
+ "huge-set-interval": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
+ },
+ "huge-set-subset": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
+ },
+ "huge-set-choose-functions": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
+ },
+ "huge-set-cardinality-product": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
+ },
+ "huge-set-forall-records": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
+ },
+ "huge-set-image-interval": {
+  "exit": 75,
+  "generated": 4,
+  "distinct": 4
  }
 }

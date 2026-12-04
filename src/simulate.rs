@@ -219,7 +219,16 @@ impl<'a, 'o> Sim<'a, 'o> {
         if own {
             r.exception = Some("tlc2.tool.EvalException");
         }
-        let mut out = self.outcome(r, own, true);
+        // (an error TLC raises under an error code that is not a module's: Simulator.printBehavior)
+        if matches!(e, Fail::Tla(t) if t.kind == "count-coded") {
+            r.code = Some(2178);
+        }
+        // (an exception that is not TLC's own RuntimeException: its class, and the statistics)
+        let other = exception_of(e);
+        if other.is_some() {
+            r.exception = other;
+        }
+        let mut out = self.outcome(r, own || other.is_some(), true);
         out.failed = true;
         out
     }

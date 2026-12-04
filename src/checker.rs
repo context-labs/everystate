@@ -1425,6 +1425,7 @@ impl<'a> Checker<'a> {
             // (TLC prints the error of a module's operator as it is, under the error's own code)
             r.code = Some(if kind == "assert" { 2132 } else { 1000 });
         }
+        r.exception = exception_of(e);
         r
     }
     /// The result for a predicate of a temporal formula that cannot be evaluated: TLC evaluates it when
