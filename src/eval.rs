@@ -13,6 +13,7 @@ thread_local! {
     static EV: Cell<Option<&'static Evaluator>> = const { Cell::new(None) };
     static STACK_BASE: Cell<usize> = const { Cell::new(0) };
     static STACK_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static GEN_MODULUS: RefCell<HashMap<usize, (u64, u64)>> = RefCell::new(HashMap::new());
 }
 const ANY: u64 = 1;
 /// Tag of a cell mark that names a frozen pair of states instead of a state id (`Evaluator::with_pair`).
@@ -517,9 +518,10 @@ struct GenOrder {
     x: u64,
 }
 impl GenOrder {
-    fn new(ev: &Evaluator, n: usize) -> GenOrder {
+    /// The modulus and the multiplier for `n` indices.
+    fn modulus(n: usize) -> (u64, u64) {
         let mut m = n.max(9) as u64;
-        let a = loop {
+        loop {
             let (mut rest, mut rad, mut square_free) = (m, 1u64, true);
             let mut d = 2;
             while d * d <= rest {
@@ -534,9 +536,24 @@ impl GenOrder {
                 d += 1;
             }
             if m % 4 != 0 && !square_free {
-                break rad * rest + 1;
+                return (m, rad * rest + 1);
             }
             m += 1;
+        }
+    }
+    fn new(ev: &Evaluator, n: usize) -> GenOrder {
+        // (for a large set the search above costs more than the step that draws from it, and the
+        // same sets come back at every step: TLC keeps them too, SubsetEnumerator.MULTIPLIERS)
+        let (m, a) = match n < 1 << 12 {
+            true => GenOrder::modulus(n),
+            false => GEN_MODULUS.with(|t| {
+                let mut t = t.borrow_mut();
+                // (a size that depends on the state can take many values: the table starts again)
+                if t.len() >= 1 << 10 && !t.contains_key(&n) {
+                    t.clear();
+                }
+                *t.entry(n).or_insert_with(|| GenOrder::modulus(n))
+            }),
         };
         let x = ev.gen_below(n.max(1)) as u64;
         GenOrder { n: n as u64, m, a, c: ev.gen_prime() as u64, x }
@@ -551,20 +568,21 @@ impl GenOrder {
         }
     }
 }
-/// `-generate`: the elements of a set by their index, for a `GenOrder` over them. An interval is
-/// not built for it; subsets that are made one at a time are all made here, as TLC makes them.
+/// `-generate`: the elements of a set by their index, for a `GenOrder` over them. A set that gives
+/// an element by its position is not built to take one element of it (`SetV::by_index`: an interval,
+/// a set of functions or of records, a product, a set of subsets). Of the others, subsets that are
+/// made one at a time are all made here.
 enum GenElems<'a> {
-    Interval(i64, usize),
-    Kept(&'a [Value]),
+    At(ByIndex<'a>),
     Made(Vec<Value>),
 }
 impl<'a> GenElems<'a> {
     fn of(s: &'a SetV) -> R<GenElems<'a>> {
-        if let SetK::Interval(lo, hi) = &s.k {
-            return Ok(GenElems::Interval(*lo, (hi - lo + 1).max(0) as usize));
+        if let Some(ix) = s.by_index() {
+            return Ok(GenElems::At(ix));
         }
         Ok(match s.walk()? {
-            Elems::Kept(es) => GenElems::Kept(es),
+            Elems::Kept(es) => GenElems::At(ByIndex::Kept(es)),
             walked => {
                 let mut v = vec![];
                 walked.until(&mut |x| {
@@ -577,15 +595,13 @@ impl<'a> GenElems<'a> {
     }
     fn len(&self) -> usize {
         match self {
-            GenElems::Interval(_, n) => *n,
-            GenElems::Kept(es) => es.len(),
+            GenElems::At(ix) => ix.len(),
             GenElems::Made(es) => es.len(),
         }
     }
     fn get(&self, i: usize) -> Value {
         match self {
-            GenElems::Interval(lo, _) => Value::Int(lo + i as i64),
-            GenElems::Kept(es) => es[i].clone(),
+            GenElems::At(ix) => ix.get(i),
             GenElems::Made(es) => es[i].clone(),
         }
     }
@@ -3121,10 +3137,7 @@ impl Evaluator {
                         if arr.is_undef(tgt) {
                             let sub = SetV::new(SetK::Subset(self.eval_set(&a[1], ctx)?));
                             if self.generating() {
-                                self.gen_assign(&arr, tgt, &sub, k)?;
-                                if self.gen_found.get() {
-                                    return Ok(());
-                                }
+                                return self.gen_assign(&arr, tgt, &sub, k);
                             }
                             let es = sub.walk()?;
                             self.n_assigned.set(self.n_assigned.get() + 1);
@@ -3183,10 +3196,7 @@ impl Evaluator {
                         if arr.is_undef(tgt) {
                             let s = self.eval_set(&a[1], ctx)?;
                             if self.generating() {
-                                self.gen_assign(&arr, tgt, &s, k)?;
-                                if self.gen_found.get() {
-                                    return Ok(());
-                                }
+                                return self.gen_assign(&arr, tgt, &s, k);
                             }
                             // The filter of a set that is never built is not built here either, as in TLC
                             // (SetPredValue.elements): each element of that set is tested as it comes,
@@ -3432,8 +3442,8 @@ impl Evaluator {
     }
 
     /// `-generate`: `x' \in S` with the elements of `S` in a random order (`GenOrder`), until one has
-    /// given the successor. (When none does, TLC goes through `S` once more in its usual order: the
-    /// caller does.)
+    /// given the successor. When none does, TLC goes through `S` once more in its usual order; that
+    /// pass is made here too, by index, so that a set the random pass did not build is not built for it.
     fn gen_assign(&self, arr: &StateRef, tgt: usize, s: &SetV, k: &mut dyn FnMut() -> R<()>) -> R<()> {
         let test = s.unbuilt_filter();
         let es = GenElems::of(match test {
@@ -3442,21 +3452,29 @@ impl Evaluator {
         })?;
         let mut order = GenOrder::new(self, es.len());
         self.n_assigned.set(self.n_assigned.get() + 1);
+        let mut one = |x: Value| -> R<()> {
+            if let Some(f) = test {
+                arr.set(tgt, Value::Undef);
+                if !self.filter_test(f, &x)? {
+                    return Ok(());
+                }
+            }
+            arr.set(tgt, self.settle(x)?);
+            k()
+        };
         let mut r = Ok(());
         for _ in 0..es.len() {
-            let x = es.get(order.next());
-            r = (|| {
-                if let Some(f) = test {
-                    arr.set(tgt, Value::Undef);
-                    if !self.filter_test(f, &x)? {
-                        return Ok(());
-                    }
-                }
-                arr.set(tgt, self.settle(x)?);
-                k()
-            })();
+            r = one(es.get(order.next()));
             if r.is_err() || self.gen_found.get() {
                 break;
+            }
+        }
+        if r.is_ok() && !self.gen_found.get() {
+            for i in 0..es.len() {
+                r = one(es.get(i));
+                if r.is_err() {
+                    break;
+                }
             }
         }
         arr.set(tgt, Value::Undef);

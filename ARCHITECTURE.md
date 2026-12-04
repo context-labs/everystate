@@ -471,13 +471,17 @@ parts of it must stay in step:
   soon as `gen_found` is set: the disjuncts of `\/` (`gen_or`), the bindings of `\E` (`gen_exists`), the
   elements of `x' \in S` and `x' \subseteq S` (`gen_assign`). The orders are built as TLC builds them
   (`GenOrder`: its linear congruential generator over the indices of a set, whose elements `GenElems`
-  gives by index, so that a set is evaluated once and an interval is not built to take one element of
-  it; a random prime stride over disjuncts, and in simulate.rs over the actions), and an infix chain `a \/ b \/ c`, which the parser keeps
+  gives by index, so that a set is evaluated once and is not built to take one element of it: an
+  interval, a set of functions, a set of records, a product and a set of subsets give the element at
+  an index from their components, `SetV::by_index` in value.rs, which must give the element
+  `SetV::compute` puts at that index, since that is the element TLC's index stands for; other sets,
+  and those with 2^31 elements or more, which TLC refuses to count, are built;
+  a random prime stride over disjuncts, and in simulate.rs over the actions), and an infix chain `a \/ b \/ c`, which the parser keeps
   as one node, is taken as `(a \/ b) \/ c`. This is not cosmetic: none of these orders is a uniformly
   random one, and a statistic over generated behaviours moves by a percent or more with another scheme
   (measured on DiningPhilosophers_stats of tlaplus/Examples). Things TLC does that look like accidents are
   kept because they are counted or printed: after a random pass over `S` that gave no successor it goes
-  through `S` again in order, and a `CASE` reached before every variable is assigned is its
+  through `S` again in order (in `gen_assign` too, by index again), and a `CASE` reached before every variable is assigned is its
   `UnsupportedOperationException`. `ENABLED` is not affected (`generating()`).
 - `Sim::generate_successor` (simulate.rs) passes `enumerate` a callback that checks each successor as it
   is made (`check_successor`: invariants, action properties, constraints, the same function `-simulate`

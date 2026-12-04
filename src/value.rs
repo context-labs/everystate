@@ -157,6 +157,47 @@ impl Elems<'_> {
         Ok(false)
     }
 }
+/// The elements of a set by position (`SetV::by_index`): of a set of functions, a set of records and
+/// a product, the position read with one digit for each component, the last changing fastest, which
+/// is the order `compute` builds them in.
+pub enum ByIndex<'a> {
+    Interval(i64, usize),
+    Kept(&'a [Value]),
+    /// the subsets of a base, of one size or of all sizes (`walked_at`), and how many there are
+    Subsets(&'a [Value], Option<usize>, usize),
+    /// functions: the shape their domain gives them, its size, the range, and how many there are
+    Fcns(&'a FcnShape, usize, Box<ByIndex<'a>>, usize),
+    Recs(&'a Rc<Vec<StrId>>, Vec<ByIndex<'a>>, usize),
+    Tuples(Vec<ByIndex<'a>>, usize),
+}
+impl ByIndex<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            ByIndex::Kept(es) => es.len(),
+            ByIndex::Interval(_, n) | ByIndex::Subsets(_, _, n) | ByIndex::Fcns(_, _, _, n) | ByIndex::Recs(_, _, n) | ByIndex::Tuples(_, n) => *n,
+        }
+    }
+    pub fn get(&self, i: usize) -> Value {
+        // one value of each component, from the last digit to the first
+        fn digits<'b>(parts: impl DoubleEndedIterator<Item = &'b ByIndex<'b>> + ExactSizeIterator, mut i: usize) -> Vec<Value> {
+            let mut vals = Vec::with_capacity(parts.len());
+            for p in parts.rev() {
+                vals.push(p.get(i % p.len()));
+                i /= p.len();
+            }
+            vals.reverse();
+            vals
+        }
+        match self {
+            ByIndex::Interval(lo, _) => Value::Int(lo + i as i64),
+            ByIndex::Kept(es) => es[i].clone(),
+            ByIndex::Subsets(base, size, _) => SetV::walked_at(base, *size, i as u64),
+            ByIndex::Fcns(shape, n, range, _) => shape.make(digits((0..*n).map(|_| &**range), i)),
+            ByIndex::Recs(names, parts, _) => Value::Record(Rc::new(RecordV::new((*names).clone(), digits(parts.iter(), i)))),
+            ByIndex::Tuples(parts, _) => Value::Tuple(TupleV::rc(digits(parts.iter(), i))),
+        }
+    }
+}
 /// The subsets of `base` (normalized) with `idx.len()` to `max` elements: by size, and those of one
 /// size by index combinations in lexicographic order, which is the normalized order. `idx` is the
 /// combination to give next, None after the last.
@@ -546,6 +587,47 @@ impl SetV {
             i += 1;
         }
         SetV::of(out)
+    }
+
+    /// The elements by their position in the normalized order (`elems`), for what takes a few of them:
+    /// a set of functions, a set of records, a product and a set of subsets are not built for it, as
+    /// TLC does not build the first three to draw an element (SetOfFcnsOrRcdsValue.SubsetEnumerator).
+    /// None for a set with 2^31 elements or more, which TLC does not count, and for one this cannot
+    /// index: the caller then builds the set, and reports what is wrong with it if it cannot.
+    pub fn by_index(&self) -> Option<ByIndex<'_>> {
+        if let Some(c) = self.cache.get() {
+            return Some(ByIndex::Kept(c));
+        }
+        let len = |s: &SetV| s.size().ok().filter(|n| *n <= i32::MAX as i64).map(|n| n as usize);
+        // a component: indexed in its turn, or built as `compute` builds it
+        fn part(s: &Rc<SetV>) -> Option<ByIndex<'_>> {
+            match s.by_index() {
+                Some(ix) => Some(ix),
+                None => s.elems().ok().map(ByIndex::Kept),
+            }
+        }
+        Some(match &self.k {
+            SetK::Enum(e) => ByIndex::Kept(e),
+            SetK::Interval(lo, hi) => ByIndex::Interval(*lo, (hi - lo + 1).max(0) as usize),
+            SetK::Subset(b) if b.enumerable() => ByIndex::Subsets(b.elems().ok()?, None, len(self)?),
+            SetK::KSubset(..) => match self.walked().ok()? {
+                Some((b, k)) => ByIndex::Subsets(b, k, len(self)?),
+                None => return None,
+            },
+            SetK::FcnSet(d, r) if self.enumerable() => {
+                let n = len(self)?;
+                ByIndex::Fcns(d.fcn_shape().ok()?, d.size().ok()? as usize, Box::new(part(r)?), n)
+            }
+            SetK::RecSet(_, ss) | SetK::Cross(ss) if self.enumerable() => {
+                let n = len(self)?;
+                let parts = ss.iter().map(part).collect::<Option<Vec<_>>>()?;
+                match &self.k {
+                    SetK::RecSet(names, _) => ByIndex::Recs(names, parts, n),
+                    _ => ByIndex::Tuples(parts, n),
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// The elements in normalized order, for one pass over them. A set that is not kept (`walked`) is
