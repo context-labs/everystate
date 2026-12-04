@@ -755,6 +755,60 @@ are not (Flips S5 P3 under V: holds with most indexes, violated with 7 and 57).
 So a behaviour through a state that the search did not keep can be absent from the graph, and a
 property that hides nothing from the view is the only kind whose verdict is that of the specification.
 
+### 7.6 `TLCGet("level")` in a temporal formula
+
+`TLCGet("level")` is `s0.getLevel()` of the state object the evaluator holds (tlc2/module/TLCGetSet.java
+:396), and one more than its predecessor's for a state made by a step. A state therefore has no level
+of its own in the behaviour graph: the level is that of the object the graph is built from, and the
+graph has one node per fingerprint. Read in the source and run on small models (rings and random
+graphs of 4 to 6 states, `test/liveness/Levels`), one worker:
+
+- `TLCGet` has `minLevel = 1` (`@Evaluation`, TLCGetSet.java:160), so `Spec.getLevelBound` gives an
+  expression with it the level of a state predicate and L/Liveness.java `astToLive` (:115) does not
+  evaluate `TLCGet("level") = 4` once as a constant: it is a predicate of the graph.
+- The state the search expands has the level the search found it at (the first, breadth-first, so the
+  least). `checkState` evaluates in it; `checkAction(s0, s1)` has `s1` one level on.
+- The stuttering step is the expanded state itself, same level, added last to the set of successors
+  (T/Worker.java `doNextCheckLiveness`, :172). `SetOfStates.put` keeps the first of two equal states,
+  so when a step of the state leads to itself the set has that successor, one level on, and **no**
+  step at the same level.
+- The tableau's predicates are asked of the successor object (`isConsistent(s1)`): the state at the
+  level of the step, not at the level it will be expanded at.
+- The recursive `addNextState(s1, fp1, tnode1)` (7.5) expands a node with `s1`: `s1`'s level for the
+  predicates, the stuttering step first and always (same level), then `tool.getNextStates(s1)`, one
+  level on. So the same state is expanded at several levels, with different truth values.
+- Inside `ENABLED` the level of the primed state is 1: `Tool.enabled` builds the successor from
+  `TLCState.Empty`, which has no predecessor (`INVARIANT ENABLED (Next /\ TLCGet("level")' = 1)`
+  holds, `... = TLCGet("level") + 1` is violated by the initial state). The unprimed level is that
+  of the state.
+- The guard of an `IF` over temporal formulas, when it is not a constant for `getLevelBound`, is
+  evaluated on `TLCState.Empty` (Liveness.java:455): level 1. (`(TLCGet("level") = 1) => <>P` at the
+  top is a state predicate of the initial states, level 1 too.)
+- A counterexample is checked and printed from the path's states (`Liveness.findViolatedProperties`
+  `evalOnLasso`), whose levels are their places in it. So the message can name no property where
+  only one is checked and there is no VIEW: the states printed need not violate it at those levels
+  (`Levels` Spec P10 and P28: "Temporal properties were violated." with each of 23 values of `-fp`;
+  in 18 more of its 69 violated configurations without the VIEW with some values and not others).
+
+So what such a property says is about TLC's graph, not about behaviours: on the ring of 4 states with
+weak fairness `<>(TLCGet("level") = 4)` holds, and so do `<>(TLCGet("level") = 5)` (the tableau sees
+the first state again one level after the fourth) and `[]<>(TLCGet("level") = 1)`, although no
+behaviour is at level 1 twice.
+
+With one worker and no VIEW the exit status and the counts did not depend on `-fp` in what was run
+(88 cases of one random graph with a random index, 3 and 77; the 108 of `Levels` with 14 indexes);
+the length of the counterexample did (with 23 values, of the 131 violated configurations of
+`Levels` with and without its VIEW 46 have one counterexample and 57 one length; `Levels` Spec P6
+has four states with 19 of them and three with 4). The order of the successors (7.5) decides which node is
+expanded first at which level, so nothing rules a dependence out. Under a VIEW there is one:
+`[](L = 2 => <>(L = 5))` on a 3-state graph with weak fairness and a hidden variable is violated
+with `-fp` 77 and 100 and holds with 3, 17 and 40 (the 108 of `Levels` under its VIEW are the same
+with 14 indexes). With `-workers 4` there is no single verdict: the level of a state is the one of
+the worker that found it first. `(L = 2) ~> [](L # 5)` on a 5-state graph without fairness gave exit
+status 13 in 2 of 5 runs and 0 in the others (0 in every run with one worker), and the counts of runs
+that stop early (exit 12) vary. The other keys of `TLCGet` are no constants either (the same
+`minLevel`): `<>(TLCGet("distinct") = 4)` holds on the ring, read while the graph is built.
+
 Liveness is run by `liveCheck.finalCheck` at the end (T/ModelChecker.java:268-282) and periodically
 from `doPeriodicWork` (T/ModelChecker.java:708-752): the main thread waits 3 s (T/AbstractChecker.java
 runTLC), then calls it every `progressInterval` (60 s). With `-lncheck` other than `final`, `seqfinal`

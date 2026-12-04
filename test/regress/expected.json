@@ -634,6 +634,21 @@
   "generated": 156,
   "distinct": 39
  },
+ "level-of-the-next-state-in-enabled-is-one": {
+  "exit": 0,
+  "generated": 5,
+  "distinct": 4
+ },
+ "level-of-the-next-state-in-enabled-is-one-after-the-step": {
+  "exit": 0,
+  "generated": 5,
+  "distinct": 4
+ },
+ "level-of-the-next-state-in-enabled-is-not-one-more": {
+  "exit": 12,
+  "generated": null,
+  "distinct": null
+ },
  "string-order-a-standard-module": {
   "exit": 0,
   "generated": 17,

@@ -99,6 +99,24 @@ fn eval_atom(c: &Checker, a: &Atom, s: &StateRef, t: Option<&StateRef>) -> R<boo
     }
 }
 
+/// TLCGet("level") while a predicate of a temporal formula is evaluated (`Liveness::at_level`); what
+/// the search had is put back at the end.
+struct LevelAt {
+    ev: &'static Evaluator,
+    was: (i64, Option<i64>),
+}
+impl LevelAt {
+    fn new(ev: &'static Evaluator, l: i64, next: i64) -> Self {
+        LevelAt { ev, was: (ev.stats.level.replace(l), ev.stats.next_level.replace(Some(next))) }
+    }
+}
+impl Drop for LevelAt {
+    fn drop(&mut self) {
+        self.ev.stats.level.set(self.was.0);
+        self.ev.stats.next_level.set(self.was.1);
+    }
+}
+
 struct Pem {
     ae_state: Vec<L>,
     ae_action: Vec<L>,
@@ -168,6 +186,15 @@ pub struct Liveness<'a, 'b> {
     view: bool,
     extra: Vec<StateRef>,
     extra_to: Vec<Vec<StateRef>>,
+    /// A formula reads TLCGet("level") (`Checker::live_levels`). TLC takes the level from the state
+    /// it has at hand: the level the search found it at for a state it expands, one more than
+    /// that of the state it comes from for the state of a step, the same for the stuttering step.
+    /// So the graph is built as under a VIEW (`view` is set): a state reached again at another
+    /// level is a state of its own, with the level in `extra_lvl` and its own truth values.
+    lvl: bool,
+    extra_lvl: Vec<i64>,
+    /// by state: one of its steps leads to the state itself (`twin`)
+    twins: HashMap<usize, bool>,
     /// the state kept for the fingerprint of each node of the graph being checked
     n_class: Vec<u32>,
     /// without the states (`again`): what the search evaluated in the state each step really leads
@@ -207,9 +234,12 @@ impl<'a, 'b> Liveness<'a, 'b> {
             props: vec![],
             tautology: false,
             again: None,
-            view: model.view.is_some() && checker.steps.keeps_real(),
+            view: (model.view.is_some() || checker.live_levels) && checker.steps.keeps_real(),
             extra: vec![],
             extra_to: vec![],
+            lvl: checker.live_levels,
+            extra_lvl: vec![],
+            twins: HashMap::new(),
             n_class: vec![],
             step_rows: vec![],
             step_slot: vec![],
@@ -253,11 +283,23 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
     }
 
+    /// Is TLCGet("level") in a formula the level TLC has (`lvl`)? Not under SYMMETRY, where the graph
+    /// is not TLC's either, and not in simulation, where a behaviour is checked as a graph of its own
+    /// (simulate.rs, `check_liveness`): there such a formula is read as it was before.
+    fn tlc_level(&self) -> bool {
+        self.model.symmetry.is_none() && self.model.ev.stats.sim.get().is_none()
+    }
+
     fn to_live(&mut self, e: N, ctx: &C) -> R<L> {
         check_stack()?;
         let ev = self.model.ev;
         let l = expr_level(ev, e, ctx);
         if l == 0 {
+            // (TLCGet("level") is no constant: TLC has TLCGet at the level of a state predicate,
+            // Spec.getLevelBound with the `minLevel` of TLCGetSet.TLCGetEval)
+            if self.tlc_level() && crate::compile::reads_level(e, ctx) {
+                return Ok(self.atom(e, ctx, 1));
+            }
             if let Some(v) = self.const_eval(e, ctx) {
                 return Ok(mk_bool(v));
             }
@@ -307,7 +349,12 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 K::If => {
                     if expr_level(ev, &a[0], ctx) == 0 {
                         // constant guard: translate only the chosen branch (lets recursive temporal operators terminate)
-                        if let Some(gv) = self.const_eval(&a[0], ctx) {
+                        // (TLC evaluates it in a state of its own, where TLCGet("level") is 1)
+                        let gv = {
+                            let _at = self.tlc_level().then(|| LevelAt::new(self.checker.ev, 1, 2));
+                            self.const_eval(&a[0], ctx)
+                        };
+                        if let Some(gv) = gv {
                             return self.to_live(if gv { &a[1] } else { &a[2] }, ctx);
                         }
                     }
@@ -555,6 +602,38 @@ impl<'a, 'b> Liveness<'a, 'b> {
         eval_atom(self.checker, &self.atoms[id], s, t)
     }
 
+    /// The level TLC has for state `s` of the graph (`lvl`).
+    fn level(&self, s: usize) -> i64 {
+        if s < self.s { self.checker.level_of(s) as i64 } else { self.extra_lvl[s - self.s] }
+    }
+    /// With `lvl`: until the result is dropped, TLCGet("level") is `l`, and `next` in the state of a step.
+    fn at_level(&self, l: i64, next: i64) -> Option<LevelAt> {
+        self.lvl.then(|| LevelAt::new(self.checker.ev, l, next))
+    }
+    /// With `lvl`: one of the steps of the kept state `s` leads to `s` itself. The set of successors
+    /// that the search hands TLC's graph then has that state, one level on, and not the state it
+    /// expands (SetOfStates.put keeps the first of two equal states; Worker.doNextCheckLiveness
+    /// adds the stuttering step last). A node that is expanded with a state of its own has both
+    /// (TableauLiveChecker.addNextState).
+    fn twin(&mut self, s: usize) -> bool {
+        if s >= self.s {
+            return false;
+        }
+        if let Some(&t) = self.twins.get(&s) {
+            return t;
+        }
+        let c = self.checker;
+        let st = c.state_at(s);
+        let t = c.steps.of(s).zip(c.steps.to(s)).any(|(j, &to)| to as usize == s && c.steps.real(j).is_some_and(|t| same_state(&t, &st)));
+        self.twins.insert(s, t);
+        t
+    }
+    /// The level of the state that edge `e` of state `s` leads to (`lvl`).
+    fn level_to(&mut self, s: usize, e: usize) -> i64 {
+        let stutter = e + 1 == self.e_start[s + 1] as usize;
+        self.level(s) + (!stutter || self.twin(s)) as i64
+    }
+
     /// State `s` as values: to evaluate in, or (`next`) to step to. The checker keeps the states as rows
     /// of ids, so the last state of each kind is kept here: the predicates of a node and the actions of
     /// its steps are evaluated one after the other in the same state, and what the evaluator has
@@ -633,6 +712,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
+                    let _at = self.lvl.then(|| self.level(s)).and_then(|l| self.at_level(l, l + 1));
                     if self.view && s >= self.s {
                         let v = self.eval_atom(*id, &self.extra[s - self.s], None)?;
                         self.state_cache[*id][s] = if v { 2 } else { 1 };
@@ -658,6 +738,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 if hit != 0 {
                     return Ok(hit == 2);
                 }
+                let to = if self.lvl { self.level_to(s, e) } else { 0 };
+                let _at = self.at_level(if self.lvl { self.level(s) } else { 0 }, to);
                 if self.view && s >= self.s {
                     let cur = &self.extra[s - self.s];
                     let next = self.extra_to[s - self.s].get(e - self.e_start[s] as usize).unwrap_or(cur);
@@ -795,6 +877,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 let mut v = Vec::with_capacity(n);
                 for i in 0..n {
                     let next = &st[if i + 1 < n { i + 1 } else { back }];
+                    // (TLC's states of a counterexample have their place in it as their level)
+                    let _at = self.at_level(i as i64 + 1, if i + 1 < n { i as i64 + 2 } else { back as i64 + 1 });
                     v.push(self.eval_atom(*id, &st[i], if *lvl <= 1 { None } else { Some(next) })?);
                 }
                 v
@@ -829,12 +913,13 @@ impl<'a, 'b> Liveness<'a, 'b> {
     /// The properties that a counterexample is reported for, as TLC decides it: every PROPERTY of the
     /// configuration that the behaviour violates, in that order (`loop_to`: where it goes on from after
     /// its last state; negative: it stutters). TLC evaluates each one on the states it prints, so there
-    /// may be none: under a VIEW they need not be a behaviour that the graph has.
+    /// may be none: under a VIEW they need not be a behaviour that the graph has, and with `lvl` they
+    /// have their places as their levels, not the levels the graph was built with.
     fn violated(&self, steps: &[TraceStep], loop_to: i64) -> Vec<String> {
         let names = &self.model.live_props;
         // (one property, and the states are a behaviour of the graph: it is the one, and a predicate
-        // that prints is not evaluated once more)
-        if self.model.view.is_none() && self.model.symmetry.is_none() && names.iter().all(|p| p.name == names[0].name) {
+        // that prints is not evaluated once more; with `lvl` the graph is TLC's as under a VIEW)
+        if self.model.view.is_none() && !self.lvl && self.model.symmetry.is_none() && names.iter().all(|p| p.name == names[0].name) {
             return names.first().map(|p| p.name.clone()).into_iter().collect();
         }
         let st: Vec<StateRef> = steps.iter().map(|s| s.state.clone()).collect();
@@ -1302,11 +1387,16 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
         self.extra.clear();
         self.extra_to.clear();
+        self.extra_lvl.clear();
     }
     /// `st`, a state with the fingerprint of kept state `class`, as a state of the graph: its steps
     /// are computed here, since the search took those of the kept state only.
-    fn add_extra(&mut self, st: StateRef, class: u32) -> R<usize> {
-        let (to, by, cls) = self.checker.steps_from(&st)?;
+    fn add_extra(&mut self, st: StateRef, class: u32, level: i64) -> R<usize> {
+        let (to, by, cls) = {
+            let _at = self.at_level(level, level + 1);
+            self.checker.steps_from(&st)?
+        };
+        self.extra_lvl.push(level);
         self.e_to.extend_from_slice(&cls);
         self.e_act.extend(by.iter().map(|&a| a as i32));
         // stuttering self-loop
@@ -1360,6 +1450,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
         }
         let t = self.step_to(s, place)?;
+        let _at = self.lvl.then(|| self.level(s) + 1).and_then(|l| self.at_level(l, l + 1));
         for pr in &tb.parts[p].preds {
             if !eval_plain(self, pr, &t)? {
                 return Ok(false);
@@ -1406,6 +1497,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     let t = self.e_to[self.e_start[i] as usize + place];
                     if t as usize >= s_count {
                         continue; // partial graph: a state that has not been expanded yet
+                    }
+                    if self.lvl && place + 1 == count && self.twin(i) {
+                        continue; // TLC has the step to the state itself only
                     }
                     // (LiveChecker.addNextState: a node that is written already gets one edge)
                     if t as usize >= i || t as usize == skip || !out.iter().any(|x| x.0 == t) {
@@ -1460,6 +1554,10 @@ impl<'a, 'b> Liveness<'a, 'b> {
                             continue;
                         }
                         let place = if !f.4 { f.2 } else if f.2 == 0 { count - 1 } else { f.2 - 1 };
+                        if self.lvl && place + 1 == count && self.twin(s) {
+                            f.2 += 1; // TLC has the step to the state itself only
+                            continue;
+                        }
                         let q = succ[f.3];
                         f.3 += 1;
                         let t = self.e_to[self.e_start[s] as usize + place];
@@ -1490,7 +1588,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
                                     s
                                 } else {
                                     let st = self.step_to(s, place)?;
-                                    self.add_extra(st, t)?
+                                    let level = if self.lvl { self.level(s) + 1 } else { 0 };
+                                    self.add_extra(st, t, level)?
                                 };
                                 g.n_state[k as usize] = at as u32;
                                 todo.push((k, at, 0, 0, true));
@@ -1517,9 +1616,11 @@ impl<'a, 'b> Liveness<'a, 'b> {
     }
     /// The state TLC prints after `prev` in a counterexample under a VIEW for the kept state `kept`,
     /// and its action: the first state with that fingerprint that `prev` steps to (Tool.getState).
-    fn view_shown(&self, prev: &StateRef, kept: &StateRef) -> R<Option<(StateRef, usize)>> {
+    fn view_shown(&self, prev: &StateRef, at: usize, kept: &StateRef) -> R<Option<(StateRef, usize)>> {
         let c = self.checker;
         let (mut succs, mut acts) = (vec![], vec![]);
+        // (`prev` is state number `at` of the counterexample, which is its level there)
+        let _at = self.at_level(at as i64, at as i64 + 1);
         let extra = c.ev.extra_generated.get();
         let r = c.successors(prev, &mut succs, &mut acts);
         c.ev.extra_generated.set(extra);
@@ -2196,7 +2297,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
             let mut step = TraceStep { state: self.shown(s as usize)?, action: if i == 0 { None } else { pre_acts[i - 1] }, id: s };
             if let (true, Some(prev)) = (view, steps.last()) {
-                match self.view_shown(&prev.state, &step.state)? {
+                match self.view_shown(&prev.state, steps.len(), &step.state)? {
                     Some((t, a)) => (step.state, step.action) = (t, Some(a)),
                     None => return Ok(not_recovered(c, None)),
                 }
@@ -2214,7 +2315,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
             let mut step = TraceStep { state: self.shown(s as usize)?, action: cyc_acts[i - 1], id: s };
             if view {
-                match self.view_shown(&steps.last().unwrap().state, &step.state)? {
+                match self.view_shown(&steps.last().unwrap().state, steps.len(), &step.state)? {
                     Some((t, a)) => (step.state, step.action) = (t, Some(a)),
                     // (TLC looks for the step back to the cycle's first state after it has printed the rest)
                     None if i == cyc.len() - 1 => {
@@ -2558,6 +2659,11 @@ impl OnflyGroup {
         new
     }
     fn consistent(&self, live: &Liveness, p: u32, s: &StateRef) -> R<bool> {
+        self.consistent_at(live, p, s, 0)
+    }
+    /// `consistent` for a state TLC has at level `level` (`Liveness::lvl`).
+    fn consistent_at(&self, live: &Liveness, p: u32, s: &StateRef, level: i64) -> R<bool> {
+        let _at = live.at_level(level, level + 1);
         for x in &self.preds[p as usize] {
             if !eval_plain(live, x, s)? {
                 return Ok(false);
@@ -2647,7 +2753,7 @@ impl OnflyGroup {
                 let st = load(ck, i as usize);
                 for k in 0..self.init.len() {
                     let p = self.init[k];
-                    if self.consistent(live, p, &st)? {
+                    if self.consistent_at(live, p, &st, 1)? {
                         let m = self.add(i as usize, NO_PAIR);
                         self.rec.insert((i as u64) << 32 | p as u64, m);
                         self.edges.push(vec![]);
@@ -2680,8 +2786,14 @@ impl OnflyGroup {
         let steps = ck.steps.of(sid);
         let mut to: Vec<StateRef> = steps.clone().map(|j| ck.steps.real(j).unwrap()).collect();
         let mut class = ck.steps.to(sid).to_vec();
-        to.push(s.clone());
-        class.push(sid as u32);
+        // (with `Liveness::lvl` the stuttering step is left out where a step leads to the state
+        // itself, `Liveness::twin`; `stut` is its place)
+        let mut stut = usize::MAX;
+        if !(live.lvl && to.iter().any(|t| same_state(t, &s))) {
+            stut = to.len();
+            to.push(s.clone());
+            class.push(sid as u32);
+        }
         let first: Steps = Rc::new((to, class));
         struct Frame {
             node: u32,
@@ -2689,11 +2801,15 @@ impl OnflyGroup {
             steps: Rc<(Vec<StateRef>, Vec<u32>)>,
             k: usize,
             j: usize,
+            own: bool,
+            stut: usize,
+            level: i64,
         }
         let mut found = None;
         let mut todo: Vec<Frame> = vec![];
+        let level = if live.lvl { ck.level_of(sid) as i64 } else { 0 };
         for (p, m) in cand {
-            todo.push(Frame { node: m, p, steps: first.clone(), k: 0, j: 0 });
+            todo.push(Frame { node: m, p, steps: first.clone(), k: 0, j: 0, own: false, stut, level });
             while let Some(f) = todo.last_mut() {
                 let succ = &self.succ[f.p as usize];
                 if f.k == f.steps.0.len() {
@@ -2710,14 +2826,15 @@ impl OnflyGroup {
                 let (node, t, k) = (f.node, f.steps.1[f.k], f.k);
                 let st = f.steps.0[k].clone();
                 // (a node expanded with its own state looks at the stuttering step first)
-                let own = !Rc::ptr_eq(&f.steps, &first);
+                let (own, stutter) = (f.own, k == f.stut);
+                let level = f.level + !stutter as i64;
                 // (a state the search has not met has no number: its nodes are known by its fingerprint)
                 let fp = if t == u32::MAX { ck.fingerprint(&st)? } else { 0 };
                 let known = if t == u32::MAX { self.unmet.get(&fp).and_then(|v| v.iter().find(|x| x.0 == q)).map(|x| x.1) } else { self.rec.get(&((t as u64) << 32 | q as u64)).copied() };
                 if known.is_some_and(|x| self.edges[node as usize].contains(&x)) {
                     continue;
                 }
-                if !self.consistent(live, q, &st)? {
+                if !self.consistent_at(live, q, &st, level)? {
                     continue;
                 }
                 if t == u32::MAX {
@@ -2733,7 +2850,7 @@ impl OnflyGroup {
                     self.edges[node as usize].push(x);
                     continue;
                 }
-                if own && k == 0 && self.sink[q as usize] && !self.hit {
+                if own && stutter && self.sink[q as usize] && !self.hit {
                     self.hit = true;
                     found = Some(node);
                     todo.pop();
@@ -2751,15 +2868,18 @@ impl OnflyGroup {
                 self.edges[node as usize].push(x);
                 if known.is_none() {
                     if t as usize <= sid && t as usize != self.skipped {
-                        let steps: Steps = if own && k == 0 {
-                            f.steps.clone()
+                        let (steps, stut): (Steps, usize) = if own && stutter {
+                            (f.steps.clone(), f.stut)
                         } else {
-                            let (mut to, _, mut class) = ck.steps_from(&st)?;
+                            let (mut to, _, mut class) = {
+                                let _at = live.at_level(level, level + 1);
+                                ck.steps_from(&st)?
+                            };
                             to.insert(0, st.clone());
                             class.insert(0, t);
-                            Rc::new((to, class))
+                            (Rc::new((to, class)), 0)
                         };
-                        todo.push(Frame { node: x, p: q, steps, k: 0, j: 0 });
+                        todo.push(Frame { node: x, p: q, steps, k: 0, j: 0, own: true, stut, level });
                     } else {
                         self.pend[t as usize].push((q, x));
                     }
@@ -2853,7 +2973,7 @@ pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Check
                     let action = if i == 0 { None } else { c.steps.to(ids[i - 1]).iter().position(|t| *t as usize == s).map(|j| c.steps.act(ids[i - 1])[j] as usize) };
                     let mut step = TraceStep { state: load(c, s), action, id: s as i64 };
                     if let (true, Some(prev)) = (view, steps.last()) {
-                        match live.view_shown(&prev.state, &step.state) {
+                        match live.view_shown(&prev.state, steps.len(), &step.state) {
                             Ok(Some((t, a))) => (step.state, step.action) = (t, Some(a)),
                             Ok(None) => {
                                 // The state TLC has printed does not take this step of the graph
@@ -2951,18 +3071,20 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
         Ok(None) => {}
         Ok(Some(p)) => {
             branches = p.branches;
+            // (not under SYMMETRY, where the graph is not TLC's either)
+            checker.live_levels = model.symmetry.is_none() && p.reads_level();
             checker.onfly = p.onfly(model, &checker);
             // The states are not kept when nothing reads them: no -dump, no check during the search
             // that walks back through expanded states (`Onfly`), and predicates that the search can
             // evaluate as it goes (`plan`). With -lncheck off no check will ask for their values.
-            if !opts.record_graph && checker.onfly.is_none() && lncheck != LnCheck::Off && checker.can_take_again() {
+            if !opts.record_graph && checker.onfly.is_none() && lncheck != LnCheck::Off && checker.can_take_again() && !checker.live_levels {
                 checker.bits = p.plan(model, &checker).map(|plan| Box::new(LiveBits::new(plan, real)));
             }
             prepared = Some(Box::new(p));
             events.liveness("branches", branches, checker.depth, checker.generated, checker.states.len() as u64);
         }
     }
-    if need_live && real && checker.bits.is_none() {
+    if need_live && (real || checker.live_levels) && checker.bits.is_none() {
         checker.steps.keep_real(model.vars.len());
     }
     if let (LnCheck::Periodic { first }, true) = (lncheck, branches > 0) {
@@ -3757,6 +3879,14 @@ impl PreparedLiveness {
             return Err(r);
         }
         Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), props: live.props, branches, kept: Kept::default() }))
+    }
+
+    /// Does a predicate or an action of the formulas read TLCGet("level") (`Liveness::lvl`)?
+    fn reads_level(&self) -> bool {
+        self.atoms.iter().any(|a| match &a.kind {
+            AtomKind::Expr(e) => crate::compile::reads_level(e, &a.ctx),
+            AtomKind::Angle(act, v) | AtomKind::EnabledAngle(act, v) => crate::compile::reads_level(act, &a.ctx) || crate::compile::reads_level(v, &a.ctx),
+        })
     }
 
     /// The branches whose counterexamples can end in a finite prefix (see `Onfly`); None if there are none.

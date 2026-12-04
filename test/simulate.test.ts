@@ -126,6 +126,13 @@ Stable == <>[](m = 1)
 Returns == []<>(n = 2)`, 'SPECIFICATION Spec', 'PROPERTY Stable');
 fs.writeFileSync(path.join(dir, 'LiveOk.cfg'), 'SPECIFICATION Spec\nPROPERTY Returns\n');
 
+spec('LevelRing', `EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 4
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Late == <>[](TLCGet("level") > 3)`, 'SPECIFICATION Spec', 'PROPERTY Late');
+
 spec('Bounded', `EXTENDS Naturals
 VARIABLE n
 Init == n = 0
@@ -206,6 +213,15 @@ test('temporal properties are checked on each behaviour; a counterexample is a r
     assert.ok(r.trace!.slice(r.loopTo).some(t => t.state.m === '0'));
   }
   assert.equal(check('Live').status, 'liveness');
+});
+
+// A property that reads TLCGet("level"): in a model-checking run it is checked on the graph TLC builds
+// (liveness.test.ts, Levels), which simulation does not have. There it is read as before; this one
+// is violated in Java TLC 2026.11.06 too (-simulate num=3 -depth 10), others are not TLC's.
+test('TLCGet("level") in a temporal property of a simulated behaviour is read as before', () => {
+  const r = simulate('LevelRing', 'num=3', '-depth', '10', '-seed', '1');
+  assert.equal(r.status, 'liveness');
+  assert.equal(r.code, 13);
 });
 
 test('the same seed repeats the run; another seed or aril gives another one', () => {

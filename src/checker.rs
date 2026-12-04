@@ -859,6 +859,10 @@ pub struct Checker<'a> {
     /// state that was expanded then (liveness.rs, `expanded`); the graphs TLC checks afterwards lack
     /// what that cost them (`Liveness::view_product`).
     pub(crate) onfly_lost: Option<(usize, usize)>,
+    /// A temporal formula reads TLCGet("level"): the level is the one TLC has where it evaluates,
+    /// so the formulas are checked on the graph TLC builds, as under a VIEW, and every step keeps
+    /// the state it leads to (liveness.rs, `Liveness::lvl`).
+    pub(crate) live_levels: bool,
     /// Temporal properties whose predicates are evaluated as each state is expanded (liveness.rs,
     /// `LiveBits`): the graph is recorded there with their values, not in `steps`, and the states are
     /// released as in `lean`.
@@ -1029,6 +1033,7 @@ impl<'a> Checker<'a> {
             live_next: usize::MAX,
             onfly: None,
             onfly_lost: None,
+            live_levels: false,
             bits: None,
             live_hit: None,
             #[cfg(not(target_arch = "wasm32"))]

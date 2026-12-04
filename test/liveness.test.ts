@@ -111,6 +111,47 @@ for (const [prop, view, counts, states] of VIEWED_EARLY) {
   });
 }
 
+// Properties that read TLCGet("level") (Levels.tla says which level TLC has where). Java TLC 2026.11.06
+// with one worker and each of 14 values of -fp: the exit status of P1 to P36 in turn, after "@" the states
+// generated, distinct and left where TLC stops early (else 26, 10, 0, and 14, 5, 0 under the VIEW).
+// What it prints, from 23 values of -fp. After the status "~" where its message names no property
+// (the states it prints do not violate it at the levels they have there), "?" where that depends on
+// -fp (P36 is reported as an invariant). After ":" its counterexample: the states as x and y, then "!" for stuttering or "<" and the
+// state it goes back to, where TLC prints the same one with all of them; the number of states where
+// only that is the same; "-" where that depends on -fp too. Before, 104 of the 216 had another exit
+// status (Spec P6: 0 where TLC has 13).
+const LEVELS: [string, boolean, string][] = [
+  ['Spec', false, '13:10.31.00.20! 13:10! 13:10! 13:10! 0 13?:- 13:- 13:10.31.00.20! 13:6 12~@14,8,3:10.41 12@17,9,3:3 0 12?@14,8,3:- 12@12,8,4:10.31 13:2 13:3 13:- 13:10! 13:10! 0 0 0 13:- 13:10.31.00.20! 12?@19,9,2:- 13:1 13:10! 13~:- 13:- 13:10.31! 13:3 13:10! 0 0 13:10! 12@21,10,1:10.31.00.20'],
+  ['SpecW', false, '13:- 0 13:- 0 0 0 13:- 13:- 13:- 13?:- 13:- 0 13:- 13:- 0 13:- 13:- 13:- 0 0 0 0 13?:- 0 13?:- 13:- 0 13~:- 13?:- 13?:- 0 13:- 0 0 0 12@21,10,1:10.31.00.20'],
+  ['SpecS', false, '13?:- 0 13:- 0 0 0 13?:- 13?:- 13:- 13?:- 13:- 0 13:- 13:- 0 13?:- 13:- 13?:- 0 0 0 0 13?:- 0 13?:- 13:- 0 13~:- 13?:- 13?:- 0 13:- 0 0 0 12@21,10,1:10.31.00.20'],
+  ['Spec', true, '13:10! 13:10! 13:10! 13:30! 0 13:4 13:- 13:- 0 12?@9,4,1:- 12@12,5,1:3 0 12~@9,4,1:10.41.11 12@7,4,2:10.31 13:2 13:30.01.21! 13:- 13:10! 13:30! 0 0 0 13:- 0 12:- 13:1 13:10! 0 0 13:10! 13:10.41! 13:10! 0 0 13:1 0'],
+  ['SpecW', true, '13:- 0 13:- 13:10! 0 0 13?:- 13:- 0 13~:10.41.11.30.01<3 13:- 0 13:10.41.11.30.01<3 13:- 13:10! 13:- 13:- 13:- 13:10! 0 0 0 13:- 0 13:30.01.21.41.11.30.01<5 13:- 0 0 0 13?:- 0 13:- 0 0 0 0'],
+  ['SpecS', true, '13:- 0 13:10! 13:10! 0 0 13?:- 13?:- 0 13~:10.41.11.30.01<3 13:- 0 13:10.41.11.30.01<3 13:- 13:10! 13:10! 13:- 13:10! 13:10! 0 0 0 13:- 0 13:30.01.21.41.11.30.01<5 13:- 0 0 0 13:10! 0 13:- 0 0 0 0'],
+];
+for (const [spec, view, row] of LEVELS) {
+  test(`Levels ${spec}${view ? ' under a VIEW' : ''}: TLCGet("level") in a property is the level TLC has`, () => {
+    row.split(' ').forEach((want, i) => {
+      const [, status, named, , counts, , shown] = want.match(/^(\d+)([~?])?(@([\d,]+))?(:(.+))?$/)!;
+      const [g, d, q] = (counts ?? (view ? '14,5,0' : '26,10,0')).split(',');
+      const cfg = `SPECIFICATION ${spec}\nPROPERTY P${i + 1}\n${view ? 'VIEW V\n' : ''}`;
+      const one = check('Levels', cfg);
+      assert.equal(one.status, Number(status), `P${i + 1}\n${one.stdout}`);
+      assert.match(one.stdout, new RegExp(`^${g} states generated, ${d} distinct states found, ${q} states left on queue\\.$`, 'm'), `P${i + 1}`);
+      if (status !== '0' && named !== '?') assert.match(one.stdout, new RegExp(`^Error: (Temporal propert${named ? 'ies were' : `y P${i + 1} was`}|Invariant P${i + 1} is) violated\\.$`, 'm'), `P${i + 1}`);
+      const states = [...one.stdout.matchAll(/^State \d+: <.*\n\/\\ x = (\d)\n\/\\ y = (\d)$/gm)].map((m) => m[1] + m[2]);
+      if (/^\d+$/.test(shown ?? '-')) assert.equal(states.length, Number(shown), `P${i + 1}`);
+      else if (shown && shown !== '-') {
+        const end = /^State \d+: Stuttering$/m.test(one.stdout) ? '!' : (one.stdout.match(/^Back to state (\d+): /m)?.[1] ?? '').replace(/^(?=.)/, '<');
+        assert.equal(states.join('.') + end, shown, `P${i + 1}`);
+      }
+      assert.equal(scrub(check('Levels', cfg, ['-workers', '3'], PAR).stdout), scrub(one.stdout), `P${i + 1}`);
+      const often = check('Levels', cfg, [], OFTEN);
+      assert.equal(often.status, Number(status), `P${i + 1}\n${often.stdout}`);
+      assert.equal(scrub(check('Levels', cfg, ['-workers', '3'], { ...PAR, ...OFTEN }).stdout), scrub(often.stdout), `P${i + 1}`);
+    });
+  });
+}
+
 // The same when a step of TLC's graph is a step of a state the search did not keep (Unkept.tla says
 // what happens in each). Java TLC 2026.11.06, one worker, each of 35 values of -fp: the exit status,
 // the counts and the number of states printed. A check after every few states is left out: it may

@@ -631,6 +631,8 @@ pub type Expansion = Option<(N, C)>;
 #[derive(Default)]
 pub struct Stats {
     pub level: Cell<i64>,
+    /// the level of the next state where that is not one more (set by the checks of temporal formulas)
+    pub next_level: Cell<Option<i64>>,
     pub distinct: Cell<i64>,
     pub generated: Cell<i64>,
     pub queue: Cell<i64>,

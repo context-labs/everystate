@@ -815,13 +815,27 @@ pub(crate) fn may_have_effect(n: N) -> bool {
 /// instances and what the names of the context stand for. (The search keeps what `Trace` reads only
 /// for a model where this holds: `Checker::tlog`.)
 pub(crate) fn reads_trace(n: N, ctx: &C) -> bool {
+    reaches(n, ctx, false)
+}
+/// May evaluating `n` in `ctx` read TLCGet("level")? As `reads_trace`; a TLCGet of another string
+/// or of a number written out does not count. (Temporal formulas that do are checked on the graph TLC builds:
+/// `Checker::live_levels`.)
+pub(crate) fn reads_level(n: N, ctx: &C) -> bool {
+    reaches(n, ctx, true)
+}
+thread_local! {
+    static LEVEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// `reads_trace`, or with `level` `reads_level`.
+fn reaches(n: N, ctx: &C, level: bool) -> bool {
     fn def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
         let d = d.over.get().unwrap_or(d);
         if !seen.insert(d as *const Def as usize) {
             return false;
         }
         if d.builtin.get().is_some() {
-            return name_str(d.module).as_ref() == "TLCExt" && name_str(d.name).as_ref() == "Trace";
+            let (m, n) = if LEVEL.with(|l| l.get()) { ("TLC", "TLCGet") } else { ("TLCExt", "Trace") };
+            return name_str(d.module).as_ref() == m && name_str(d.name).as_ref() == n;
         }
         if let Some(inst) = &d.inst {
             return def(inst.orig, seen) || inst.substs.iter().any(|s| node(s.e, seen));
@@ -830,14 +844,22 @@ pub(crate) fn reads_trace(n: N, ctx: &C) -> bool {
     }
     fn node(n: N, seen: &mut HashSet<usize>) -> bool {
         match &n.e {
-            E::App { r, .. } => {
+            E::App { r, args, .. } => {
                 let d = match r.get() {
                     Res::Def(d) => Some(d),
                     // a constant the configuration replaces by a definition
                     Res::Decl(d) => d.subst.get(),
                     _ => None,
                 };
-                if d.is_some_and(|d| def(d, seen)) {
+                // (TLCGet("distinct"), TLCGet("config"), the register TLCGet(1): not the level)
+                let other = |d: &'static Def| {
+                    LEVEL.with(|l| l.get()) && d.over.get().unwrap_or(d).builtin.get().is_some() && match args.first().map(|a| &a.e) {
+                        Some(E::Str(k, _)) => &**k != "level",
+                        Some(E::Num(_)) => true,
+                        _ => false,
+                    }
+                };
+                if d.is_some_and(|d| !other(d) && def(d, seen)) {
                     return true;
                 }
             }
@@ -886,7 +908,10 @@ pub(crate) fn reads_trace(n: N, ctx: &C) -> bool {
         false
     }
     let mut seen = HashSet::new();
-    node(n, &mut seen) || context(ctx, &mut seen)
+    LEVEL.with(|l| l.set(level));
+    let r = node(n, &mut seen) || context(ctx, &mut seen);
+    LEVEL.with(|l| l.set(false));
+    r
 }
 fn impure_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
     let d = d.over.get().unwrap_or(d);
