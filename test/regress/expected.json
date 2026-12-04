@@ -2168,5 +2168,30 @@
   "exit": 75,
   "generated": 4,
   "distinct": 4
+ },
+ "search-among-other-kinds": {
+  "exit": 0,
+  "generated": 8,
+  "distinct": 8
+ },
+ "search-number-among-strings": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "search-string-among-numbers": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "search-string-among-keys": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
+ },
+ "search-number-among-model-values-and-a-string": {
+  "exit": 76,
+  "generated": 3,
+  "distinct": 3
  }
 }

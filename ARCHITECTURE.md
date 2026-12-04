@@ -81,7 +81,7 @@ the string table and the settings as well as for the memory.
 
 | file | owns |
 |---|---|
-| `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc. |
+| `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
 | `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform` and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
@@ -177,7 +177,11 @@ constructor not yet enumerated) and `Thunk` (a delayed argument, `eval::Lazy`).
   took from the set built.
 - Composite values cache their hash (`h`, 0 = not computed). Values are immutable once built, and states
   share unchanged values with their parents (`Rc`), so most of a state is never hashed twice.
-- Comparison (`compare`) follows TLC's rules, including its errors for incomparable values.
+- Comparison (`compare`) follows TLC's rules, including its errors for incomparable values. The search
+  for a key in a domain or an element in a set (`bsearch`) has a loop of its own for a number among
+  numbers, a model value among model values and a string among strings, which is most searches; at an
+  element of another kind it starts again as the general search, so the comparisons made, and an error
+  one of them gives, are the same.
 
 A state (`eval::StateData`) is a vector of values, one per variable, with a process-unique `id` (a
 `Cell`: the search on ids refills one buffer for state after state, with a new id each time, `refill`).

@@ -2342,7 +2342,8 @@ impl<'a> Checker<'a> {
             if let (Some(plans), Some(r)) = (&self.plans, rows) {
                 if plans.has_skel(ai) && !cur.is_empty() {
                     // the action runs on ids; the state's values are made when something needs them
-                    let mark = sink.mark();
+                    // (the sink's rows are `r`: where they are is noted here, without a call per action)
+                    let mark = r.borrow().mark();
                     let set = Cell::new(false);
                     let vals = || {
                         if !set.get() {
@@ -2363,7 +2364,7 @@ impl<'a> Checker<'a> {
                         Some(Ok(())) => continue,
                         Some(Err(_)) => {
                             // as for a failed compiled attempt below: the tree-walker evaluates the action
-                            sink.truncate(mark);
+                            r.borrow_mut().truncate(mark);
                             nxt = StateData::blank(n);
                             ev.init_mode.set(false);
                             ev.prime_depth.set(0);
