@@ -98,9 +98,6 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   - After a temporal counterexample TLC adds the states it generates again along it, so the figures
     follow the behaviour printed: they are TLC's only when everystate prints the counterexample TLC
     prints, and TLC does not find the same one in every run.
-  - An operator defined in a LET and used as an action is one action here and one line, named after
-    it. TLC takes its body apart like any definition: `LET L(i) == Op(i, y) IN L(1) \/ L(2)` is
-    `<Op ...>` lines in TLC and an `<L ...>` line here, and a disjunction in the body is one line.
   - What a `Print` in an action prints, TLC prints again when it generates the behaviour of a
     violation again (with and without `-coverage`); everystate does not.
   - A successor with an undefined variable: of the action that gave it, TLC counts every successor
@@ -160,6 +157,29 @@ from the Java implementation, and the community-module operators (21 of 21 runna
   during the search its `Trace` fails from the second state on; everystate gives the behaviour up to
   the state in both. In simulation `Trace` is an error (TLC: the behaviour simulated so far, each
   state with an `_action` field).
+- `TLCGet("revision")` has the `timestamp` and the `date` of the TLC build followed, so a
+  specification that asks for a TLC of some date or later is checked; `tag` is `"development"`,
+  `count` is 0 and `calver` is `"everystate"` (TLC: its commit, the number of commits, its version).
+  In `TLCGet("config")`, `install` is the path of the everystate binary (TLC: of its jar;
+  `"unknown"` in the WebAssembly build) and `seed` in exhaustive checking is `"0"` (TLC draws one).
+  A specification that starts another check with `java -jar install ...` or
+  `java -cp install tlc2.TLC ...` (`IOExec`) runs everystate where `java` is everystate's stand-in;
+  a real Java refuses the binary ("Invalid or corrupt jarfile") and the specification gets its
+  exit value 1.
+- An action inside an instance with substitutions (`I!Step`, or `Step` after `INSTANCE M`): TLC
+  names every step by it after the operator and locates it at the INSTANCE statement; everystate
+  locates it where the part of the action is written in the instantiated module.
+- The value of `DOMAIN f` is printed by what `f` is equal to: `1..n` when the domain is `1..n`, an
+  enumerated set otherwise. TLC prints it by how `f` was made: `1..n` for a tuple or a sequence,
+  `a..b` for `[i \in a..b |-> e]` (also after EXCEPT), an enumerated set for `[i \in {1, 2} |-> e]`
+  and `1 :> a @@ 2 :> b`, which are equal to tuples. So with `F == [i \in 2..4 |-> i]` and
+  `G == [i \in {1, 2} |-> i]`, `DOMAIN F` is `{2, 3, 4}` here and `2..4` in TLC, and `DOMAIN G` is
+  `1..2` here and `{1, 2}` in TLC. (`DOMAIN` written in front of the constructor itself is the
+  constructor's set in both.) The sets are equal and states have the same fingerprints.
+- An action that is a conjunction list with one item (`A == /\ x' = 1`, or such a list as a
+  disjunct): TLC names the step after the definition the list is in and locates it from the bullet;
+  everystate locates it at the item, and names it after an operator the item applies. The line of
+  the coverage report has TLC's position.
 - A POSTCONDITION whose definition is a constant, such as `Post == FALSE`: TLC rejects it after a
   run without a violation ("The post condition Post cannot be a constant.") and, after a violation,
   silently evaluates no postcondition at all. everystate evaluates it like any other.

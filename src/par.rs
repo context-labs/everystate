@@ -466,6 +466,10 @@ impl Host for GuardHost {
         worker_impure("the clock");
         0.0
     }
+    fn install(&self) -> String {
+        worker_impure(IO);
+        String::new()
+    }
 }
 
 /// The recipe by which a worker thread builds its own copy of the model: the configuration text and

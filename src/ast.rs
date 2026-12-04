@@ -83,11 +83,12 @@ pub enum SelK {
 }
 
 /// What stands in front of an expression without being a node of its own: a label `lab(x, y)::` or the bullet of a
-/// junction list with one item (whether it is `\/`, and where it is). Only subexpression selectors and the
-/// coverage report look at them.
+/// junction list with one item (whether it is `\/`, and where the list is: from the bullet to the end of the
+/// item, with the parenthesis that closes it). Only subexpression selectors, the coverage report and the
+/// location of an assumption look at them.
 pub enum Wrap {
     Label(Name, Vec<Name>),
-    Bullet(bool, u32, u32),
+    Bullet(bool, Loc),
 }
 
 pub struct DefNode {
@@ -177,14 +178,15 @@ pub struct Node {
     pub op_arg: Cell<bool>,              // a bare operator name where an operator argument is expected
     pub ld: Cell<Option<LocalDef>>,      // App resolved to a local definition
     pub junction: bool, // a junction list of two or more items
-    pub paren: bool,
+    /// in parentheses: where the outermost opening one is (line, column)
+    pub paren: Option<(u32, u32)>,
     pub wraps: Vec<Wrap>, // outermost first
     pub e: E,
 }
 
 impl Node {
     pub fn new(loc: Loc, e: E) -> Node {
-        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: false, wraps: Vec::new(), e }
+        Node { loc, module: Cell::new(None), lvl: Cell::new(-1), tf: Cell::new(-1), op_arg: Cell::new(false), ld: Cell::new(None), junction: false, paren: None, wraps: Vec::new(), e }
     }
     pub fn is_k(&self, k: K) -> bool {
         matches!(&self.e, E::Op(k2, _) if *k2 == k)

@@ -444,3 +444,67 @@ test('TLCDefer runs for the chosen successor only, and never in breadth-first se
   assert.deepEqual(deferred('DeferBfs'), ['0', '<<>>']);
   assert.deepEqual([check('DeferBfs').generated, check('DeferBfs').distinct], [31, 6]);
 });
+
+// What TLC's simulator does when an evaluation fails while it generates a behaviour (the outputs are
+// TLC's): the error of a module's operator is reported as a tlc2.tool.EvalException, with the statistics;
+// any other as a java.lang.RuntimeException, without them; and the POSTCONDITIONs are evaluated after
+// either, with the behaviour as CounterExample.
+test('an evaluation error in a behaviour: the exception TLC names, and the postconditions after it', () => {
+  const HEAD = 'EXTENDS Naturals, Sequences, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nPost == PrintT(<<"post", Len(ToTrace(CounterExample)), TLCGet("stats").generated>>)\n';
+  const MODEL = 'INIT Init\nNEXT Next\nPOSTCONDITION ';
+  const WRAP = 'Error: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a ';
+  const STATS = 'The number of states generated: 4\nSimulation using seed 1 and aril 0\n';
+  const END = 'Progress: 4 states checked, 1 traces generated (trace length: mean=0, var(x)=0, sd=0)\nFinished in';
+  spec('FailModule', HEAD + "Next == x' = IF x < 3 THEN x + 1 ELSE Head(<<>>)", MODEL + 'Post', '');
+  spec('FailAssert', HEAD + "Next == x' = x + 1 /\\ Assert(x < 3, \"boom\")", MODEL + 'Post', '');
+  spec('FailDiv', HEAD + "Next == x' = IF x < 3 THEN x + 1 ELSE 1 \\div 0\nNo == Post /\\ FALSE", MODEL + 'No', '');
+  spec('FailConstraint', HEAD + "Next == x' = x + 1\nC == x < 3 \\/ Head(<<>>) = 1", MODEL + 'Post\nCONSTRAINT C', '');
+  spec('FailChoose', HEAD + "Next == x' = IF x < 3 THEN x + 1 ELSE CHOOSE i \\in {} : TRUE", MODEL + 'Post', '');
+  for (const [name, error, states, tail] of [
+    ['FailModule', 'tlc2.tool.EvalException\n: Attempted to apply Head to the empty sequence.\n', 4, STATS + '<<"post", 4, 4>>\n' + END],
+    ['FailAssert', 'tlc2.tool.EvalException\n: The first argument of Assert evaluated to FALSE; the second argument was:\n"boom"\n', 4, STATS + '<<"post", 4, 4>>\n' + END],
+    ['FailDiv', 'tlc2.tool.EvalException\n: The second argument of \\div is 0.\n', 4,
+      STATS + '<<"post", 4, 4>>\nError: Postcondition No at line 7, col 7 to line 7, col 19 of module FailDiv is false.\n' + END],
+    // (the constraint fails on the successor: the behaviour ends in the state the step was taken from)
+    ['FailConstraint', 'tlc2.tool.EvalException\n: Attempted to apply Head to the empty sequence.\n', 3, STATS + '<<"post", 3, 4>>\n' + END],
+    ['FailChoose', 'java.lang.RuntimeException\n: Attempted to compute the value of an expression of form\nCHOOSE x \\in S: P, but no element of S satisfied P.\n', 4, '<<"post", 4, 4>>\n' + END],
+  ] as [string, string, number, string][]) {
+    const r = run(['-simulate', 'num=5', '-seed', '1', '-depth', '10', name]);
+    assert.equal(r.code, 255, r.out);
+    assert.ok(r.out.includes(WRAP + error), r.out);
+    assert.equal((r.out.match(/^State \d+:/gm) ?? []).length, states, r.out);
+    assert.ok(r.out.includes(`\nx = ${states - 1}\n\n${tail}`), r.out);
+    // (the JSON result is the error; a postcondition is evaluated for what it prints)
+    const j = run(['-json', '-simulate', 'num=5', '-seed', '1', '-depth', '10', name]);
+    assert.ok(j.out.startsWith(`<<"post", ${states}, 4>>\n{"status":"error",`), j.out);
+  }
+});
+
+// An invariant or an action property that cannot be evaluated in a behaviour: TLC's simulator ends with
+// the exit status of exhaustive checking (76, 13) and evaluates the POSTCONDITIONs with the behaviour.
+// (TLC goes on to count the states of four more behaviours; that is not modelled, so no count is compared.)
+test('an invariant or action property that fails to evaluate in a behaviour: exit status and postconditions', () => {
+  const HEAD = 'EXTENDS Naturals, Sequences, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nNext == x\' = x + 1\nPost == PrintT(<<"post", Len(ToTrace(CounterExample))>>)\n';
+  spec('FailInv', HEAD + 'Inv == x < 3 \\/ Head(<<>>) = 1', 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nINVARIANT Inv', '');
+  spec('FailProp', HEAD + "AP == [][x < 3 \\/ Head(<<>>) = x']_x", 'INIT Init\nNEXT Next\nPOSTCONDITION Post\nPROPERTY AP', '');
+  for (const [name, error, code, states] of [
+    ['FailInv', 'Error: Evaluating invariant Inv failed.\nAttempted to apply Head to the empty sequence.\n', 76, 4],
+    ['FailProp', 'Error: Evaluating action property AP failed.\nAttempted to apply Head to the empty sequence.\n', 13, 5],
+  ] as [string, string, number, number][]) {
+    const r = run(['-simulate', 'num=5', '-seed', '1', '-depth', '10', name]);
+    assert.equal(r.code, code, r.out);
+    assert.ok(r.out.includes(error + 'Error: The behavior up to this point is:\n'), r.out);
+    assert.equal((r.out.match(/^State \d+:/gm) ?? []).length, states, r.out);
+    assert.match(r.out, new RegExp(`\nSimulation using seed 1 and aril 0\n<<"post", ${states}>>\nProgress: `), r.out);
+  }
+});
+
+// TLC's simulator needs an initial state: a specification without behaviours, which exhaustive checking
+// passes once its assumptions hold, is an error to it.
+test('a specification without behaviours has no initial state to simulate from', () => {
+  spec('NoBehaviour', 'EXTENDS TLC\nASSUME PrintT("assumed")', '', '');
+  const r = run(['-simulate', 'num=5', '-seed', '1', 'NoBehaviour']);
+  assert.equal(r.code, 255, r.out);
+  assert.ok(r.out.includes('\n"assumed"\nComputed 0 initial states...\nError: There is no state satisfying the initial state predicate.\nFinished in'), r.out);
+  assert.equal(run(['NoBehaviour']).code, 0);
+});

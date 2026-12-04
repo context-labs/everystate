@@ -296,4 +296,19 @@ Next == x < 3 /\\ x' = x + 1`) })),
   // the first function's value stands for a key of both, and the result is a tuple or a record when its
   // domain says so (the search builds each function by `@@` and by a constructor: they must be one state)
   { name: 'function-merge', file: 'FcnMerge.tla' },
+  // Operators of a LET as actions: Next is taken apart through them (L(1), L(2), the two parts of Op for
+  // M, T), and the fairness conditions name the same actions through a LET of their own and directly
+  ...['P1', 'P2', 'P3'].map(p => ({ name: 'let-operator-actions-' + p.toLowerCase(), cfg: `SPECIFICATION Spec\nPROPERTY ${p}\n`, tla: m('LetLive', 'Naturals', `VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Op(i, j) == \\/ x + i <= 3 /\\ x' = x + i /\\ y' = j
+            \\/ x = 3 /\\ x' = 0 /\\ y' = j
+Next == LET L(i) == Op(i, y)
+            M == Op(0, 1)
+            T == y = 1 /\\ y' = 0 /\\ x' = x
+        IN L(1) \\/ L(2) \\/ M \\/ T
+Fair == LET L(i) == Op(i, y) IN WF_<<x, y>>(L(1)) /\\ SF_<<x, y>>(Op(0, 1)) /\\ WF_<<x, y>>(Next)
+Spec == Init /\\ [][Next]_<<x, y>> /\\ Fair
+P1 == []<>(x = 3)
+P2 == []<>(y = 1)
+P3 == <>[](y = 0)`) })),
 ];

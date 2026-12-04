@@ -2083,5 +2083,20 @@
   "exit": 0,
   "generated": 14989,
   "distinct": 6553
+ },
+ "let-operator-actions-p1": {
+  "exit": 0,
+  "generated": 29,
+  "distinct": 8
+ },
+ "let-operator-actions-p2": {
+  "exit": 0,
+  "generated": 29,
+  "distinct": 8
+ },
+ "let-operator-actions-p3": {
+  "exit": 13,
+  "generated": 29,
+  "distinct": 8
  }
 }

@@ -23,6 +23,12 @@ pub trait Host {
     fn cwd(&self) -> String {
         "/".to_string()
     }
+    /// Where the running program is: the `install` field of TLCGet("config"), which in TLC is the path
+    /// of its jar ("unknown" when it cannot tell). A specification starts another check with it
+    /// (`java -jar install ...`), which runs everystate only where `java` is its stand-in.
+    fn install(&self) -> String {
+        "unknown".to_string()
+    }
 }
 
 /// A host without any capabilities (in-memory checking).
@@ -85,6 +91,9 @@ impl Host for Quiet {
     }
     fn cwd(&self) -> String {
         self.0.cwd()
+    }
+    fn install(&self) -> String {
+        self.0.install()
     }
 }
 
@@ -168,6 +177,9 @@ impl Host for NativeHost {
     }
     fn cwd(&self) -> String {
         std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())
+    }
+    fn install(&self) -> String {
+        std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "unknown".into())
     }
     fn now_ms(&self) -> f64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)

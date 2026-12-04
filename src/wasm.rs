@@ -231,7 +231,7 @@ fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::
     if let Some(mut opts) = sim {
         opts.check_deadlock = deadlock && model.check_deadlock;
         let out = crate::simulate::simulate(&model, &opts, &mut crate::simulate::NoSimEvents);
-        crate::liveness::postconditions_after(&model, &out.result);
+        out.postconditions(&model);
         return crate::simulate::sim_json(&model, &out, &opts, true);
     }
     let store: Option<Box<dyn crate::store::StateStore>> = if stored { crate::store::sql::SqlStore::new(JsSql).ok().map(|s| Box::new(s) as _) } else { None };

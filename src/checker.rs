@@ -1,5 +1,5 @@
 //! Explicit-state breadth-first model checker (port of checker.ts).
-use crate::ast::{E, K, N};
+use crate::ast::{Wrap, E, K, N};
 use crate::eval::*;
 use crate::intern::*;
 use crate::model::*;
@@ -42,6 +42,8 @@ pub struct CheckResult {
     pub code: Option<u32>,
     /// TLC's exit status, when it is not the one of `status` and `code` (an evaluation error: `failed`)
     pub exit: Option<i32>,
+    /// TLC's name for the exception it reports the error as, when that is not java.lang.RuntimeException
+    pub exception: Option<&'static str>,
     /// an evaluation error of the search, before TLC's second pass over the step (`second_pass`): the
     /// state that was being expanded, and the exit status when that pass meets no error
     pub(crate) redo: Option<(usize, i32)>,
@@ -1358,6 +1360,7 @@ impl<'a> Checker<'a> {
             call_stack: None,
             code: None,
             exit: None,
+            exception: None,
             redo: None,
             generated: self.generated,
             distinct: self.states.len() as u64,
@@ -1914,7 +1917,12 @@ impl<'a> Checker<'a> {
             }
             ev.set_state(&self.empty, None);
             ev.init_mode.set(false);
-            let at = loc_str(&a.e.loc, &a.module.to_string());
+            // (a list of one item is the list, as in SANY: from its bullet)
+            let loc = match a.e.wraps.first() {
+                Some(Wrap::Bullet(_, l)) => *l,
+                _ => a.e.loc,
+            };
+            let at = loc_str(&loc, &a.module.to_string());
             if std::env::var_os("EVERYSTATE_DEBUG_ASSUMES").is_some() {
                 // debugging aid: report every failing assumption instead of stopping at the first
                 if std::env::var("EVERYSTATE_DEBUG_ASSUMES").map_or(false, |v| v == "2") {

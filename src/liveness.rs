@@ -2494,7 +2494,16 @@ pub fn check_postconditions(model: &Model, checker: &Checker) -> Option<CheckRes
 /// (TLC: Worker.doPostCondition, LiveWorker, LiveCheck, ModelChecker.modelCheckImpl. After an error in
 /// the specification itself TLC evaluates no postcondition.)
 pub fn postconditions_after(model: &Model, res: &CheckResult) -> Option<(u32, String)> {
-    if model.postconditions.is_empty() || res.trace.is_none() || !matches!(res.status, "invariant" | "invariant-init" | "implied-init" | "action-property" | "deadlock" | "liveness") {
+    if !matches!(res.status, "invariant" | "invariant-init" | "implied-init" | "action-property" | "deadlock" | "liveness") {
+        return None;
+    }
+    postconditions_with(model, res)
+}
+
+/// The POSTCONDITIONs with the behaviour of `res` as `CounterExample`, whatever `res` is: TLC's simulator
+/// evaluates them also after an evaluation that failed while it generated a behaviour (Simulator.simulate).
+pub(crate) fn postconditions_with(model: &Model, res: &CheckResult) -> Option<(u32, String)> {
+    if model.postconditions.is_empty() || res.trace.is_none() {
         return None;
     }
     if res.status == "liveness" && res.message.is_some() {
