@@ -92,6 +92,7 @@ impl Host for WasmHost {
 thread_local! {
     static MODULES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static STEPPER: RefCell<Option<crate::stepper::Stepper>> = const { RefCell::new(None) };
 }
 
 #[no_mangle]
@@ -215,6 +216,11 @@ pub extern "C" fn es_result_len() -> usize {
     RESULT.with(|r| r.borrow().len())
 }
 
+#[no_mangle]
+pub extern "C" fn es_result_ptr() -> *const u8 {
+    RESULT.with(|r| r.borrow().as_ptr())
+}
+
 fn setup(root: &str, cfg_text: &str) -> R<crate::model::Model> {
     let cfg = crate::cfg::parse_config(cfg_text)?;
     let resolve: crate::modules::SourceResolver = Box::new(|name: &str| {
@@ -261,4 +267,141 @@ pub unsafe extern "C" fn es_conform(root: *mut u8, root_len: usize, cfg: *mut u8
         *r.borrow_mut() = json.into_bytes();
         r.borrow().as_ptr()
     })
+}
+
+fn extract_module_name(src: &str) -> Option<String> {
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("MODULE") {
+            let before = trimmed[..idx].trim();
+            if before.len() >= 4 && before.bytes().all(|b| b == b'-') {
+                let after = trimmed[idx + "MODULE".len()..].trim_start();
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_result(s: String) -> i32 {
+    RESULT.with(|r| {
+        let b = s.into_bytes();
+        let len = b.len() as i32;
+        *r.borrow_mut() = b;
+        len
+    })
+}
+
+/// Initializes a live stateful stepper session in this WebAssembly instance.
+/// `spec` may be either the root module name (present in `modules` or previously registered via
+/// `es_add_module`) or raw TLA+ module source. `modules` is an optional JSON object mapping
+/// module names to sources (empty or null pointer if unused). Returns 1 on success, -1 on error
+/// (with JSON error details in the result buffer, readable via `es_result_ptr`/`es_result_len`).
+#[no_mangle]
+pub unsafe extern "C" fn es_stepper_new(
+    spec_ptr: *mut u8,
+    spec_len: usize,
+    cfg_ptr: *mut u8,
+    cfg_len: usize,
+    modules_ptr: *mut u8,
+    modules_len: usize,
+) -> i32 {
+    let spec = take_str(spec_ptr, spec_len);
+    let cfg_text = take_str(cfg_ptr, cfg_len);
+    if !modules_ptr.is_null() {
+        let mods_text = take_str(modules_ptr, modules_len);
+        let trimmed = mods_text.trim();
+        if !trimmed.is_empty() {
+            match crate::conform::parse_json(trimmed) {
+                Ok(crate::conform::Json::Obj(entries)) => {
+                    MODULES.with(|m| {
+                        let mut map = m.borrow_mut();
+                        for (k, v) in entries {
+                            if let crate::conform::Json::Str(src) = v {
+                                map.insert(k, src);
+                            }
+                        }
+                    });
+                }
+                Ok(_) => {
+                    set_result("{\"status\":\"setup-error\",\"kind\":\"config\",\"message\":\"modules must be a JSON object\"}".into());
+                    return -1;
+                }
+                Err(e) => {
+                    let mut msg = String::from("{\"status\":\"setup-error\",\"kind\":\"config\",\"message\":");
+                    json_string(&format!("invalid modules JSON: {}", e.message), &mut msg);
+                    msg.push('}');
+                    set_result(msg);
+                    return -1;
+                }
+            }
+        }
+    }
+    let root = if MODULES.with(|m| m.borrow().contains_key(&spec)) {
+        spec
+    } else if let Some(name) = extract_module_name(&spec) {
+        MODULES.with(|m| m.borrow_mut().insert(name.clone(), spec));
+        name
+    } else {
+        spec
+    };
+    crate::eval::set_stack_limit(56 << 20);
+    let model = match setup(&root, &cfg_text) {
+        Ok(m) => m,
+        Err(e) => {
+            set_result(setup_error_json(&e).0);
+            return -1;
+        }
+    };
+    match crate::stepper::Stepper::new(model) {
+        Ok(stepper) => {
+            STEPPER.with(|s| {
+                *s.borrow_mut() = Some(stepper);
+            });
+            set_result("{\"ok\":true}".into());
+            1
+        }
+        Err(msg) => {
+            let mut o = String::from("{\"status\":\"error\",\"message\":");
+            json_string(&msg, &mut o);
+            o.push('}');
+            set_result(o);
+            -1
+        }
+    }
+}
+
+/// Processes one JSON-RPC stepper request and writes the JSON response into the result buffer.
+/// Returns the byte length of the JSON response (>= 0), or -1 if no stepper is active.
+#[no_mangle]
+pub unsafe extern "C" fn es_stepper_call(req_ptr: *mut u8, req_len: usize) -> i32 {
+    let req = take_str(req_ptr, req_len);
+    crate::eval::set_stack_limit(56 << 20);
+    STEPPER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(stepper) => {
+                let (resp, _) = stepper.handle_json(&req);
+                set_result(resp)
+            }
+            None => {
+                set_result("{\"id\":null,\"ok\":false,\"error\":\"stepper is not initialized or has been freed\"}".into());
+                -1
+            }
+        }
+    })
+}
+
+/// Releases the active stepper session in this WebAssembly instance.
+#[no_mangle]
+pub extern "C" fn es_stepper_free() {
+    STEPPER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
 }
