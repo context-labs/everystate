@@ -19,6 +19,10 @@ pub trait Host {
     fn print(&self, s: &str);
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> f64;
+    /// Lists entry names in a directory, sorted lexicographically (used by `audit -traces DIR`).
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, String> {
+        Err(format!("{} (directory listing is not available in this environment)", path))
+    }
     /// Current working directory (absolute), used to resolve relative spec paths.
     fn cwd(&self) -> String {
         "/".to_string()
@@ -88,6 +92,9 @@ impl Host for Quiet {
     fn print(&self, _: &str) {}
     fn now_ms(&self) -> f64 {
         self.0.now_ms()
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, String> {
+        self.0.list_dir(path)
     }
     fn cwd(&self) -> String {
         self.0.cwd()
@@ -174,6 +181,18 @@ impl Host for NativeHost {
         let out = std::io::stdout();
         let mut l = out.lock();
         let _ = l.write_all(s.as_bytes());
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, String> {
+        let mut names = vec![];
+        let entries = std::fs::read_dir(path).map_err(|e| format!("{} ({})", path, os_words(&e)))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{} ({})", path, os_words(&e)))?;
+            if let Ok(name) = entry.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
     }
     fn cwd(&self) -> String {
         std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into())

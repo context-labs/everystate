@@ -15,6 +15,7 @@ pub struct Pred {
     pub e: N,
     pub ctx: C,
 }
+#[derive(Clone)]
 pub struct Action {
     pub name: String,
     pub params: String,
@@ -30,6 +31,7 @@ pub struct Action {
     pub part: Option<Box<Part>>,
 }
 /// An action's own name, parameters with their values, and position.
+#[derive(Clone)]
 pub struct Part {
     pub name: String,
     pub params: String,
