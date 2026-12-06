@@ -90,7 +90,7 @@ impl Json {
         self.write(&mut o);
         o
     }
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(a) => a.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -518,6 +518,7 @@ pub fn to_json(v: &Value) -> Json {
 // Observations
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct Observation {
     /// 1-based position among the observations.
     pub index: usize,
@@ -673,9 +674,31 @@ impl Default for ConformOptions {
     }
 }
 
-const NONE: u32 = u32::MAX;
-const ACT_INIT: i32 = -1;
-const ACT_STUTTER: i32 = -2;
+pub const NONE: u32 = u32::MAX;
+pub const ACT_INIT: i32 = -1;
+pub const ACT_STUTTER: i32 = -2;
+
+/// One node of an accepting conformance DAG (`analyze_trace_with_checker`).
+pub struct AuditNode {
+    pub state: StateRef,
+    /// All consistent incoming edges `(parent_node_id, action_idx)` where `action_idx` is
+    /// an index into `model.actions`, `ACT_STUTTER`, or `ACT_INIT` (with `parent_node_id == NONE`).
+    pub parents: Vec<(u32, i32)>,
+    pub obs: u32,
+    pub bad: u32,
+}
+
+/// Result of conformance analysis with full multi-parent DAG retention for `everystate audit`.
+pub struct TraceAnalysis {
+    pub report: Report,
+    pub obs: Vec<Observation>,
+    pub nodes: Vec<AuditNode>,
+    pub final_frontier: Vec<u32>,
+    pub max_candidates: usize,
+    pub ambiguous_steps: usize,
+    pub cut: usize,
+    pub cut_name: Option<String>,
+}
 
 struct Node {
     state: StateRef,
@@ -797,12 +820,20 @@ impl Report {
     }
 }
 
-struct Engine<'a> {
+struct Engine<'a, 'b> {
     model: &'a Model,
-    ck: Checker<'a>,
+    ck: &'b Checker<'a>,
+    actions_override: Option<&'b [Action]>,
     opts: ConformOptions,
     obs: Vec<Observation>,
     nodes: Vec<Node>,
+    /// When `track_dag` is true, records all consistent incoming `(parent_node, action_idx)` edges per node.
+    track_dag: bool,
+    dag_parents: Vec<Vec<(u32, i32)>>,
+    skip_diagnose: bool,
+    final_frontier: Vec<u32>,
+    max_candidates: usize,
+    ambiguous_steps: usize,
     /// the violations found (`Node::bad`)
     bad: Vec<Bad>,
     /// Properties are evaluated and tell states apart. Off while `diagnose` only asks what is reachable.
@@ -845,7 +876,32 @@ fn short(s: &str, max: usize) -> String {
     format!("{} ...", cut)
 }
 
-impl<'a> Engine<'a> {
+impl<'a, 'b> Engine<'a, 'b> {
+    fn actions(&self) -> &[Action] {
+        self.actions_override.unwrap_or(&self.model.actions)
+    }
+    fn step_successors(&self, s: &StateRef, out: &mut Vec<StateRef>, out_act: &mut Vec<u32>) -> R<()> {
+        match self.actions_override {
+            Some(acts) => self.ck.successors_for_actions(s, acts, out, out_act),
+            None => self.ck.successors(s, out, out_act),
+        }
+    }
+    fn push_node(&mut self, node: Node) -> u32 {
+        let id = self.nodes.len() as u32;
+        if self.track_dag {
+            self.dag_parents.push(vec![(node.parent, node.action)]);
+        }
+        self.nodes.push(node);
+        id
+    }
+    fn add_dag_parent(&mut self, node_id: u32, parent: u32, action: i32) {
+        if self.track_dag {
+            let ps = &mut self.dag_parents[node_id as usize];
+            if !ps.contains(&(parent, action)) {
+                ps.push((parent, action));
+            }
+        }
+    }
     fn nvars(&self) -> usize {
         self.model.vars.len()
     }
@@ -856,7 +912,7 @@ impl<'a> Engine<'a> {
     fn action_mask(&self, oi: usize) -> Option<Vec<bool>> {
         let o = &self.obs[oi];
         let name = o.action.as_ref()?;
-        Some(self.model.actions.iter().map(|a| a.part_name() == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
+        Some(self.actions().iter().map(|a| a.part_name() == name && o.params.as_ref().map_or(true, |p| params_match(p, a))).collect())
     }
     /// The name of a CONSTRAINT / ACTION_CONSTRAINT that excludes the state (or the step into it).
     fn constraint_violated(&self, s: Option<&StateRef>, t: &StateRef) -> R<Option<String>> {
@@ -947,10 +1003,18 @@ impl<'a> Engine<'a> {
                 }
                 Zero::Stutter => {
                     // (a stuttering step satisfies every [A]_v)
-                    if self.obs_match(oi, &s) && !matched.contains_key(&h) {
-                        matched.insert(h, (next.len(), from == NONE));
-                        next.push(self.nodes.len() as u32);
-                        self.nodes.push(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
+                    if self.obs_match(oi, &s) {
+                        match matched.get(&h).copied() {
+                            None => {
+                                matched.insert(h, (next.len(), from == NONE));
+                                let id = self.push_node(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
+                                next.push(id);
+                            }
+                            Some((at, was_clean)) if self.track_dag && was_clean == (from == NONE) => {
+                                self.add_dag_parent(next[at], f, ACT_STUTTER);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -962,6 +1026,7 @@ impl<'a> Engine<'a> {
         let mut level: Vec<u32> = frontier.to_vec();
         let mut succs: Vec<StateRef> = vec![];
         let mut acts: Vec<u32> = vec![];
+        let mut visited_node: HashMap<u64, u32> = HashMap::new();
         for depth in 0..=hidden {
             let mut new_level: Vec<u32> = vec![];
             for &f in &level {
@@ -969,13 +1034,14 @@ impl<'a> Engine<'a> {
                 let from = self.bad_of(f);
                 succs.clear();
                 acts.clear();
-                self.ck.successors(&s, &mut succs, &mut acts)?;
+                self.step_successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
                     // (a state kept with a violation on the way to it is still wanted without one)
                     let (was_matched, was_visited) = (matched.get(&h).copied(), visited.get(&h).copied());
-                    let mut want_match = mask.as_ref().map_or(true, |m| m[ai as usize]) && !matches!(was_matched, Some((_, true))) && self.obs_match(oi, t);
-                    let mut want_hidden = depth < hidden && was_visited != Some(true);
+                    let action_ok = mask.as_ref().map_or(true, |m| m[ai as usize]);
+                    let mut want_match = action_ok && (!matches!(was_matched, Some((_, true))) || self.track_dag) && self.obs_match(oi, t);
+                    let mut want_hidden = depth < hidden && (was_visited != Some(true) || self.track_dag);
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -988,25 +1054,39 @@ impl<'a> Engine<'a> {
                     }
                     let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
                     let clean = from == NONE && prop.is_none();
-                    want_match &= was_matched.is_none() || clean;
-                    want_hidden &= was_visited.is_none() || clean;
+                    let extra_match_edge = self.track_dag && matches!(was_matched, Some((_, wc)) if wc == clean);
+                    let extra_hidden_edge = self.track_dag && matches!(was_visited, Some(wc) if wc == clean);
+                    want_match &= was_matched.is_none() || (!matches!(was_matched, Some((_, true))) && clean) || extra_match_edge;
+                    want_hidden &= was_visited.is_none() || (was_visited != Some(true) && clean) || extra_hidden_edge;
                     if want_match {
-                        let id = self.nodes.len() as u32;
-                        match was_matched {
-                            Some((at, _)) => next[at] = id,
-                            None => next.push(id),
+                        if extra_match_edge {
+                            if let Some((at, _)) = was_matched {
+                                self.add_dag_parent(next[at], f, ai as i32);
+                            }
+                        } else {
+                            let bad = self.bad_at(from, prop, Kind::Action);
+                            let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
+                            match was_matched {
+                                Some((at, _)) => next[at] = id,
+                                None => next.push(id),
+                            }
+                            matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
+                            created += 1;
                         }
-                        matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
-                        let bad = self.bad_at(from, prop, Kind::Action);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
-                        created += 1;
                     }
                     if want_hidden {
-                        visited.insert(h, clean);
-                        new_level.push(self.nodes.len() as u32);
-                        let bad = self.bad_at(from, prop, Kind::Action);
-                        self.nodes.push(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
-                        created += 1;
+                        if extra_hidden_edge {
+                            if let Some(&vid) = visited_node.get(&h) {
+                                self.add_dag_parent(vid, f, ai as i32);
+                            }
+                        } else {
+                            visited.insert(h, clean);
+                            let bad = self.bad_at(from, prop, Kind::Action);
+                            let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
+                            visited_node.insert(h, id);
+                            new_level.push(id);
+                            created += 1;
+                        }
                     }
                     if created > self.opts.limit {
                         return Ok(Advance { next, over_limit: true });
@@ -1070,7 +1150,7 @@ impl<'a> Engine<'a> {
     }
 
     fn label(&self, ai: usize) -> String {
-        let a = &self.model.actions[ai];
+        let a = &self.actions()[ai];
         format!("{}{}", a.part_name(), a.part_params())
     }
 
@@ -1097,7 +1177,7 @@ impl<'a> Engine<'a> {
                 let s = self.nodes[f as usize].state.clone();
                 succs.clear();
                 acts.clear();
-                self.ck.successors(&s, &mut succs, &mut acts)?;
+                self.step_successors(&s, &mut succs, &mut acts)?;
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     if seen.insert((ai as i64, state_hash(t, n)?)) && self.constraint_violated(Some(&s), t)?.is_none() {
                         cands.push((Some(ai as usize), t.clone()));
@@ -1131,7 +1211,7 @@ impl<'a> Engine<'a> {
         };
         let named = |a: Option<usize>| -> bool {
             match (&o.action, a) {
-                (Some(nm), Some(ai)) => self.model.actions[ai].part_name() == nm,
+                (Some(nm), Some(ai)) => self.actions()[ai].part_name() == nm,
                 _ => true,
             }
         };
@@ -1148,7 +1228,7 @@ impl<'a> Engine<'a> {
             format!("The spec allows no further step from {}.", where_)
         } else if o.action.is_some() && !any_ok {
             if cands.iter().any(|(a, _)| named(*a)) {
-                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.model.actions[a.unwrap()].part_params().to_string()).collect();
+                let mut with: Vec<String> = cands.iter().filter(|(a, _)| named(*a)).map(|(a, _)| self.actions()[a.unwrap()].part_params().to_string()).collect();
                 with.sort();
                 with.dedup();
                 format!("{} cannot happen here with these parameters; the spec allows it with {}.", act, short(&with.join(", "), 120))
@@ -1248,12 +1328,18 @@ impl<'a> Engine<'a> {
 
 /// Checks a trace against a model.
 pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report {
+    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
+    analyze_trace_with_checker(model, &ck, trace, opts, false).report
+}
+
+/// Checks a trace using an existing `Checker`, optionally retaining the full multi-parent accepting DAG (`everystate audit`).
+pub fn analyze_trace_with_checker(model: &Model, ck: &Checker<'_>, trace: &str, opts: &ConformOptions, track_dag: bool) -> TraceAnalysis {
     let (obs, ignored) = match read_observations(model, trace) {
         Ok(x) => x,
         Err(e) => {
             let mut r = Report::new("trace-error", e.message);
             r.line = e.line;
-            return r;
+            return TraceAnalysis { report: r, obs: vec![], nodes: vec![], final_frontier: vec![], max_candidates: 0, ambiguous_steps: 0, cut: 0, cut_name: None };
         }
     };
     if obs.is_empty() {
@@ -1266,10 +1352,27 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
             },
         );
         r.ignored = ignored;
-        return r;
+        return TraceAnalysis { report: r, obs: vec![], nodes: vec![], final_frontier: vec![], max_candidates: 0, ambiguous_steps: 0, cut: 0, cut_name: None };
     }
-    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
-    let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], bad: vec![], judge: true, cut: 0, cut_name: None };
+    let obs_ret = obs.clone();
+    let mut eng = Engine {
+        model,
+        ck,
+        actions_override: None,
+        opts: opts.clone(),
+        obs,
+        nodes: vec![],
+        track_dag,
+        dag_parents: vec![],
+        skip_diagnose: false,
+        final_frontier: vec![],
+        max_candidates: 0,
+        ambiguous_steps: 0,
+        bad: vec![],
+        judge: true,
+        cut: 0,
+        cut_name: None,
+    };
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {
         Ok(r) => r,
@@ -1277,6 +1380,53 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
     };
     rep.observations = total;
     rep.ignored = ignored;
+    let nodes = if track_dag {
+        eng.nodes
+            .into_iter()
+            .zip(eng.dag_parents.into_iter())
+            .map(|(n, parents)| AuditNode { state: n.state, parents, obs: n.obs, bad: n.bad })
+            .collect()
+    } else {
+        vec![]
+    };
+    TraceAnalysis {
+        report: rep,
+        obs: obs_ret,
+        nodes,
+        final_frontier: eng.final_frontier,
+        max_candidates: eng.max_candidates,
+        ambiguous_steps: eng.ambiguous_steps,
+        cut: eng.cut,
+        cut_name: eng.cut_name,
+    }
+}
+
+/// Checks already-parsed observations against a custom (mutated) action slice using the tree-walker.
+pub fn check_obs_with_actions(model: &Model, ck: &Checker<'_>, actions: &[Action], obs: &[Observation], opts: &ConformOptions) -> Report {
+    let mut eng = Engine {
+        model,
+        ck,
+        actions_override: Some(actions),
+        opts: opts.clone(),
+        obs: obs.to_vec(),
+        nodes: vec![],
+        track_dag: false,
+        dag_parents: vec![],
+        skip_diagnose: true,
+        final_frontier: vec![],
+        max_candidates: 0,
+        ambiguous_steps: 0,
+        bad: vec![],
+        judge: true,
+        cut: 0,
+        cut_name: None,
+    };
+    let total = eng.obs.len();
+    let mut rep = match run(&mut eng) {
+        Ok(r) => r,
+        Err(e) => Report::new("error", eng.describe(&e)),
+    };
+    rep.observations = total;
     rep
 }
 
@@ -1291,10 +1441,10 @@ fn run(eng: &mut Engine) -> R<Report> {
     let mut seen: HashSet<u64> = HashSet::new();
     for s in eng.ck.enumerate_init()? {
         if seen.insert(state_hash(&s, n)?) && eng.constraint_violated(None, &s)?.is_none() {
-            frontier.push(eng.nodes.len() as u32);
             let prop = eng.violated(&s, None)?;
             let bad = eng.bad_at(NONE, prop, Kind::Init);
-            eng.nodes.push(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
+            let id = eng.push_node(Node { state: s, parent: NONE, action: ACT_INIT, obs: NONE, bad });
+            frontier.push(id);
             if frontier.len() > eng.opts.limit {
                 let mut r = Report::new("limit", format!("The spec has more than {} initial states.", eng.opts.limit));
                 r.hints.push("Raise the limit with -limit N.".into());
@@ -1338,7 +1488,9 @@ fn run(eng: &mut Engine) -> R<Report> {
             r.matched = oi;
             r.candidates = frontier.len();
             r.line = Some(line);
-            eng.diagnose(&frontier, oi, &mut r)?;
+            if !eng.skip_diagnose {
+                eng.diagnose(&frontier, oi, &mut r)?;
+            }
             r.notes = notes;
             if eng.opts.behavior && last.is_some() {
                 r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
@@ -1443,9 +1595,16 @@ fn run(eng: &mut Engine) -> R<Report> {
                 ));
             }
         }
+        if adv.next.len() > eng.max_candidates {
+            eng.max_candidates = adv.next.len();
+        }
+        if adv.next.len() > 1 {
+            eng.ambiguous_steps += 1;
+        }
         last = Some((index, line, adv.next.len()));
         frontier = adv.next;
     }
+    eng.final_frontier = frontier.clone();
     let mut r = Report::new("conforms", String::new());
     r.matched = eng.obs.len();
     r.candidates = frontier.len();

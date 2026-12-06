@@ -903,6 +903,10 @@ pub struct Checker<'a> {
     /// state again only to print a counterexample, and `rebuild_trace` gets it back by taking the steps
     /// of the trace again. `state_at` gives the placeholder `empty` for a state that was released.
     pub(crate) lean: bool,
+    /// Optional exploration caps and invariant-bypass mode (used by `everystate audit`).
+    max_states: Option<usize>,
+    max_depth: Option<u32>,
+    ignore_invariants: bool,
     /// The search on ids: one per action property, None for one that is evaluated on every step.
     step_memo: std::cell::RefCell<Vec<Option<crate::stepmemo::StepMemo>>>,
     /// The search on ids: for every invariant its conjuncts (`stepmemo::conjuncts`), None for one that
@@ -1018,6 +1022,9 @@ impl<'a> Checker<'a> {
             rows: false,
             ext,
             lean: false,
+            max_states: None,
+            max_depth: None,
+            ignore_invariants: false,
             step_memo: Default::default(),
             inv_memo: Default::default(),
             inv_need: Default::default(),
@@ -1041,6 +1048,73 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Caps BFS exploration for bounded graph construction (`everystate audit`).
+    pub fn set_limits(&mut self, max_states: Option<usize>, max_depth: Option<u32>) {
+        self.max_states = max_states;
+        self.max_depth = max_depth;
+    }
+    /// Skips invariant checking during BFS so a full graph can still be inspected (`everystate audit -noinvariants`).
+    pub fn skip_invariants(&mut self) {
+        self.ignore_invariants = true;
+    }
+    /// Disables compiled plans (forces tree-walker evaluation, used for AST mutation checks).
+    pub fn disable_plans(&mut self) {
+        self.plans = None;
+    }
+    /// Keeps concrete successor states on recorded graph steps (for `VIEW`/`SYMMETRY` witness synthesis).
+    pub fn keep_real_steps(&mut self) {
+        self.steps.keep_real(self.nvars);
+    }
+    /// Returns the concrete successor state recorded for step index `j`, if `keep_real_steps` was enabled.
+    pub fn real_step(&self, j: usize) -> Option<StateRef> {
+        self.steps.real(j)
+    }
+    /// Looks up the graph state id matching `s` (under the checker's VIEW / SYMMETRY fingerprint).
+    pub fn state_id_of(&self, s: &StateRef) -> R<Option<u32>> {
+        let fp = self.fingerprint(s)?;
+        Ok(self.fps.get(fp))
+    }
+    /// Whether exploration stopped with unexpanded states still on the queue.
+    pub fn truncated(&self) -> bool {
+        self.head < self.states.len()
+    }
+    /// Evaluates a custom action slice using the tree-walker (without recompiling plans).
+    pub fn successors_for_actions(&self, s: &StateRef, actions: &[Action], out: &mut Vec<StateRef>, out_act: &mut Vec<u32>) -> R<()> {
+        let ev = self.ev;
+        let n = self.nvars;
+        let mut nxt = StateData::blank(n);
+        for (ai, a) in actions.iter().enumerate() {
+            if Rc::strong_count(&nxt) > 2 {
+                nxt = StateData::blank(n);
+            }
+            ev.set_state(s, Some(&nxt));
+            ev.init_mode.set(false);
+            ev.prime_depth.set(0);
+            ev.call_depth.set(0);
+            ev.n_assigned.set(0);
+            let nxt_ref = &nxt;
+            let mut found = || {
+                if !nxt_ref.all_defined(n) {
+                    let missing = self.missing(nxt_ref);
+                    return Err(Box::new(Fail::Check {
+                        status: "incomplete",
+                        message: format!(
+                            "Successor state is not completely specified by action {}. Missing: {}.",
+                            a.name,
+                            missing.join(", ")
+                        ),
+                    }));
+                }
+                let mut vals = Vec::with_capacity(n);
+                nxt_ref.with(|v| vals.extend_from_slice(&v[..n]));
+                out.push(StateData::new(vals));
+                out_act.push(ai as u32);
+                Ok(())
+            };
+            ev.enumerate(a.e, &a.ctx, &mut found)?;
+        }
+        Ok(())
+    }
     /// State `i`. The states found by the parallel search are kept serialized and rebuilt on demand.
     pub fn state_at(&self, i: usize) -> StateRef {
         if self.idmode {
@@ -2573,6 +2647,9 @@ impl<'a> Checker<'a> {
     /// was asked about it: an invariant known to hold is not evaluated then, and one found to hold is
     /// noted.
     pub(crate) fn broken_invariant(&self, s: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> Option<(usize, R<bool>)> {
+        if self.ignore_invariants {
+            return None;
+        }
         for i in 0..self.model.invariants.len() {
             let known = ids.is_some() && !self.invariant_needed(i);
             // (with debug assertions an invariant known to hold is evaluated all the same)
@@ -2885,6 +2962,12 @@ impl<'a> Checker<'a> {
         }
         while self.head < self.states.len() && !ev.stats.stop_requested.get() {
             let sid = self.head;
+            if self.max_states.is_some_and(|lim| self.states.len() >= lim) {
+                break;
+            }
+            if self.max_depth.is_some_and(|d| self.level_of(sid) >= d) {
+                break;
+            }
             if sid == self.live_next {
                 // a periodic liveness check is due before state `sid` is expanded (par.rs: the same
                 // test in the merge, so that the check sees the same graph with any number of workers)
