@@ -25,7 +25,8 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    ├─ liveness.rs         temporal properties, on the state graph the search recorded
    ├─ simulate.rs         -simulate, -generate: random behaviours
    ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
-   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+   ├─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+   └─ diff.rs             `everystate diff`: semantic spec diff across isolated checks
 
 eval.rs (tree-walker), compile.rs (compiled plans), stepcache.rs: how successors and predicates are computed
 value.rs, intern.rs: values and strings          stdlib.rs, community.rs: operators implemented in Rust
@@ -84,7 +85,7 @@ the string table and the settings as well as for the memory.
 |---|---|
 | `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
-| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, and `pcal` subcommands. |
+| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `diff`, and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
 | `src/lexer.rs` | Tokens for one source file. |
 | `src/parser.rs` | Recursive descent with precedence climbing and column-sensitive junction lists. Reports SANY's precedence conflicts. Proofs are parsed and dropped. A label is not a node: it is recorded on the node it labels (`Node::wraps`). Nor are parentheses: an expression keeps its own position inside them and where the outermost one opens (`Node::paren`), and an expression whose first operand is in parentheses begins at that parenthesis, as in SANY (TLC locates the action `(A) /\ B` there). |
@@ -110,6 +111,7 @@ the string table and the settings as well as for the memory.
 | `src/simulate.rs` | `-simulate` and `-generate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). Also exposes multi-parent accepting DAG analysis (`analyze_trace_with_checker`) and custom-action checks (`check_obs_with_actions`) for `audit`. |
 | `src/audit.rs` | `everystate audit`: single-pass bounded state-graph builder (`CoverageGraph`) and multi-trace test suite auditor. Classifies dead/impossible/vacuous tests and dead spec actions, computes exact `may`/`must` coverage attribution and minimal set-cover redundancy rankings, synthesizes `conform`-ready BFS witnesses for uncovered gaps, and runs AST-level spec mutation testing (`-mutate`). |
+| `src/diff.rs` | `everystate diff Old.tla New.tla`: semantic spec diffing across two isolated `--dump-canonical` subprocesses (`Host::exec` / `Host::install`) to preserve one-check-per-process string interning. Serializes `GLOBAL_STRS`-independent canonical state/edge snapshots and runs pure wasm32-compatible diff analysis (`diff_snapshots`) for variable schema deltas, projected reachable/lost states with shortest BFS witnesses, refinement modulo stuttering, action liveness deltas, and safety/deadlock regressions. |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns): states, what Print and PrintT print, and the values in the messages that are worded as TLC's (`pfmt`). |
 | `src/tlcstrings.rs` | The strings TLC has in its table besides a specification's own, in its order: its built-in tables and the tokens of its standard modules (see "String order"). |
 | `src/tshash.rs` | The node identifiers of `-dump dot`, kept bit-identical to the earlier TypeScript engine. |

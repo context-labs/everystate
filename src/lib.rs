@@ -13,6 +13,7 @@ pub mod cli;
 pub mod community;
 pub mod compile;
 pub mod conform;
+pub mod diff;
 pub mod eval;
 pub mod hashcons;
 pub mod host;

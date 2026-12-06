@@ -25,8 +25,8 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
 4. **`everystate explain` (`src/explain.rs`)**
    - Structural nested state deltas (`-difftrace` + JSON `delta`), cone-of-influence slicing via `stepmemo::Reads`, backward-attractor causal pivot ("point of no return"), and automatic `CONSTANTS` bound shrinking (`--shrink`).
 
-5. **`everystate diff Old.tla New.tla` (`src/diff.rs`)**
-   - Semantic spec diffing across isolated checks with canonical `GLOBAL_STRS`-independent state/edge digests: newly reachable/lost states with shortest witnesses, refinement violations, newly dead/live actions, and invariant regressions.
+5. **`everystate diff Old.tla New.tla` (implemented in `src/diff.rs`)**
+   - Semantic spec diffing across isolated `--dump-canonical` subprocess checks with `GLOBAL_STRS`-independent canonical state/edge snapshots: variable schema diff, auto/explicit variable projection, newly reachable/lost states with shortest BFS witnesses, refinement modulo stuttering (`initViolations`, `refinementViolations`), action liveness deltas (`newlyDeadActions`, `newlyLiveActions`), and safety/deadlock regressions with `-fail-on-regression`.
 
 ## Wave 3: Persistent Graph Platform & Deterministic Simulation Testing
 

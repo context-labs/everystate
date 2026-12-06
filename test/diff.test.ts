@@ -1,0 +1,564 @@
+// Semantic specification diffing (`everystate diff Old.tla New.tla`):
+// isolated subprocess canonical snapshots, GLOBAL_STRS-independent value canonicalization,
+// reachable state deltas with shortest BFS witnesses, refinement modulo stuttering,
+// auto/explicit variable projection, action liveness deltas, and safety/deadlock regressions.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const here = import.meta.dirname;
+const bin = path.resolve(here, '../target/release/everystate');
+
+function cli(args: string[], cwd: string) {
+  const r = spawnSync(bin, args, { cwd, encoding: 'utf8' });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+function mkTmp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `everystate-diff-${prefix}-`));
+}
+
+function writeSpec(dir: string, name: string, tla: string, cfg?: string) {
+  fs.writeFileSync(path.join(dir, `${name}.tla`), tla);
+  if (cfg !== undefined) {
+    fs.writeFileSync(path.join(dir, `${name}.cfg`), cfg);
+  }
+}
+
+test('diff: identical specs (even with reordered string/set/record literals) produce zero delta', () => {
+  const dir = mkTmp('identical');
+  try {
+    // Deliberately introduce string tokens in opposite order between Old and New
+    // to prove GLOBAL_STRS intern order cannot cause spurious state diffs.
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals, TLC
+VARIABLES tags, rec
+
+Helper == "zeta"
+
+Init ==
+  /\\ tags = {"beta", "alpha"}
+  /\\ rec = [b |-> "two", a |-> "one"]
+  /\\ PrintT("old-init-noise")
+
+Swap ==
+  /\\ tags = {"beta", "alpha"}
+  /\\ tags' = {"alpha", "gamma"}
+  /\\ rec' = [a |-> "one", b |-> "three"]
+
+Next == Swap
+Inv == "alpha" \\in tags
+====
+`,
+      `INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals, TLC
+VARIABLES rec, tags
+
+Helper == "alpha"
+
+Init ==
+  /\\ tags = {"alpha", "beta"}
+  /\\ rec = [a |-> "one", b |-> "two"]
+  /\\ PrintT("new-init-noise")
+
+Swap ==
+  /\\ tags = {"alpha", "beta"}
+  /\\ tags' = {"gamma", "alpha"}
+  /\\ rec' = [b |-> "three", a |-> "one"]
+
+Next == Swap
+Inv == "alpha" \\in tags
+====
+`,
+      `INIT Init
+NEXT Next
+INVARIANT Inv
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, `expected exit 0, got ${r.code}: ${r.out}\n${r.err}`);
+    const j = JSON.parse(r.out);
+
+    assert.equal(j.schemaVersion, 1);
+    assert.equal(j.oldSpec, 'Old');
+    assert.equal(j.newSpec, 'New');
+    assert.deepEqual(j.variables.addedVars, []);
+    assert.deepEqual(j.variables.removedVars, []);
+    assert.deepEqual(j.variables.sharedVars, ['rec', 'tags']);
+    assert.deepEqual(j.variables.projectedVars, ['rec', 'tags']);
+    assert.equal(j.states.newlyReachableStates.count, 0);
+    assert.equal(j.states.lostStates.count, 0);
+    assert.equal(j.refinement.refinesOld, true);
+    assert.equal(j.refinement.initViolations.count, 0);
+    assert.equal(j.refinement.refinementViolations.count, 0);
+    assert.equal(j.safety.oldSafetyOk, true);
+    assert.equal(j.safety.newSafetyOk, true);
+    assert.equal(j.safety.safetyRegression, false);
+    assert.equal(j.safety.deadlockRegression, false);
+    assert.equal(j.caveats.incompleteGraph, false);
+    assert.equal(j.caveats.projected, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: strict refinement (strengthened guard) has refinesOld=true, lostStates>0, newlyReachableStates=0', () => {
+  const dir = mkTmp('refine');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 3 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 2 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', '-fail-on-regression', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, `expected exit 0 on strict refinement, got ${r.code}: ${r.out}`);
+    const j = JSON.parse(r.out);
+
+    assert.equal(j.refinement.refinesOld, true);
+    assert.equal(j.refinement.initViolations.count, 0);
+    assert.equal(j.refinement.refinementViolations.count, 0);
+    assert.equal(j.states.newlyReachableStates.count, 0);
+    assert.equal(j.states.lostStates.count, 1);
+    assert.deepEqual(j.states.lostStates.witnesses[0].state, { x: 3 });
+    assert.equal(j.states.lostStates.witnesses[0].depth, 4);
+    assert.equal(j.states.lostStates.witnesses[0].trace.length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: refinement violation reports shortest witness naming the offending action', () => {
+  const dir = mkTmp('refviol');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Step == x < 2 /\\ x' = x + 1
+Next == Step
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    // New reaches the exact same states {0, 1, 2}, but adds a forbidden Skip transition 0 -> 2!
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Step == x < 2 /\\ x' = x + 1
+Skip == x = 0 /\\ x' = 2
+Next == Step \\/ Skip
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, `default exit code should be 0, got ${r.code}: ${r.out}`);
+    const j = JSON.parse(r.out);
+
+    assert.equal(j.states.newlyReachableStates.count, 0);
+    assert.equal(j.states.lostStates.count, 0);
+    assert.equal(j.refinement.refinesOld, false);
+    assert.equal(j.refinement.initViolations.count, 0);
+    assert.equal(j.refinement.refinementViolations.count, 1);
+
+    const w = j.refinement.refinementViolations.witnesses[0];
+    assert.equal(w.action, 'Skip');
+    assert.deepEqual(w.from, { x: 0 });
+    assert.deepEqual(w.to, { x: 2 });
+    assert.equal(w.depth, 2);
+    assert.equal(w.trace.length, 2);
+    assert.equal(w.trace[0].action, null);
+    assert.deepEqual(w.trace[0].state, { x: 0 });
+    assert.equal(w.trace[1].action, 'Skip');
+    assert.deepEqual(w.trace[1].state, { x: 2 });
+
+    // With -fail-on-regression, refinement violation must exit 1.
+    const rFail = cli(['diff', '-json', '-fail-on-regression', 'Old.tla', 'New.tla'], dir);
+    assert.equal(rFail.code, 1, `expected exit 1 with -fail-on-regression, got ${rFail.code}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: detects newly reachable states, newly dead actions, newly live actions, and added/removed actions', () => {
+  const dir = mkTmp('actions');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+GoOne == x = 0 /\\ x' = 1
+GoTwo == x = 99 /\\ x' = 2
+Legacy == x = 1 /\\ x' = 1
+Next == GoOne \\/ GoTwo \\/ Legacy
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+GoOne == x = 99 /\\ x' = 1
+GoTwo == x = 0 /\\ x' = 2
+Modern == x = 2 /\\ x' = 3
+Next == GoOne \\/ GoTwo \\/ Modern
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+
+    // Newly reachable: x=2 (depth 2 via GoTwo) and x=3 (depth 3 via GoTwo -> Modern)
+    assert.equal(j.states.newlyReachableStates.count, 2);
+    assert.deepEqual(j.states.newlyReachableStates.witnesses[0].state, { x: 2 });
+    assert.equal(j.states.newlyReachableStates.witnesses[0].depth, 2);
+    assert.deepEqual(j.states.newlyReachableStates.witnesses[1].state, { x: 3 });
+    assert.equal(j.states.newlyReachableStates.witnesses[1].depth, 3);
+
+    // Lost state: x=1
+    assert.equal(j.states.lostStates.count, 1);
+    assert.deepEqual(j.states.lostStates.witnesses[0].state, { x: 1 });
+
+    // Actions diff
+    assert.deepEqual(j.actions.addedActions, ['Modern']);
+    assert.deepEqual(j.actions.removedActions, ['Legacy']);
+    assert.deepEqual(j.actions.newlyDeadActions, ['GoOne']);
+    assert.deepEqual(j.actions.newlyLiveActions, ['GoTwo']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: auto-projects onto shared variables when New adds an auxiliary variable and allows stuttering', () => {
+  const dir = mkTmp('projection');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 2 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    // New adds an internal auxiliary variable `aux` and takes an internal Prepare step
+    // that leaves `x` unchanged (stuttering under projection onto {x}).
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x, aux
+
+Init == x = 0 /\\ aux = "idle"
+Prepare == x < 2 /\\ aux = "idle" /\\ aux' = "ready" /\\ UNCHANGED x
+Commit == x < 2 /\\ aux = "ready" /\\ x' = x + 1 /\\ aux' = "idle"
+Next == Prepare \\/ Commit
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', '-fail-on-regression', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, `expected exit 0 for stuttering refinement, got ${r.code}: ${r.out}`);
+    const j = JSON.parse(r.out);
+
+    assert.deepEqual(j.variables.addedVars, ['aux']);
+    assert.deepEqual(j.variables.removedVars, []);
+    assert.deepEqual(j.variables.sharedVars, ['x']);
+    assert.deepEqual(j.variables.projectedVars, ['x']);
+    assert.equal(j.caveats.projected, true);
+    assert.equal(j.states.newlyReachableStates.count, 0);
+    assert.equal(j.states.lostStates.count, 0);
+    assert.equal(j.refinement.refinesOld, true);
+    assert.equal(j.refinement.initViolations.count, 0);
+    assert.equal(j.refinement.refinementViolations.count, 0);
+    // Concrete state count of New (5) exceeds Old (3), while projected state count matches (3).
+    assert.equal(j.oldGraph.states, 3);
+    assert.equal(j.newGraph.states, 5);
+    assert.equal(j.oldGraph.projectedStates, 3);
+    assert.equal(j.newGraph.projectedStates, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: explicit -project flag projects both specs onto the chosen variable subset', () => {
+  const dir = mkTmp('explicit-project');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x, y
+
+Init == x = 0 /\\ y = 0
+Step == x < 2 /\\ x' = x + 1 /\\ y' = y + 1
+Next == Step
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x, y
+
+Init == x = 0 /\\ y = 10
+Step == x < 2 /\\ x' = x + 1 /\\ y' = y + 10
+Next == Step
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    // Without -project: y differs so init violation & newly reachable states appear.
+    const rFull = cli(['diff', '-json', 'Old.tla', 'New.tla'], dir);
+    assert.equal(rFull.code, 0, rFull.out);
+    const jFull = JSON.parse(rFull.out);
+    assert.equal(jFull.refinement.refinesOld, false);
+    assert.equal(jFull.refinement.initViolations.count, 1);
+
+    // With -project x: projected behavior is identical and refinesOld=true!
+    const rProj = cli(['diff', '-json', '-project', 'x', 'Old.tla', 'New.tla'], dir);
+    assert.equal(rProj.code, 0, rProj.out);
+    const jProj = JSON.parse(rProj.out);
+    assert.deepEqual(jProj.variables.projectedVars, ['x']);
+    assert.equal(jProj.caveats.projected, true);
+    assert.equal(jProj.refinement.refinesOld, true);
+    assert.equal(jProj.states.newlyReachableStates.count, 0);
+    assert.equal(jProj.states.lostStates.count, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: safety regression and deadlock regression set flags and trigger -fail-on-regression exit 1', () => {
+  const dir = mkTmp('safety');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 2 /\\ x' = x + 1
+Reset == x = 2 /\\ x' = 0
+Next == Inc \\/ Reset
+BoundOK == x <= 2
+====
+`,
+      `INIT Init
+NEXT Next
+INVARIANT BoundOK
+`,
+    );
+
+    // New allows x=3 (breaking BoundOK) and drops Reset when x=3 (creating a deadlock at x=3).
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 3 /\\ x' = x + 1
+Reset == x = 2 /\\ x' = 0
+Next == Inc \\/ Reset
+BoundOK == x <= 2
+====
+`,
+      `INIT Init
+NEXT Next
+INVARIANT BoundOK
+`,
+    );
+
+    const r = cli(['diff', '-json', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+
+    assert.equal(j.safety.oldSafetyOk, true);
+    assert.equal(j.safety.newSafetyOk, false);
+    assert.equal(j.safety.safetyRegression, true);
+    assert.equal(j.safety.safetyFixed, false);
+    assert.equal(j.safety.newViolation.kind, 'invariant');
+    assert.equal(j.safety.newViolation.name, 'BoundOK');
+    assert.equal(j.safety.newViolation.trace.length, 4);
+    assert.deepEqual(j.safety.newViolation.trace[3].state, { x: 3 });
+
+    assert.equal(j.safety.oldDeadlockOk, true);
+    assert.equal(j.safety.newDeadlockOk, false);
+    assert.equal(j.safety.deadlockRegression, true);
+    assert.equal(j.safety.deadlockFixed, false);
+    assert.ok(j.safety.newDeadlockWitness.trace.length >= 4);
+
+    // -fail-on-regression exits 1 on safety/deadlock/refinement regression.
+    const rFail = cli(['diff', '-json', '-fail-on-regression', 'Old.tla', 'New.tla'], dir);
+    assert.equal(rFail.code, 1, `expected exit 1 on regression, got ${rFail.code}`);
+
+    // Reversing Old and New reports safetyFixed and deadlockFixed.
+    const rRev = cli(['diff', '-json', 'New.tla', 'Old.tla'], dir);
+    assert.equal(rRev.code, 0, rRev.out);
+    const jRev = JSON.parse(rRev.out);
+    assert.equal(jRev.safety.safetyFixed, true);
+    assert.equal(jRev.safety.safetyRegression, false);
+    assert.equal(jRev.safety.deadlockFixed, true);
+    assert.equal(jRev.safety.deadlockRegression, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: -max-states flags incompleteGraph caveat and custom -old-config/-new-config + text output work', () => {
+  const dir = mkTmp('bounds');
+  try {
+    writeSpec(
+      dir,
+      'Counter',
+      `---- MODULE Counter ----
+EXTENDS Naturals
+CONSTANT LIMIT
+VARIABLES x
+
+Init == x = 0
+Inc == x < LIMIT /\\ x' = x + 1
+Next == Inc
+====
+`,
+    );
+    fs.writeFileSync(path.join(dir, 'small.cfg'), 'CONSTANT LIMIT = 5\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'large.cfg'), 'CONSTANT LIMIT = 10\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n');
+
+    const rJson = cli(
+      ['diff', '-json', '-old-config', 'small.cfg', '-new-config', 'large.cfg', '-max-states', '3', 'Counter.tla', 'Counter.tla'],
+      dir,
+    );
+    assert.equal(rJson.code, 0, rJson.out);
+    const j = JSON.parse(rJson.out);
+    assert.equal(j.caveats.incompleteGraph, true);
+    assert.equal(j.caveats.oldComplete, false);
+    assert.equal(j.caveats.newComplete, false);
+
+    // Human-readable text output smoke test
+    const rText = cli(
+      ['diff', '-old-config', 'small.cfg', '-new-config', 'large.cfg', 'Counter.tla', 'Counter.tla'],
+      dir,
+    );
+    assert.equal(rText.code, 0, rText.out);
+    assert.match(rText.out, /Semantic diff: Counter -> Counter/);
+    assert.match(rText.out, /Refinement \(New refines Old modulo stuttering\): NO/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
