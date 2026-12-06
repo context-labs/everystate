@@ -809,6 +809,21 @@ pub fn permute(v: &Value, m: &[u32]) -> R<Option<Value>> {
     })
 }
 
+/// Violations gathered across a bounded graph exploration (`everystate explain`).
+#[derive(Default)]
+pub struct CollectedViolations {
+    /// First safety, deadlock, or action-property violation found in BFS order.
+    pub first: Option<CheckResult>,
+    /// All invariant-violating state ids in the graph with their invariant index.
+    pub bad_invariants: Vec<(u32, usize)>,
+    /// Fast membership set of invariant-violating state ids (not expanded further).
+    pub bad_inv_set: std::collections::HashSet<u32>,
+    /// All expanded state ids that deadlocked.
+    pub deadlocks: Vec<u32>,
+    /// Action-property violating transitions `(from_sid, to_id, action_idx, prop_name)`.
+    pub bad_actions: Vec<(u32, i64, usize, String)>,
+}
+
 pub struct Checker<'a> {
     pub model: &'a Model,
     pub ev: &'static Evaluator,
@@ -907,6 +922,8 @@ pub struct Checker<'a> {
     max_states: Option<usize>,
     max_depth: Option<u32>,
     ignore_invariants: bool,
+    /// Collect all safety/deadlock/action-property violations without stopping early (`everystate explain`).
+    collect: Option<Box<CollectedViolations>>,
     /// The search on ids: one per action property, None for one that is evaluated on every step.
     step_memo: std::cell::RefCell<Vec<Option<crate::stepmemo::StepMemo>>>,
     /// The search on ids: for every invariant its conjuncts (`stepmemo::conjuncts`), None for one that
@@ -1025,6 +1042,7 @@ impl<'a> Checker<'a> {
             max_states: None,
             max_depth: None,
             ignore_invariants: false,
+            collect: None,
             step_memo: Default::default(),
             inv_memo: Default::default(),
             inv_need: Default::default(),
@@ -1056,6 +1074,15 @@ impl<'a> Checker<'a> {
     /// Skips invariant checking during BFS so a full graph can still be inspected (`everystate audit -noinvariants`).
     pub fn skip_invariants(&mut self) {
         self.ignore_invariants = true;
+    }
+    /// Collects all violations across the bounded graph without stopping at the first one,
+    /// and skips expanding invariant-violating states (`everystate explain`).
+    pub fn collect_violations(&mut self) {
+        self.collect = Some(Box::default());
+    }
+    /// Violations collected during BFS when `collect_violations()` was enabled.
+    pub fn collected_violations(&self) -> Option<&CollectedViolations> {
+        self.collect.as_deref()
     }
     /// Disables compiled plans (forces tree-walker evaluation, used for AST mutation checks).
     pub fn disable_plans(&mut self) {
@@ -2314,6 +2341,16 @@ impl<'a> Checker<'a> {
                         r.name = Some(inv.name.clone());
                         r.trace = one(id);
                         r.print_summary = false;
+                        if let Some(col) = self.collect.as_deref_mut() {
+                            if col.first.is_none() {
+                                col.first = Some(r);
+                            }
+                            if id >= 0 {
+                                col.bad_invariants.push((id as u32, ii));
+                                col.bad_inv_set.insert(id as u32);
+                            }
+                            return None;
+                        }
                         return Some(r);
                     }
                 }
@@ -2326,6 +2363,15 @@ impl<'a> Checker<'a> {
                         r.name = Some(p.name.clone());
                         r.trace = one(id);
                         r.print_summary = false;
+                        if let Some(col) = self.collect.as_deref_mut() {
+                            if col.first.is_none() {
+                                col.first = Some(r);
+                            }
+                            if id >= 0 {
+                                col.bad_inv_set.insert(id as u32);
+                            }
+                            break;
+                        }
                         return Some(r);
                     }
                     Ok(true) => {}
@@ -2666,6 +2712,17 @@ impl<'a> Checker<'a> {
         }
         None
     }
+    /// Evaluates every invariant on `s` in configuration order, ignoring `skip_invariants` (used by
+    /// `everystate diff` to inspect safety across the full bounded graph without stopping BFS early).
+    pub fn check_invariants(&self, s: &StateRef) -> Option<(usize, R<bool>)> {
+        for i in 0..self.model.invariants.len() {
+            match self.eval_invariant(i, s) {
+                Ok(true) => {}
+                other => return Some((i, other)),
+            }
+        }
+        None
+    }
     /// An invariant in a state where those before it hold: compiled code when there is some and it
     /// succeeds, else the tree-walker.
     fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {
@@ -2993,6 +3050,12 @@ impl<'a> Checker<'a> {
                 }
             }
             self.head += 1;
+            if self.collect.as_ref().is_some_and(|c| c.bad_inv_set.contains(&(sid as u32))) {
+                if record && self.bits.is_none() {
+                    self.steps.begin(sid);
+                }
+                continue;
+            }
             let s = if idmode {
                 cur_ids.clear();
                 cur_ids.extend_from_slice(self.store.row(sid));
@@ -3339,7 +3402,17 @@ impl<'a> Checker<'a> {
                                 if in_model {
                                     r.queue = r.queue.saturating_sub(1);
                                 }
-                                return r;
+                                if let Some(col) = self.collect.as_deref_mut() {
+                                    if col.first.is_none() {
+                                        col.first = Some(r);
+                                    }
+                                    if id >= 0 {
+                                        col.bad_invariants.push((id as u32, ii));
+                                        col.bad_inv_set.insert(id as u32);
+                                    }
+                                } else {
+                                    return r;
+                                }
                             }
                         }
                     }
@@ -3353,6 +3426,15 @@ impl<'a> Checker<'a> {
                     self.step_holds(&s, &t, sid, ai, id, in_model && unseen)
                 };
                 if let Some(r) = res {
+                    if r.status == "action-property" {
+                        if let Some(col) = self.collect.as_deref_mut() {
+                            col.bad_actions.push((sid as u32, id, ai, r.name.clone().unwrap_or_default()));
+                            if col.first.is_none() {
+                                col.first = Some(r);
+                            }
+                            continue;
+                        }
+                    }
                     return r;
                 }
             }
@@ -3388,7 +3470,14 @@ impl<'a> Checker<'a> {
                 let mut r = self.result("deadlock");
                 r.trace = Some(self.trace_to(sid));
                 r.also = also;
-                return r;
+                if let Some(col) = self.collect.as_deref_mut() {
+                    col.deadlocks.push(sid as u32);
+                    if col.first.is_none() {
+                        col.first = Some(r);
+                    }
+                } else {
+                    return r;
+                }
             }
             if let Some(mut b) = self.bits.take() {
                 // state `sid` is expanded: the predicates of the temporal properties in it and on its

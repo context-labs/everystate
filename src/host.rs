@@ -8,6 +8,10 @@ pub trait Host {
     /// FileNotFoundException has them: "d/f (No such file or directory)".)
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String>;
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String>;
+    /// Removes a file (used to clean up temporary configs during `explain -shrink`).
+    fn remove_file(&self, _path: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// Makes the directory a file is to be written in, for the writers that do so in TLC (the Json and
     /// CBOR modules); the others fail in a directory that is not there.
     fn make_parent(&self, _path: &str) {}
@@ -76,6 +80,9 @@ impl Host for Quiet {
     }
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         self.0.append_file(path, data)
+    }
+    fn remove_file(&self, path: &str) -> Result<(), String> {
+        self.0.remove_file(path)
     }
     fn make_parent(&self, path: &str) {
         self.0.make_parent(path)
@@ -146,6 +153,9 @@ impl Host for NativeHost {
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         use std::io::Write;
         std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(data)).map_err(|e| format!("{} ({})", path, os_words(&e)))
+    }
+    fn remove_file(&self, path: &str) -> Result<(), String> {
+        std::fs::remove_file(path).map_err(|e| format!("{} ({})", path, os_words(&e)))
     }
     fn make_parent(&self, path: &str) {
         if let Some(p) = std::path::Path::new(path).parent() {
