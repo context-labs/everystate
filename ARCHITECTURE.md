@@ -25,7 +25,9 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    ├─ liveness.rs         temporal properties, on the state graph the search recorded
    ├─ simulate.rs         -simulate, -generate: random behaviours
    ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
-   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+   ├─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+   ├─ schedule.rs         `everystate schedule`: deterministic DST interleaving and fault schedule export
+   └─ stepper.rs          `everystate stepper` + WASM stepper: live stateful JSON-RPC oracle
 
 eval.rs (tree-walker), compile.rs (compiled plans), stepcache.rs: how successors and predicates are computed
 value.rs, intern.rs: values and strings          stdlib.rs, community.rs: operators implemented in Rust
@@ -84,7 +86,7 @@ the string table and the settings as well as for the memory.
 |---|---|
 | `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
-| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, and `pcal` subcommands. |
+| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `schedule`, `stepper`, and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
 | `src/lexer.rs` | Tokens for one source file. |
 | `src/parser.rs` | Recursive descent with precedence climbing and column-sensitive junction lists. Reports SANY's precedence conflicts. Proofs are parsed and dropped. A label is not a node: it is recorded on the node it labels (`Node::wraps`). Nor are parentheses: an expression keeps its own position inside them and where the outermost one opens (`Node::paren`), and an expression whose first operand is in parentheses begins at that parenthesis, as in SANY (TLC locates the action `(A) /\ B` there). |
@@ -110,12 +112,14 @@ the string table and the settings as well as for the memory.
 | `src/simulate.rs` | `-simulate` and `-generate`: random behaviours with a seeded generator. |
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). Also exposes multi-parent accepting DAG analysis (`analyze_trace_with_checker`) and custom-action checks (`check_obs_with_actions`) for `audit`. |
 | `src/audit.rs` | `everystate audit`: single-pass bounded state-graph builder (`CoverageGraph`) and multi-trace test suite auditor. Classifies dead/impossible/vacuous tests and dead spec actions, computes exact `may`/`must` coverage attribution and minimal set-cover redundancy rankings, synthesizes `conform`-ready BFS witnesses for uncovered gaps, and runs AST-level spec mutation testing (`-mutate`). |
+| `src/schedule.rs` | `everystate schedule`: deterministic interleaving and fault schedule exporter for DST harnesses. Runs bounded BFS with recorded real steps, computes fault-minimizing shortest paths (lexicographic Dijkstra), and applies greedy set cover for `actions`, `pairs`, and `boundaries` targets. |
+| `src/stepper.rs` | `everystate stepper` and WASM stateful oracle: owns a single `Model` and `Checker` per session (keeping `hashcons` intact) and serves `init`, `enabled`, `step`, `checkInvariants`, `state`, `reset`, `trace`, and `quit` over newline-delimited JSON-RPC. |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns): states, what Print and PrintT print, and the values in the messages that are worded as TLC's (`pfmt`). |
 | `src/tlcstrings.rs` | The strings TLC has in its table besides a specification's own, in its order: its built-in tables and the tokens of its standard modules (see "String order"). |
 | `src/tshash.rs` | The node identifiers of `-dump dot`, kept bit-identical to the earlier TypeScript engine. |
 | `src/pcal/` | Port of the Java PlusCal translator, class by class (`tokenize`, `parse`, `symtab`, `explode`, `gen`, `trans`); output is byte-identical, including layout and checksums. |
-| `src/wasm.rs` | The exported WebAssembly functions (`es_check`, `es_check_stored`, `es_simulate`, `es_conform`, `es_pcal`), and the state store's SQL run by JavaScript (`JsSql`). |
-| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module; every call runs in a fresh instance (see "One check per process"), and `checkAsync` in a worker thread that is handed the compiled module. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
+| `src/wasm.rs` | The exported WebAssembly functions (`es_check`, `es_check_stored`, `es_simulate`, `es_conform`, `es_pcal`, `es_stepper_new`, `es_stepper_call`, `es_stepper_free`, `es_result_ptr`), and the state store's SQL run by JavaScript (`JsSql`). |
+| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module (`check`, `checkAsync`, `conform`, `translatePlusCal`, `createStepper` / `Stepper`); every call or stepper runs in a fresh instance (see "One check per process"), and `checkAsync` in a worker thread that is handed the compiled module. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
 | `bin/everystate.mjs` | What npm installs as `everystate`: runs `native/<platform>-<arch>/everystate` (put there by the release workflow), or `EVERYSTATE_BINARY`, or falls back to `wasm/cli.mjs`. |
 
 ## Labels and subexpression selectors
