@@ -28,6 +28,7 @@ pub mod par;
 pub mod parser;
 pub mod pcal;
 pub mod pprint;
+pub mod probe;
 pub mod schedule;
 pub mod simulate;
 pub mod stdlib;
