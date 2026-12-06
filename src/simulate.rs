@@ -662,7 +662,8 @@ impl<'a, 'o> Sim<'a, 'o> {
 /// Generates random behaviours of `model` and checks them.
 pub fn simulate(model: &Model, opts: &SimOptions, events: &mut dyn SimEvents) -> SimOutcome {
     let ev = model.ev;
-    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
+    let analyze = ev.probes.borrow().is_some();
+    let ck = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: true, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, analyze });
     let mut rng = Rng::new(opts.seed, opts.aril);
     // RandomElement and the Randomization module follow the seed too
     ev.rng.set(rng.next() | 1);
@@ -954,17 +955,49 @@ pub fn sim_json(model: &Model, out: &SimOutcome, opts: &SimOptions, extended: bo
 }
 
 /// Runs a simulation for the command line and prints TLC's output; returns the exit status.
-pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock: bool, json: bool, t0: f64) -> i32 {
+pub(crate) fn run_cli(
+    rep: &Reporter,
+    model: &Model,
+    opts: &SimOptions,
+    deadlock: bool,
+    json: bool,
+    t0: f64,
+    analyze: Option<&crate::analyze::AnalyzeConfig>,
+) -> i32 {
     let mut opts = opts.clone();
     opts.check_deadlock = deadlock && model.check_deadlock;
     *rep.init_label.borrow_mut() = Some(init_label(model));
+    let probe_table = analyze.filter(|c| c.mode.needs_dynamic()).map(|_| crate::analyze::ProbeTable::new(model));
+    if let Some(pt) = &probe_table {
+        *model.ev.probes.borrow_mut() = Some(pt.clone());
+        model.ev.probe_active.set(true);
+    }
     let out = simulate(model, &opts, &mut CliSim { rep, json });
+    model.ev.probe_active.set(false);
     let res = &out.result;
-    let code = crate::cli::exit_of(res);
+    let analysis = analyze.map(|cfg| crate::analyze::build_report(model, res, None, probe_table.as_deref(), cfg, true));
+    if let (Some(cfg), Some(report)) = (analyze, &analysis) {
+        if let Some(path) = &cfg.out_file {
+            rep.host.make_parent(path);
+            let _ = rep.host.write_file(path, format!("{}\n", report.to_json().text()).as_bytes());
+        }
+    }
+    let mut code = crate::cli::exit_of(res);
+    if code == 0 {
+        if let (Some(cfg), Some(report)) = (analyze, &analysis) {
+            if cfg.strict && report.has_strict_findings() {
+                code = crate::analyze::EXIT_STRICT_FINDINGS;
+            }
+        }
+    }
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
         out.postconditions(model);
-        rep.host.print(&format!("{}\n", sim_json(model, &out, &opts, false)));
+        let mut o = sim_json(model, &out, &opts, false);
+        if let Some(report) = &analysis {
+            o.insert_str(o.len() - 1, &format!(",\"analysis\":{}", report.to_json().text()));
+        }
+        rep.host.print(&format!("{}\n", o));
         return code;
     }
     let summary = || {
@@ -978,6 +1011,9 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
             progress_line(rep, &out.stats);
         }
         summary();
+        if let Some(report) = &analysis {
+            rep.host.print(&report.to_text());
+        }
         return code;
     }
     report(rep, model, res, t0);
@@ -990,6 +1026,9 @@ pub(crate) fn run_cli(rep: &Reporter, model: &Model, opts: &SimOptions, deadlock
     }
     if out.final_progress {
         progress_line(rep, &out.stats);
+    }
+    if let Some(report) = &analysis {
+        rep.host.print(&report.to_text());
     }
     code
 }

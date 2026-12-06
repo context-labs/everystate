@@ -1,0 +1,1142 @@
+//! Three-way bridge joining spec analysis (`everystate -analyze` / `analyze-sweep`),
+//! code-location anchors (inline `\* @code ...` TLA+ comments and/or `-map M.json`),
+//! trace probe coverage (`everystate conform -coverage-out`), and optional LCOV line coverage.
+//!
+//! Zero external crates; all file I/O goes through `HostRef` so `wasm32-unknown-unknown --lib`
+//! compiles cleanly.
+use crate::cli::basename;
+use crate::conform::{parse_json, Json};
+use crate::host::HostRef;
+use std::collections::{HashMap, HashSet};
+
+/// Exit status when `-fail-on divergence` (default) or `any` and >=1 `spec_code_divergence` is found.
+pub const EXIT_DIVERGENCE: i32 = 23;
+/// Exit status when `-fail-on dead` or `any` and >=1 `dead_code_candidate` is found.
+pub const EXIT_DEAD_CANDIDATE: i32 = 24;
+
+pub const USAGE: &str = concat!(
+    "everystate bridge - join spec analysis, code anchors, trace coverage, and LCOV\n\n",
+    "Usage: everystate bridge -analysis A.json [options]\n\n",
+    "  -analysis FILE      analysis JSON from `everystate -json -analyze`, `-analyze-out`, or `analyze-sweep`\n",
+    "  -spec FILE          TLA+ spec file to scan for inline `\\* @code path:start-end role=... symbol=...` comments\n",
+    "                      (repeatable)\n",
+    "  -map FILE           external JSON mapping file `[{anchor, file, lines, symbol, role}]` (repeatable)\n",
+    "  -trace-cov FILE     trace probe coverage JSON from `everystate conform -coverage-out` (repeatable)\n",
+    "  -lcov FILE          LCOV line-coverage file (`SF:` / `DA:`) (repeatable)\n",
+    "  -fail-on MODE       when to exit non-zero: divergence (default, exit 23), dead (exit 24), any, or none\n",
+    "  -json               print a single JSON report object\n\n",
+    "Roles: transition (default), guard, invariant, defensive, boundary, fault_handler.\n",
+    "Exit status: 0 ok, 23 spec_code_divergence, 24 dead_code_candidate, 1 usage/IO error.\n"
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailOn {
+    Divergence,
+    Dead,
+    Any,
+    None,
+}
+
+impl FailOn {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "divergence" => Some(Self::Divergence),
+            "dead" => Some(Self::Dead),
+            "any" => Some(Self::Any),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ProbeRecord {
+    anchor: String,
+    kind: String,
+    owner: String,
+    module: String,
+    loc: [u32; 4],
+    head_loc: [u32; 4],
+    taken: u64,
+    yielded: u64,
+}
+
+#[derive(Clone, Debug)]
+struct FindingRecord {
+    kind: String,
+    anchor: Option<String>,
+    confidence: String,
+    caveats: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CodeMapping {
+    source: String, // "inline" or "map"
+    anchor: Option<String>,
+    kind_hint: Option<String>,
+    spec_module: Option<String>,
+    spec_line: Option<u32>,
+    spec_is_def_header: bool,
+    file: String,
+    line_start: u32,
+    line_end: u32,
+    symbol: Option<String>,
+    role: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TraceHit {
+    taken: u64,
+    yielded: u64,
+    traces: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct LcovData {
+    /// Source path -> (line_number -> total hits)
+    files: HashMap<String, HashMap<u32, u64>>,
+}
+
+impl LcovData {
+    fn new() -> Self {
+        Self { files: HashMap::new() }
+    }
+
+    fn parse_into(&mut self, text: &str) {
+        let mut cur_file: Option<String> = None;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if let Some(sf) = line.strip_prefix("SF:") {
+                let p = normalize_path(sf.trim());
+                if !p.is_empty() {
+                    cur_file = Some(p);
+                }
+            } else if let Some(da) = line.strip_prefix("DA:") {
+                if let Some(ref f) = cur_file {
+                    let mut parts = da.split(',');
+                    if let (Some(ln_s), Some(hits_s)) = (parts.next(), parts.next()) {
+                        if let (Ok(ln), Ok(hits)) = (ln_s.trim().parse::<u32>(), hits_s.trim().parse::<u64>()) {
+                            let entry = self.files.entry(f.clone()).or_default();
+                            *entry.entry(ln).or_insert(0) += hits;
+                        }
+                    }
+                }
+            } else if line == "end_of_record" {
+                cur_file = None;
+            }
+        }
+    }
+
+    /// Returns `(matched_file, total_hits, covered_lines, instrumented_lines)` for `file:start..=end`.
+    fn query(&self, file: &str, start: u32, end: u32) -> (bool, u64, u32, u32) {
+        let want = normalize_path(file);
+        let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+        let mut matched = false;
+        let mut total_hits: u64 = 0;
+        let mut covered: u32 = 0;
+        let mut instrumented: u32 = 0;
+        for (sf, lines) in &self.files {
+            if paths_match(sf, &want) {
+                matched = true;
+                for (&ln, &h) in lines {
+                    if ln >= lo && ln <= hi {
+                        instrumented += 1;
+                        total_hits = total_hits.saturating_add(h);
+                        if h > 0 {
+                            covered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (matched, total_hits, covered, instrumented)
+    }
+}
+
+fn normalize_path(p: &str) -> String {
+    let mut s = p.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn paths_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() > b.len() && a.ends_with(b) && a.as_bytes()[a.len() - b.len() - 1] == b'/' {
+        return true;
+    }
+    if b.len() > a.len() && b.ends_with(a) && b.as_bytes()[b.len() - a.len() - 1] == b'/' {
+        return true;
+    }
+    false
+}
+
+fn json_field<'a>(j: &'a Json, key: &str) -> Option<&'a Json> {
+    if let Json::Obj(fields) = j {
+        fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    } else {
+        None
+    }
+}
+
+fn json_str<'a>(j: &'a Json, key: &str) -> Option<&'a str> {
+    match json_field(j, key) {
+        Some(Json::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn json_u64(j: &Json, key: &str) -> Option<u64> {
+    match json_field(j, key) {
+        Some(Json::Int(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    }
+}
+
+fn json_bool(j: &Json, key: &str) -> Option<bool> {
+    match json_field(j, key) {
+        Some(Json::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+fn json_loc(j: &Json, key: &str) -> [u32; 4] {
+    if let Some(Json::Arr(a)) = json_field(j, key) {
+        if a.len() == 4 {
+            let mut out = [0u32; 4];
+            for (i, v) in a.iter().enumerate() {
+                if let Json::Int(n) = v {
+                    out[i] = (*n).max(0) as u32;
+                }
+            }
+            return out;
+        }
+    }
+    [0, 0, 0, 0]
+}
+
+fn json_str_list(j: &Json, key: &str) -> Vec<String> {
+    match json_field(j, key) {
+        Some(Json::Arr(a)) => a
+            .iter()
+            .filter_map(|v| match v {
+                Json::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
+}
+
+struct AnalysisInput {
+    exhaustive: bool,
+    sweep_confirmed: bool,
+    probes: Vec<ProbeRecord>,
+    findings: Vec<FindingRecord>,
+}
+
+fn load_analysis(root: &Json) -> Result<AnalysisInput, String> {
+    // Accept either `{"analysis": {...}}` (everystate -json -analyze) or a top-level analysis/sweep object.
+    let obj = match json_field(root, "analysis") {
+        Some(a @ Json::Obj(_)) => a,
+        _ => root,
+    };
+    if !matches!(obj, Json::Obj(_)) {
+        return Err("analysis JSON must be an object".to_string());
+    }
+    let exhaustive = json_bool(obj, "exhaustive").unwrap_or(true);
+    let sweep_confirmed = json_bool(obj, "sweepConfirmed").unwrap_or(false);
+
+    let mut probes = Vec::new();
+    if let Some(Json::Arr(arr)) = json_field(obj, "probes") {
+        for p in arr {
+            let Some(anchor) = json_str(p, "anchor") else { continue };
+            probes.push(ProbeRecord {
+                anchor: anchor.to_string(),
+                kind: json_str(p, "kind").unwrap_or("unknown").to_string(),
+                owner: json_str(p, "owner").unwrap_or("").to_string(),
+                module: json_str(p, "module").unwrap_or("").to_string(),
+                loc: json_loc(p, "loc"),
+                head_loc: json_loc(p, "headLoc"),
+                taken: json_u64(p, "taken").unwrap_or(0),
+                yielded: json_u64(p, "yielded").unwrap_or(0),
+            });
+        }
+    }
+
+    let mut findings = Vec::new();
+    if let Some(Json::Arr(arr)) = json_field(obj, "findings") {
+        for f in arr {
+            let Some(kind) = json_str(f, "kind") else { continue };
+            findings.push(FindingRecord {
+                kind: kind.to_string(),
+                anchor: json_str(f, "anchor").map(|s| s.to_string()),
+                confidence: json_str(f, "confidence").unwrap_or("bounded").to_string(),
+                caveats: json_str_list(f, "caveats"),
+            });
+        }
+    }
+
+    Ok(AnalysisInput { exhaustive, sweep_confirmed, probes, findings })
+}
+
+/// Parses a `path:start-end` or `path:line` specifier.
+fn parse_file_lines(spec: &str) -> Option<(String, u32, u32)> {
+    // Find the last ':' that precedes digits (handles Windows drive letters like C:/foo.rs:10-20).
+    let colon = spec.rfind(':')?;
+    let file = &spec[..colon];
+    let range = &spec[colon + 1..];
+    if file.is_empty() || range.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = range.split_once('-') {
+        let s = a.parse::<u32>().ok()?;
+        let e = b.parse::<u32>().ok()?;
+        Some((normalize_path(file), s, e))
+    } else {
+        let s = range.parse::<u32>().ok()?;
+        Some((normalize_path(file), s, s))
+    }
+}
+
+/// Scans a TLA+ source file for TLC-compatible `\* @code path/file:start-end role=... symbol=...` comments.
+fn scan_spec_annotations(spec_path: &str, text: &str) -> Vec<CodeMapping> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut module_name = basename(spec_path, ".tla").to_string();
+    for line in &lines {
+        let t = line.trim();
+        if let Some(idx) = t.find("MODULE ") {
+            let after = t[idx + "MODULE ".len()..].trim();
+            if let Some(nm) = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() {
+                if !nm.is_empty() {
+                    module_name = nm.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // Collect parsed @code annotations with whether they were trailing on a code line or standalone comments.
+    struct Pending {
+        line_idx: usize, // 0-based
+        trailing: bool,
+        file: String,
+        line_start: u32,
+        line_end: u32,
+        role: String,
+        symbol: Option<String>,
+        anchor: Option<String>,
+        kind_hint: Option<String>,
+    }
+
+    let mut pending: Vec<Pending> = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let Some(cpos) = raw.find("\\*") else { continue };
+        let before = raw[..cpos].trim();
+        let comment = raw[cpos + 2..].trim();
+        let Some(at_pos) = comment.find("@code") else { continue };
+        let after_tag = comment[at_pos + "@code".len()..].trim();
+        if after_tag.is_empty() {
+            continue;
+        }
+        let mut tokens = after_tag.split_whitespace();
+        let Some(first) = tokens.next() else { continue };
+        let Some((file, line_start, line_end)) = parse_file_lines(first) else { continue };
+        let mut role = "transition".to_string();
+        let mut symbol: Option<String> = None;
+        let mut anchor: Option<String> = None;
+        let mut kind_hint: Option<String> = None;
+        for tok in tokens {
+            if let Some(v) = tok.strip_prefix("role=") {
+                if !v.is_empty() {
+                    role = v.to_ascii_lowercase();
+                }
+            } else if let Some(v) = tok.strip_prefix("symbol=") {
+                if !v.is_empty() {
+                    symbol = Some(v.to_string());
+                }
+            } else if let Some(v) = tok.strip_prefix("anchor=") {
+                if !v.is_empty() {
+                    anchor = Some(v.to_string());
+                }
+            } else if let Some(v) = tok.strip_prefix("kind=") {
+                if !v.is_empty() {
+                    kind_hint = Some(v.to_ascii_lowercase());
+                }
+            }
+        }
+        pending.push(Pending {
+            line_idx: idx,
+            trailing: !before.is_empty(),
+            file,
+            line_start,
+            line_end,
+            role,
+            symbol,
+            anchor,
+            kind_hint,
+        });
+    }
+
+    let is_def_header = |s: &str| -> bool {
+        let code = match s.find("\\*") {
+            Some(i) => &s[..i],
+            None => s,
+        };
+        code.contains("==")
+    };
+
+    let mut out = Vec::new();
+    for p in pending {
+        let target_idx = if p.trailing {
+            p.line_idx
+        } else {
+            // Find the next non-blank, non-comment TLA+ line.
+            let mut j = p.line_idx + 1;
+            while j < lines.len() {
+                let t = lines[j].trim();
+                if t.is_empty() || t.starts_with("\\*") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j < lines.len() { j } else { p.line_idx }
+        };
+        let target_line = (target_idx + 1) as u32;
+        let header = lines.get(target_idx).is_some_and(|l| is_def_header(l));
+        out.push(CodeMapping {
+            source: "inline".to_string(),
+            anchor: p.anchor,
+            kind_hint: p.kind_hint,
+            spec_module: Some(module_name.clone()),
+            spec_line: Some(target_line),
+            spec_is_def_header: header,
+            file: p.file,
+            line_start: p.line_start,
+            line_end: p.line_end,
+            symbol: p.symbol,
+            role: p.role,
+        });
+    }
+    out
+}
+
+fn parse_map_lines(obj: &Json) -> Result<(u32, u32), String> {
+    if let Some(v) = json_field(obj, "lines") {
+        match v {
+            Json::Arr(a) if a.len() == 2 => {
+                let s = match a[0] {
+                    Json::Int(n) if n >= 0 => n as u32,
+                    _ => return Err("mapping `lines` array must contain non-negative integers".to_string()),
+                };
+                let e = match a[1] {
+                    Json::Int(n) if n >= 0 => n as u32,
+                    _ => return Err("mapping `lines` array must contain non-negative integers".to_string()),
+                };
+                return Ok((s, e));
+            }
+            Json::Arr(a) if a.len() == 1 => {
+                if let Json::Int(n) = a[0] {
+                    if n >= 0 {
+                        return Ok((n as u32, n as u32));
+                    }
+                }
+                return Err("mapping `lines` array must contain non-negative integers".to_string());
+            }
+            Json::Int(n) if *n >= 0 => return Ok((*n as u32, *n as u32)),
+            Json::Str(s) => {
+                if let Some((a, b)) = s.split_once('-') {
+                    let s1 = a.trim().parse::<u32>().map_err(|_| format!("invalid lines range '{}'", s))?;
+                    let s2 = b.trim().parse::<u32>().map_err(|_| format!("invalid lines range '{}'", s))?;
+                    return Ok((s1, s2));
+                }
+                let n = s.trim().parse::<u32>().map_err(|_| format!("invalid line number '{}'", s))?;
+                return Ok((n, n));
+            }
+            _ => return Err("mapping `lines` must be [start, end], \"start-end\", or an integer".to_string()),
+        }
+    }
+    let s = json_u64(obj, "lineStart").or_else(|| json_u64(obj, "line")).unwrap_or(0) as u32;
+    let e = json_u64(obj, "lineEnd").unwrap_or(s as u64) as u32;
+    Ok((s, e))
+}
+
+fn load_map_json(j: &Json) -> Result<Vec<CodeMapping>, String> {
+    let arr = match j {
+        Json::Arr(a) => a,
+        Json::Obj(_) => match json_field(j, "mappings") {
+            Some(Json::Arr(a)) => a,
+            _ => return Err("mapping JSON must be an array or an object with a `mappings` array".to_string()),
+        },
+        _ => return Err("mapping JSON must be an array or object".to_string()),
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(anchor) = json_str(item, "anchor") else {
+            return Err("each mapping entry must have a string `anchor`".to_string());
+        };
+        let Some(file) = json_str(item, "file") else {
+            return Err("each mapping entry must have a string `file`".to_string());
+        };
+        let (line_start, line_end) = parse_map_lines(item)?;
+        let role = json_str(item, "role").unwrap_or("transition").to_ascii_lowercase();
+        let symbol = json_str(item, "symbol").map(|s| s.to_string());
+        let kind_hint = json_str(item, "kind").map(|s| s.to_ascii_lowercase());
+        out.push(CodeMapping {
+            source: "map".to_string(),
+            anchor: Some(anchor.to_string()),
+            kind_hint,
+            spec_module: None,
+            spec_line: None,
+            spec_is_def_header: false,
+            file: normalize_path(file),
+            line_start,
+            line_end,
+            symbol,
+            role,
+        });
+    }
+    Ok(out)
+}
+
+fn load_trace_cov(j: &Json, fallback_name: &str, hits: &mut HashMap<String, TraceHit>) -> Result<(), String> {
+    let trace_name = json_str(j, "trace").unwrap_or(fallback_name).to_string();
+    let Some(Json::Arr(probes)) = json_field(j, "probes") else {
+        return Err(format!("trace coverage file {} has no `probes` array", fallback_name));
+    };
+    for p in probes {
+        let Some(anchor) = json_str(p, "anchor") else { continue };
+        let taken = json_u64(p, "taken").unwrap_or(0);
+        let yielded = json_u64(p, "yielded").unwrap_or(0);
+        if taken > 0 || yielded > 0 {
+            let entry = hits.entry(anchor.to_string()).or_default();
+            entry.taken = entry.taken.saturating_add(taken);
+            entry.yielded = entry.yielded.saturating_add(yielded);
+            if !entry.traces.contains(&trace_name) {
+                entry.traces.push(trace_name.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a `CodeMapping` to the best matching probe index in `analysis.probes`, if any.
+fn resolve_probe_index(m: &CodeMapping, probes: &[ProbeRecord]) -> Option<usize> {
+    if let Some(ref anchor) = m.anchor {
+        // 1. Exact anchor match.
+        if let Some(i) = probes.iter().position(|p| p.anchor == *anchor) {
+            return Some(i);
+        }
+        // 2. Match by owner + optional kind_hint (preferring `action` probe when kind_hint is absent).
+        if let Some(ref kh) = m.kind_hint {
+            if let Some(i) = probes.iter().position(|p| p.owner == *anchor && p.kind == *kh) {
+                return Some(i);
+            }
+        }
+        if let Some(i) = probes.iter().position(|p| p.owner == *anchor && p.kind == "action") {
+            return Some(i);
+        }
+        if let Some(i) = probes.iter().position(|p| p.owner == *anchor) {
+            return Some(i);
+        }
+    }
+
+    let line = m.spec_line?;
+    let mod_ok = |p: &ProbeRecord| match &m.spec_module {
+        Some(mm) => p.module == *mm,
+        None => true,
+    };
+
+    let span_size = |loc: [u32; 4]| -> u64 {
+        let dl = loc[2].saturating_sub(loc[0]) as u64;
+        let dc = loc[3].saturating_sub(loc[1]) as u64;
+        dl * 10_000 + dc
+    };
+
+    // Candidates starting on `line` (by `loc[0]` or `head_loc[0]`).
+    let mut starts: Vec<usize> = probes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| mod_ok(p) && (p.loc[0] == line || p.head_loc[0] == line))
+        .map(|(i, _)| i)
+        .collect();
+
+    if let Some(ref kh) = m.kind_hint {
+        let filtered: Vec<usize> = starts.iter().copied().filter(|&i| probes[i].kind == *kh).collect();
+        if !filtered.is_empty() {
+            starts = filtered;
+        }
+    }
+
+    if !starts.is_empty() {
+        // If annotation is on a `Def ==` header line without a specific non-action kind hint, prefer the `action` probe.
+        if m.spec_is_def_header && m.kind_hint.is_none() {
+            if let Some(&ai) = starts.iter().find(|&&i| probes[i].kind == "action") {
+                return Some(ai);
+            }
+        }
+        // Otherwise prefer non-action branch/arm/guard probes starting on this line, narrowest span first.
+        let non_action: Vec<usize> = starts.iter().copied().filter(|&i| probes[i].kind != "action").collect();
+        let pool = if !non_action.is_empty() && m.kind_hint.as_deref() != Some("action") {
+            non_action
+        } else {
+            starts
+        };
+        return pool.into_iter().min_by_key(|&i| (span_size(probes[i].loc), i));
+    }
+
+    // Fallback: narrowest probe whose span contains `line`.
+    let mut containing: Vec<usize> = probes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| mod_ok(p) && p.loc[0] > 0 && p.loc[0] <= line && line <= p.loc[2])
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(ref kh) = m.kind_hint {
+        let filtered: Vec<usize> = containing.iter().copied().filter(|&i| probes[i].kind == *kh).collect();
+        if !filtered.is_empty() {
+            containing = filtered;
+        }
+    }
+    if !containing.is_empty() {
+        return containing.into_iter().min_by_key(|&i| (span_size(probes[i].loc), i));
+    }
+    None
+}
+
+fn is_dead_finding_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "dead_action"
+            | "dead_branch"
+            | "shadowed_case_arm"
+            | "fruitless_branch"
+            | "unexercised_in_partial_run"
+    )
+}
+
+fn is_defensive_role(role: &str) -> bool {
+    matches!(role, "defensive" | "boundary" | "fault_handler")
+}
+
+struct BridgeItem {
+    verdict: &'static str,
+    severity: &'static str,
+    suppressed: bool,
+    spec_status: &'static str,
+    spec_confidence: String,
+    anchor: Option<String>,
+    owner: Option<String>,
+    probe_kind: Option<String>,
+    file: Option<String>,
+    lines: Option<(u32, u32)>,
+    symbol: Option<String>,
+    role: String,
+    source: String,
+    trace_hits: u64,
+    code_hits: u64,
+    lcov_matched: bool,
+    finding_kind: Option<String>,
+    caveats: Vec<String>,
+    message: String,
+}
+
+impl BridgeItem {
+    fn to_json(&self) -> Json {
+        let mut fields: Vec<(String, Json)> = vec![
+            ("verdict".into(), Json::Str(self.verdict.to_string())),
+            ("severity".into(), Json::Str(self.severity.to_string())),
+            ("suppressed".into(), Json::Bool(self.suppressed)),
+            ("specStatus".into(), Json::Str(self.spec_status.to_string())),
+            ("specConfidence".into(), Json::Str(self.spec_confidence.clone())),
+            ("role".into(), Json::Str(self.role.clone())),
+            ("source".into(), Json::Str(self.source.clone())),
+            ("traceHits".into(), Json::Int(self.trace_hits as i64)),
+            ("codeHits".into(), Json::Int(self.code_hits as i64)),
+            ("lcovMatched".into(), Json::Bool(self.lcov_matched)),
+        ];
+        if let Some(a) = &self.anchor {
+            fields.push(("anchor".into(), Json::Str(a.clone())));
+        }
+        if let Some(o) = &self.owner {
+            fields.push(("owner".into(), Json::Str(o.clone())));
+        }
+        if let Some(k) = &self.probe_kind {
+            fields.push(("probeKind".into(), Json::Str(k.clone())));
+        }
+        if let Some(f) = &self.file {
+            fields.push(("file".into(), Json::Str(f.clone())));
+        }
+        if let Some((s, e)) = self.lines {
+            fields.push(("lines".into(), Json::Arr(vec![Json::Int(s as i64), Json::Int(e as i64)])));
+        }
+        if let Some(sym) = &self.symbol {
+            fields.push(("symbol".into(), Json::Str(sym.clone())));
+        }
+        if let Some(fk) = &self.finding_kind {
+            fields.push(("findingKind".into(), Json::Str(fk.clone())));
+        }
+        fields.push((
+            "caveats".into(),
+            Json::Arr(self.caveats.iter().map(|c| Json::Str(c.clone())).collect()),
+        ));
+        fields.push(("message".into(), Json::Str(self.message.clone())));
+        Json::Obj(fields)
+    }
+}
+
+/// Evaluates whether a probe is dead in the spec analysis, returning `(is_dead, confidence, finding_kind, caveats)`.
+fn probe_spec_state(
+    probe: &ProbeRecord,
+    analysis: &AnalysisInput,
+    findings_by_anchor: &HashMap<String, Vec<usize>>,
+) -> (bool, String, Option<String>, Vec<String>) {
+    if let Some(indices) = findings_by_anchor.get(&probe.anchor) {
+        for &idx in indices {
+            let f = &analysis.findings[idx];
+            if is_dead_finding_kind(&f.kind) {
+                return (true, f.confidence.clone(), Some(f.kind.clone()), f.caveats.clone());
+            }
+        }
+    }
+    // Even if findings were filtered (e.g., mode=branches vs guards), inspect probe counters directly.
+    let dead_by_counter = probe.taken == 0 || (probe.kind == "action" && probe.yielded == 0);
+    if dead_by_counter {
+        let conf = if !analysis.exhaustive {
+            "partial".to_string()
+        } else if analysis.sweep_confirmed {
+            "sweep_confirmed".to_string()
+        } else {
+            "bounded".to_string()
+        };
+        let mut caveats = Vec::new();
+        if !analysis.exhaustive {
+            caveats.push("partial_run".to_string());
+        } else if !analysis.sweep_confirmed {
+            caveats.push("bounded_model".to_string());
+        }
+        return (true, conf, None, caveats);
+    }
+    let conf = if !analysis.exhaustive {
+        "partial".to_string()
+    } else if analysis.sweep_confirmed {
+        "sweep_confirmed".to_string()
+    } else {
+        "bounded".to_string()
+    };
+    (false, conf, None, vec![])
+}
+
+/// CLI entrypoint for `everystate bridge ...` (arguments after `bridge`).
+pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
+    let mut analysis_path: Option<String> = None;
+    let mut spec_paths: Vec<String> = Vec::new();
+    let mut map_paths: Vec<String> = Vec::new();
+    let mut trace_cov_paths: Vec<String> = Vec::new();
+    let mut lcov_paths: Vec<String> = Vec::new();
+    let mut fail_on = FailOn::Divergence;
+    let mut json = false;
+
+    let usage_err = |msg: &str| -> i32 {
+        host.print(&format!("Error: {}\n\n{}", msg, USAGE));
+        1
+    };
+
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        match a {
+            "-analysis" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => analysis_path = Some(v.clone()),
+                    None => return usage_err("-analysis requires a file path"),
+                }
+            }
+            "-spec" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => spec_paths.push(v.clone()),
+                    None => return usage_err("-spec requires a file path"),
+                }
+            }
+            "-map" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => map_paths.push(v.clone()),
+                    None => return usage_err("-map requires a file path"),
+                }
+            }
+            "-trace-cov" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => trace_cov_paths.push(v.clone()),
+                    None => return usage_err("-trace-cov requires a file path"),
+                }
+            }
+            "-lcov" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => lcov_paths.push(v.clone()),
+                    None => return usage_err("-lcov requires a file path"),
+                }
+            }
+            "-fail-on" => {
+                i += 1;
+                match argv.get(i).and_then(|v| FailOn::parse(v)) {
+                    Some(f) => fail_on = f,
+                    None => return usage_err("-fail-on expects divergence|dead|any|none"),
+                }
+            }
+            "-json" => json = true,
+            "-h" | "-help" | "--help" => {
+                host.print(USAGE);
+                return 0;
+            }
+            _ if a.starts_with('-') => return usage_err(&format!("unknown option {}", a)),
+            _ => return usage_err(&format!("unexpected argument {}", a)),
+        }
+        i += 1;
+    }
+
+    let analysis_file = match analysis_path {
+        Some(p) => p,
+        None => return usage_err("missing required -analysis FILE"),
+    };
+
+    let analysis_bytes = match host.read_file(&analysis_file) {
+        Ok(b) => b,
+        Err(e) => {
+            host.print(&format!("Error: cannot read analysis file {}: {}\n", analysis_file, e));
+            return 1;
+        }
+    };
+    let analysis_json = match parse_json(&String::from_utf8_lossy(&analysis_bytes)) {
+        Ok(j) => j,
+        Err(e) => {
+            host.print(&format!("Error: invalid JSON in {}: {}\n", analysis_file, e.message));
+            return 1;
+        }
+    };
+    let analysis = match load_analysis(&analysis_json) {
+        Ok(a) => a,
+        Err(e) => {
+            host.print(&format!("Error: {}: {}\n", analysis_file, e));
+            return 1;
+        }
+    };
+
+    let mut mappings: Vec<CodeMapping> = Vec::new();
+    for sp in &spec_paths {
+        let bytes = match host.read_file(sp) {
+            Ok(b) => b,
+            Err(e) => {
+                host.print(&format!("Error: cannot read spec file {}: {}\n", sp, e));
+                return 1;
+            }
+        };
+        mappings.extend(scan_spec_annotations(sp, &String::from_utf8_lossy(&bytes)));
+    }
+    for mp in &map_paths {
+        let bytes = match host.read_file(mp) {
+            Ok(b) => b,
+            Err(e) => {
+                host.print(&format!("Error: cannot read mapping file {}: {}\n", mp, e));
+                return 1;
+            }
+        };
+        let j = match parse_json(&String::from_utf8_lossy(&bytes)) {
+            Ok(j) => j,
+            Err(e) => {
+                host.print(&format!("Error: invalid JSON in {}: {}\n", mp, e.message));
+                return 1;
+            }
+        };
+        match load_map_json(&j) {
+            Ok(ms) => mappings.extend(ms),
+            Err(e) => {
+                host.print(&format!("Error: {}: {}\n", mp, e));
+                return 1;
+            }
+        }
+    }
+
+    let mut trace_hits: HashMap<String, TraceHit> = HashMap::new();
+    for tp in &trace_cov_paths {
+        let bytes = match host.read_file(tp) {
+            Ok(b) => b,
+            Err(e) => {
+                host.print(&format!("Error: cannot read trace coverage file {}: {}\n", tp, e));
+                return 1;
+            }
+        };
+        let j = match parse_json(&String::from_utf8_lossy(&bytes)) {
+            Ok(j) => j,
+            Err(e) => {
+                host.print(&format!("Error: invalid JSON in {}: {}\n", tp, e.message));
+                return 1;
+            }
+        };
+        if let Err(e) = load_trace_cov(&j, tp, &mut trace_hits) {
+            host.print(&format!("Error: {}\n", e));
+            return 1;
+        }
+    }
+
+    let mut lcov = LcovData::new();
+    for lp in &lcov_paths {
+        let bytes = match host.read_file(lp) {
+            Ok(b) => b,
+            Err(e) => {
+                host.print(&format!("Error: cannot read LCOV file {}: {}\n", lp, e));
+                return 1;
+            }
+        };
+        lcov.parse_into(&String::from_utf8_lossy(&bytes));
+    }
+
+    let mut findings_by_anchor: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, f) in analysis.findings.iter().enumerate() {
+        if let Some(a) = &f.anchor {
+            findings_by_anchor.entry(a.clone()).or_default().push(idx);
+        }
+    }
+
+    let mut items: Vec<BridgeItem> = Vec::new();
+    let mut covered_anchors: HashSet<String> = HashSet::new();
+
+    for m in &mappings {
+        let probe_idx = resolve_probe_index(m, &analysis.probes);
+        let (lcov_matched, code_hits, _, _) = lcov.query(&m.file, m.line_start, m.line_end);
+        let defensive = is_defensive_role(&m.role);
+
+        if let Some(pi) = probe_idx {
+            let p = &analysis.probes[pi];
+            covered_anchors.insert(p.anchor.clone());
+            let (spec_dead, spec_conf, finding_kind, caveats) = probe_spec_state(p, &analysis, &findings_by_anchor);
+            let t_hits = trace_hits.get(&p.anchor).map(|h| h.taken).unwrap_or(0);
+            let total_hits = t_hits.saturating_add(code_hits);
+
+            let (verdict, severity, suppressed, msg) = if spec_dead {
+                if t_hits > 0 || (!defensive && code_hits > 0) {
+                    (
+                        "spec_code_divergence",
+                        "error",
+                        false,
+                        format!(
+                            "Spec probe {} ({}) is dead in analysis, but observed {} trace hit(s) and {} LCOV hit(s) at {}:{}-{}.",
+                            p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
+                        ),
+                    )
+                } else if defensive {
+                    (
+                        "defensive_unmodeled",
+                        "info",
+                        true,
+                        format!(
+                            "Spec probe {} ({}) is dead in analysis, but {}:{}..{} has role '{}' (suppressed as unmodeled defensive code).",
+                            p.anchor, p.owner, m.file, m.line_start, m.line_end, m.role
+                        ),
+                    )
+                } else if !analysis.exhaustive || spec_conf == "partial" {
+                    (
+                        "unexercised_in_partial_run",
+                        "info",
+                        false,
+                        format!(
+                            "Spec probe {} ({}) was unexercised in a partial analysis run and has 0 trace/code hits at {}:{}-{}.",
+                            p.anchor, p.owner, m.file, m.line_start, m.line_end
+                        ),
+                    )
+                } else if spec_conf == "exact" || spec_conf == "sweep_confirmed" {
+                    (
+                        "dead_code_candidate",
+                        "warning",
+                        false,
+                        format!(
+                            "Spec probe {} ({}) is confirmed dead ({}) with 0 trace/code hits at {}:{}-{} (role '{}').",
+                            p.anchor, p.owner, spec_conf, m.file, m.line_start, m.line_end, m.role
+                        ),
+                    )
+                } else {
+                    (
+                        "bounded_dead_candidate",
+                        "info",
+                        false,
+                        format!(
+                            "Spec probe {} ({}) is dead within bounded model with 0 trace/code hits at {}:{}-{} (run analyze-sweep to confirm across bounds).",
+                            p.anchor, p.owner, m.file, m.line_start, m.line_end
+                        ),
+                    )
+                }
+            } else if total_hits == 0 {
+                (
+                    "untested_live_branch",
+                    "info",
+                    false,
+                    format!(
+                        "Spec probe {} ({}) is live in the spec (taken={}), but has 0 trace/code hits at {}:{}-{}.",
+                        p.anchor, p.owner, p.taken, m.file, m.line_start, m.line_end
+                    ),
+                )
+            } else {
+                (
+                    "covered",
+                    "ok",
+                    false,
+                    format!(
+                        "Spec probe {} ({}) is live and covered ({} trace hit(s), {} LCOV hit(s)) at {}:{}-{}.",
+                        p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
+                    ),
+                )
+            };
+
+            items.push(BridgeItem {
+                verdict,
+                severity,
+                suppressed,
+                spec_status: if spec_dead { "dead" } else { "live" },
+                spec_confidence: spec_conf,
+                anchor: Some(p.anchor.clone()),
+                owner: Some(p.owner.clone()),
+                probe_kind: Some(p.kind.clone()),
+                file: Some(m.file.clone()),
+                lines: Some((m.line_start, m.line_end)),
+                symbol: m.symbol.clone(),
+                role: m.role.clone(),
+                source: m.source.clone(),
+                trace_hits: t_hits,
+                code_hits,
+                lcov_matched,
+                finding_kind,
+                caveats,
+                message: msg,
+            });
+        } else {
+            // Mapping did not resolve to any probe in analysis.json.
+            items.push(BridgeItem {
+                verdict: "unmatched_mapping",
+                severity: "warning",
+                suppressed: false,
+                spec_status: "unknown",
+                spec_confidence: "unknown".to_string(),
+                anchor: m.anchor.clone(),
+                owner: None,
+                probe_kind: m.kind_hint.clone(),
+                file: Some(m.file.clone()),
+                lines: Some((m.line_start, m.line_end)),
+                symbol: m.symbol.clone(),
+                role: m.role.clone(),
+                source: m.source.clone(),
+                trace_hits: 0,
+                code_hits,
+                lcov_matched,
+                finding_kind: None,
+                caveats: vec![],
+                message: format!(
+                    "Code mapping {}:{}..{} could not be matched to any probe in {}.",
+                    m.file, m.line_start, m.line_end, analysis_file
+                ),
+            });
+        }
+    }
+
+    // Also catch any unmapped spec-dead probe that was actually executed in `-trace-cov`.
+    for p in &analysis.probes {
+        if covered_anchors.contains(&p.anchor) {
+            continue;
+        }
+        let t_hits = trace_hits.get(&p.anchor).map(|h| h.taken).unwrap_or(0);
+        if t_hits == 0 {
+            continue;
+        }
+        let (spec_dead, spec_conf, finding_kind, caveats) = probe_spec_state(p, &analysis, &findings_by_anchor);
+        if spec_dead {
+            items.push(BridgeItem {
+                verdict: "spec_code_divergence",
+                severity: "error",
+                suppressed: false,
+                spec_status: "dead",
+                spec_confidence: spec_conf,
+                anchor: Some(p.anchor.clone()),
+                owner: Some(p.owner.clone()),
+                probe_kind: Some(p.kind.clone()),
+                file: None,
+                lines: None,
+                symbol: None,
+                role: "unmapped".to_string(),
+                source: "trace-cov".to_string(),
+                trace_hits: t_hits,
+                code_hits: 0,
+                lcov_matched: false,
+                finding_kind,
+                caveats,
+                message: format!(
+                    "Unmapped spec probe {} ({}) is dead in analysis, but trace coverage recorded {} hit(s).",
+                    p.anchor, p.owner, t_hits
+                ),
+            });
+        }
+    }
+
+    let count_verdict = |v: &str| items.iter().filter(|it| it.verdict == v).count();
+    let divergences = count_verdict("spec_code_divergence");
+    let dead_candidates = count_verdict("dead_code_candidate");
+    let bounded_dead = count_verdict("bounded_dead_candidate");
+    let defensive_suppressed = count_verdict("defensive_unmodeled");
+    let untested_live = count_verdict("untested_live_branch");
+    let covered = count_verdict("covered");
+    let unmatched = count_verdict("unmatched_mapping");
+
+    let exit_code = match fail_on {
+        FailOn::Divergence if divergences > 0 => EXIT_DIVERGENCE,
+        FailOn::Dead if dead_candidates > 0 => EXIT_DEAD_CANDIDATE,
+        FailOn::Any if divergences > 0 => EXIT_DIVERGENCE,
+        FailOn::Any if dead_candidates > 0 => EXIT_DEAD_CANDIDATE,
+        _ => 0,
+    };
+
+    if json {
+        let out = Json::Obj(vec![
+            ("schemaVersion".into(), Json::Int(1)),
+            ("exhaustive".into(), Json::Bool(analysis.exhaustive)),
+            ("sweepConfirmed".into(), Json::Bool(analysis.sweep_confirmed)),
+            (
+                "summary".into(),
+                Json::Obj(vec![
+                    ("total".into(), Json::Int(items.len() as i64)),
+                    ("specCodeDivergence".into(), Json::Int(divergences as i64)),
+                    ("deadCodeCandidates".into(), Json::Int(dead_candidates as i64)),
+                    ("boundedDeadCandidates".into(), Json::Int(bounded_dead as i64)),
+                    ("defensiveUnmodeled".into(), Json::Int(defensive_suppressed as i64)),
+                    ("untestedLiveBranches".into(), Json::Int(untested_live as i64)),
+                    ("covered".into(), Json::Int(covered as i64)),
+                    ("unmatchedMappings".into(), Json::Int(unmatched as i64)),
+                ]),
+            ),
+            ("items".into(), Json::Arr(items.iter().map(|it| it.to_json()).collect())),
+        ]);
+        host.print(&format!("{}\n", out.text()));
+    } else {
+        host.print(&format!(
+            "Bridge summary: {} item(s) (divergence={}, dead_candidate={}, bounded_dead={}, defensive={}, untested_live={}, covered={}, unmatched={})\n",
+            items.len(),
+            divergences,
+            dead_candidates,
+            bounded_dead,
+            defensive_suppressed,
+            untested_live,
+            covered,
+            unmatched
+        ));
+        for it in &items {
+            host.print(&format!("  [{}] ({}) {}\n", it.verdict, it.severity, it.message));
+        }
+    }
+
+    exit_code
+}
