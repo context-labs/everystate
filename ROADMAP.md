@@ -30,8 +30,9 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
 
 ## Wave 3: Persistent Graph Platform & Deterministic Simulation Testing
 
-6. **Canonical SQLite State Graph & `everystate probe` (`src/store.rs`, `src/probe.rs`)**
-   - Self-contained cross-run SQLite graph (`meta`, `strings`, `states`, `edges`, `actions`) with checkpoint/resume, batch candidate-invariant screening, and 1-step inductiveness checks (`Inv /\ Next => Inv'`).
+6. **Canonical SQLite State Graph & `everystate probe` (implemented in `src/probe.rs`)**
+   - Self-contained cross-run SQLite graph (`meta`, `vars`, `actions`, `states`, `edges`) with lossless `GLOBAL_STRS`-independent canonical JSON (`value_to_json` / `json_to_value`), built via `everystate -save-graph FILE.db` or `everystate probe --build FILE.db`.
+   - Offline graph probing without re-exploring the state space: graph/variable/action `-stats` (scalar bounds, distinct counts, set/sequence/function cardinalities, dead actions), batch `-inv` candidate invariant screening with vacuity detection and shortest BFS counterexample reconstruction from `states.parent`, and 1-step `-inductive` checks (`Init => Inv`, `Inv /\ Next => Inv'`) emitting concrete CTIs `(preState, action, postState)`.
 
 7. **`everystate schedule` & Live Stepper Oracle (`src/schedule.rs`, `src/wasm.rs`)**
    - Deterministic interleaving/fault schedule export for DST harnesses (`turmoil`, `madsim`, Go/TS simulators) and a stateful WASM/JSON-RPC stepper (`init`, `enabled`, `step`, `checkInvariants`) for property-based testing.
