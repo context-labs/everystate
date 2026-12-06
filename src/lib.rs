@@ -27,13 +27,16 @@ pub mod par;
 pub mod parser;
 pub mod pcal;
 pub mod pprint;
+pub mod schedule;
 pub mod simulate;
 pub mod stdlib;
 pub mod stepcache;
 mod stepmemo;
+pub mod stepper;
 pub mod store;
 pub mod tlcstrings;
 pub mod tshash;
 pub mod value;
+pub mod witness;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

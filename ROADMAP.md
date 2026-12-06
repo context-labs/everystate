@@ -11,9 +11,9 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
    - Synthesizes shortest BFS `conform`-compatible JSONL witnesses for every uncovered reachable action, terminal state, and transition (with `-witness-dir` and `-consolidate`).
    - Runs spec-level AST mutation testing (`-mutate`) with equivalent-mutant filtering and separated positive (strengthen/effect) vs negative (weaken) kill scores.
 
-2. **`everystate witness` (planned: `src/witness.rs`)**
-   - Targeted reachability without editing `.tla`/`.cfg`: `everystate witness -pred "expr" [-avoid "expr"] [-faults A,B] [-k N] SPEC[.tla]`.
-   - 0-1 BFS / lexicographic Dijkstra minimizing fault actions first, then hop count.
+2. **`everystate witness` (implemented in `src/witness.rs`)**
+   - Targeted reachability without editing `.tla`/`.cfg`: `everystate witness -pred "expr" [-avoid "expr"] [-faults A,B] [-k N] [-out DIR] SPEC[.tla]`.
+   - Exact O(V + E) layered 0-1 BFS minimizing fault actions first, then hop count, plus `-cover-actions` and `-cover-edges` minimal covering trace suites with `conform`-ready JSONL export.
 
 3. **`everystate -analyze` + `everystate bridge` (planned: `src/analyze.rs`, `src/bridge.rs`)**
    - Sub-branch `ProbeTable` instrumentation across `Next` disjuncts, `IF/THEN/ELSE`, `CASE` (including `shadowed_case_arm`), `Guard` conjuncts (`always_true_guard`, `fruitless_branch`), invariant vacuity (`P => Q` antecedent never true, `\A` over empty domains), and static/dynamic variable read-write liveness.
@@ -33,5 +33,6 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
 6. **Canonical SQLite State Graph & `everystate probe` (`src/store.rs`, `src/probe.rs`)**
    - Self-contained cross-run SQLite graph (`meta`, `strings`, `states`, `edges`, `actions`) with checkpoint/resume, batch candidate-invariant screening, and 1-step inductiveness checks (`Inv /\ Next => Inv'`).
 
-7. **`everystate schedule` & Live Stepper Oracle (`src/schedule.rs`, `src/wasm.rs`)**
-   - Deterministic interleaving/fault schedule export for DST harnesses (`turmoil`, `madsim`, Go/TS simulators) and a stateful WASM/JSON-RPC stepper (`init`, `enabled`, `step`, `checkInvariants`) for property-based testing.
+7. **`everystate schedule` & Live Stepper Oracle (implemented in `src/schedule.rs`, `src/stepper.rs`, `src/wasm.rs`)**
+   - Deterministic interleaving/fault schedule export (`-target actions|pairs|boundaries`, `-faults`, `-max-schedules`, `-max-states`, `-max-depth`, `-json`) for DST harnesses (`turmoil`, `madsim`, Go/TS simulators) with fault-minimizing shortest paths and greedy set cover.
+   - Live stateful oracle over CLI stdin/stdout JSON-RPC (`everystate stepper`) and WASM exports (`es_stepper_new`, `es_stepper_call`, `es_stepper_free`, `createStepper` / `Stepper`) exposing `init`, `enabled`, `step`, `checkInvariants`, `state`, `reset`, `trace`, and `quit`.

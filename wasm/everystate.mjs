@@ -203,6 +203,102 @@ export function conform(input) {
 }
 
 /**
+ * Live stateful TLA+ oracle wrapping a dedicated WebAssembly instance with one Model and one Checker.
+ */
+export class Stepper {
+  constructor(ex, put, readResult) {
+    this._ex = ex;
+    this._put = put;
+    this._readResult = readResult;
+    this._id = 0;
+    this._freed = false;
+  }
+
+  _call(method, params) {
+    if (this._freed) throw new Error('everystate: stepper has been freed');
+    const req = JSON.stringify(params === undefined ? { id: ++this._id, method } : { id: ++this._id, method, params });
+    let len;
+    try {
+      len = this._ex.es_stepper_call(...this._put(req));
+    } catch (e) {
+      if (isStackOverflow(e)) throw new Error(STACK_MESSAGE);
+      throw e;
+    }
+    const resp = this._readResult();
+    if (len < 0 || !resp.ok) throw new Error(resp.error ?? 'stepper call failed');
+    return resp.result;
+  }
+
+  init(index) {
+    return this._call('init', index === undefined ? {} : { index });
+  }
+
+  enabled() {
+    return this._call('enabled');
+  }
+
+  step(opts) {
+    const params = typeof opts === 'number' ? { index: opts } : opts;
+    return this._call('step', params);
+  }
+
+  checkInvariants(state) {
+    return this._call('checkInvariants', state === undefined ? {} : { state });
+  }
+
+  state() {
+    return this._call('state');
+  }
+
+  reset(index) {
+    return this._call('reset', index === undefined ? {} : { index });
+  }
+
+  trace() {
+    return this._call('trace');
+  }
+
+  free() {
+    if (this._freed) return;
+    this._freed = true;
+    this._ex.es_stepper_free();
+  }
+}
+
+/**
+ * Create a live stateful stepper oracle in its own WebAssembly instance.
+ * Accepts either `(spec, cfg, modules?)` or `{ root, modules, config, print? }`.
+ * @param {string | {root: string, modules: Record<string,string>, config: string, print?: (line: string) => void}} specOrInput
+ * @param {string} [cfg]
+ * @param {Record<string,string>} [modules]
+ * @returns {Stepper}
+ */
+export function createStepper(specOrInput, cfg, modules) {
+  let spec, config, modMap, print;
+  if (typeof specOrInput === 'object' && specOrInput !== null) {
+    spec = specOrInput.root;
+    config = specOrInput.config;
+    modMap = specOrInput.modules ?? {};
+    print = specOrInput.print;
+  } else {
+    spec = String(specOrInput);
+    config = String(cfg);
+    modMap = modules ?? {};
+    print = undefined;
+  }
+  const { ex, put, result: read } = instantiate({ modules: modMap, print });
+  if (!ex.es_stepper_new) throw new Error('everystate: this everystate.wasm was built before stepper support; rebuild it (sh wasm/build.sh).');
+  const readResult = () => read(ex.es_result_ptr() >>> 0);
+  const handle = ex.es_stepper_new(...put(spec), ...put(config), 0, 0);
+  if (handle < 0) {
+    const err = readResult();
+    if (err.status === 'setup-error') throw new TlaError(err.message, err.kind);
+    throw new Error(err.message ?? err.error ?? 'failed to initialize stepper');
+  }
+  return new Stepper(ex, put, readResult);
+}
+
+/**
  * Like `check`, but (under Node) runs in a worker thread with a large call stack, because WebAssembly
  * recursion uses the JavaScript engine's stack: the default ~1 MB allows roughly 500-1000 nested TLA+
  * operator applications, 256 MB allows the evaluator's own limit of 6000. Elsewhere it falls back to `check`.
