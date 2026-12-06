@@ -145,7 +145,7 @@ impl StepMemo {
     pub(crate) fn of(ev: &Evaluator, p: &Pred, nvars: usize, props: usize) -> Option<StepMemo> {
         let E::Op(K::BoxAct, a) = &p.e.e else { return None };
         let reads = |n: N| {
-            let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+            let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000, for_coi: false };
             let list = |m: &[bool]| m.iter().enumerate().filter(|x| *x.1).map(|x| x.0 as u32).collect::<Vec<u32>>();
             r.expr(n, false, &p.ctx).then(|| (list(&r.out[0]), list(&r.out[1])))
         };
@@ -161,7 +161,7 @@ impl StepMemo {
     /// For a predicate on one state (a conjunct of an invariant), asked about the state a step leads
     /// to. None as for `of`. `props`: how many such predicates the model has.
     pub(crate) fn of_state(ev: &Evaluator, e: N, ctx: &C, nvars: usize, props: usize) -> Option<StepMemo> {
-        let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000 };
+        let mut r = Reads { ev, seen: HashSet::new(), under: HashMap::new(), keep: vec![], bound: vec![], entry: false, params: (&[], vec![]), out: [vec![false; nvars], vec![false; nvars]], left: 100_000, for_coi: false };
         if !r.expr(e, false, ctx) || r.out[1].contains(&true) {
             return None;
         }
@@ -269,6 +269,49 @@ pub(crate) fn conjuncts(ev: &Evaluator, e: N, ctx: &C, depth: u32, out: &mut Vec
     }
 }
 
+/// Collects `(unprimed_vars, primed_vars)` referenced by `e` under `ctx` for cone-of-influence
+/// slicing (`explain.rs`). Skips `UNCHANGED` and `v' = v` frame clauses so unchanged variables do
+/// not pollute the slice.
+pub(crate) fn coi_reads(ev: &Evaluator, e: N, ctx: &C, nvars: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut r = Reads {
+        ev,
+        seen: HashSet::new(),
+        under: HashMap::new(),
+        keep: vec![],
+        bound: vec![],
+        entry: false,
+        params: (&[], vec![]),
+        out: [vec![false; nvars], vec![false; nvars]],
+        left: 100_000,
+        for_coi: true,
+    };
+    let list = |m: &[bool]| m.iter().enumerate().filter(|x| *x.1).map(|x| x.0 as u32).collect::<Vec<u32>>();
+    r.expr(e, false, ctx).then(|| (list(&r.out[0]), list(&r.out[1])))
+}
+
+fn plain_var_idx(n: &Node) -> Option<usize> {
+    match &n.e {
+        E::App { args, r, .. } if args.is_empty() => match r.get() {
+            Res::Decl(d) if d.is_var => usize::try_from(d.idx.get()).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn primed_var_idx(n: &Node) -> Option<usize> {
+    match &n.e {
+        E::Op(K::Prime, a) if a.len() == 1 => plain_var_idx(&a[0]),
+        _ => None,
+    }
+}
+
+fn is_self_frame(a: &[Node]) -> bool {
+    a.len() == 2
+        && ((primed_var_idx(&a[0]).is_some() && primed_var_idx(&a[0]) == plain_var_idx(&a[1]))
+            || (primed_var_idx(&a[1]).is_some() && primed_var_idx(&a[1]) == plain_var_idx(&a[0])))
+}
+
 /// Which variables evaluating an expression on a step may read: `out[0]` in the first state, `out[1]`
 /// in the second. It follows what the evaluator would: definitions, the substitutions of an instance,
 /// and what the names of a context stand for.
@@ -291,6 +334,8 @@ struct Reads<'a> {
     out: [Vec<bool>; 2],
     /// expressions it may still look at
     left: u32,
+    /// cone-of-influence mode: skip frame clauses (`UNCHANGED`, `v' = v`) and accept effectful builtins
+    for_coi: bool,
 }
 fn at(c: &C) -> usize {
     c.as_ref().map_or(0, |c| Rc::as_ptr(c) as usize)
@@ -305,9 +350,17 @@ impl Reads<'_> {
         self.left -= 1;
         match &n.e {
             E::Op(K::Prime, a) => self.expr(&a[0], true, ctx),
+            E::Op(K::Unchanged, _) if self.for_coi => true,
+            E::Op(K::Eq, a) if self.for_coi && !primed && is_self_frame(a) => true,
             E::Op(K::Unchanged, a) => !primed && self.expr(&a[0], false, ctx) && self.expr(&a[0], true, ctx),
             E::Op(K::BoxAct | K::AngleAct, a) => !primed && self.expr(&a[0], false, ctx) && self.expr(&a[1], false, ctx) && self.expr(&a[1], true, ctx),
-            E::Op(K::Enabled | K::Cdot | K::Always | K::Eventually | K::LeadsTo | K::Wf | K::Sf | K::Guarantee, _) => false,
+            E::Op(K::Enabled | K::Cdot | K::Always | K::Eventually | K::LeadsTo | K::Wf | K::Sf | K::Guarantee, a) => {
+                if self.for_coi {
+                    a.iter().all(|x| self.expr(x, primed, ctx))
+                } else {
+                    false
+                }
+            }
             E::TQuant { .. } | E::StepRef | E::AssumeProve => false,
             E::Quant { bounds, body, .. } | E::FnDef { bounds, body, .. } => self.bind(&bounds.iter().collect::<Vec<_>>(), body, primed, ctx),
             E::SetMap { e, bounds } => self.bind(&bounds.iter().collect::<Vec<_>>(), e, primed, ctx),
@@ -445,7 +498,7 @@ impl Reads<'_> {
             _ => d,
         };
         if d.builtin.get().is_some() {
-            return crate::compile::builtin_same_again(d).then(Vec::new);
+            return (self.for_coi || crate::compile::builtin_same_again(d)).then(Vec::new);
         }
         if let Some(inst) = &d.inst {
             if inst.nparams > 0 {

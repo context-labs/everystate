@@ -15,6 +15,7 @@ pub mod compile;
 pub mod conform;
 pub mod diff;
 pub mod eval;
+pub mod explain;
 pub mod hashcons;
 pub mod host;
 pub mod intern;

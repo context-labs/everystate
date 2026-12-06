@@ -27,6 +27,11 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
    ├─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
 <<<<<<< HEAD
+   └─ explain.rs          `everystate explain` + `-difftrace`: structural diffs, COI slicing, causal pivot, shrinking
+||||||| d506c50
+   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+=======
+<<<<<<< HEAD
    └─ diff.rs             `everystate diff`: semantic spec diff across isolated checks
 ||||||| d506c50
    └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
@@ -38,6 +43,7 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
 =======
    └─ witness.rs          `everystate witness`: targeted reachability, fault-minimizing 0-1 BFS, covering suites
+>>>>>>> origin/main
 >>>>>>> origin/main
 >>>>>>> origin/main
 
@@ -98,7 +104,7 @@ the string table and the settings as well as for the memory.
 |---|---|
 | `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
-| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `witness`, `diff`, `schedule`, `stepper`, and `pcal` subcommands. |
+| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces (`-difftrace` structural deltas), `-tool` framing, `-dump`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `witness`, `explain`, `diff`, `schedule`, `stepper`, and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
 | `src/lexer.rs` | Tokens for one source file. |
 | `src/parser.rs` | Recursive descent with precedence climbing and column-sensitive junction lists. Reports SANY's precedence conflicts. Proofs are parsed and dropped. A label is not a node: it is recorded on the node it labels (`Node::wraps`). Nor are parentheses: an expression keeps its own position inside them and where the outermost one opens (`Node::paren`), and an expression whose first operand is in parentheses begins at that parenthesis, as in SANY (TLC locates the action `(A) /\ B` there). |
@@ -125,6 +131,7 @@ the string table and the settings as well as for the memory.
 | `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). Also exposes multi-parent accepting DAG analysis (`analyze_trace_with_checker`) and custom-action checks (`check_obs_with_actions`) for `audit`. |
 | `src/audit.rs` | `everystate audit`: single-pass bounded state-graph builder (`CoverageGraph`) and multi-trace test suite auditor. Classifies dead/impossible/vacuous tests and dead spec actions, computes exact `may`/`must` coverage attribution and minimal set-cover redundancy rankings, synthesizes `conform`-ready BFS witnesses for uncovered gaps, and runs AST-level spec mutation testing (`-mutate`). |
 | `src/witness.rs` | `everystate witness`: targeted reachability (`-pred`, `-avoid`) via in-memory root-module predicate injection, exact O(V + E) layered 0-1 BFS minimizing `(fault_count, hop_count)` (`-faults`), multi-target `-k N` witness extraction, minimal covering suites (`-cover-actions`, `-cover-edges`), and `VIEW`/`SYMMETRY`-safe `conform`-ready JSONL export (`-out`). |
+| `src/explain.rs` | `everystate explain` and `-difftrace`: recursive structural diffs (`ValueDiff`) for records, functions, sets, sequences, and scalars; backward cone-of-influence (COI) slicing via `stepmemo::coi_reads`; O(V + E) backward-attractor causal pivot ("point of no return") with safe alternative actions; and greedy `CONSTANTS` bound shrinking (`-shrink`) via isolated child subprocesses (`Host::exec` / `Host::install`). |
 | `src/diff.rs` | `everystate diff Old.tla New.tla`: semantic spec diffing across two isolated `--dump-canonical` subprocesses (`Host::exec` / `Host::install`) to preserve one-check-per-process string interning. Serializes `GLOBAL_STRS`-independent canonical state/edge snapshots and runs pure wasm32-compatible diff analysis (`diff_snapshots`) for variable schema deltas, projected reachable/lost states with shortest BFS witnesses, refinement modulo stuttering, action liveness deltas, and safety/deadlock regressions. |
 | `src/schedule.rs` | `everystate schedule`: deterministic interleaving and fault schedule exporter for DST harnesses. Runs bounded BFS with recorded real steps, computes fault-minimizing shortest paths (lexicographic Dijkstra), and applies greedy set cover for `actions`, `pairs`, and `boundaries` targets. |
 | `src/stepper.rs` | `everystate stepper` and WASM stateful oracle: owns a single `Model` and `Checker` per session (keeping `hashcons` intact) and serves `init`, `enabled`, `step`, `checkInvariants`, `state`, `reset`, `trace`, and `quit` over newline-delimited JSON-RPC. |
