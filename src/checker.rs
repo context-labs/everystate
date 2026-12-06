@@ -2712,6 +2712,17 @@ impl<'a> Checker<'a> {
         }
         None
     }
+    /// Evaluates every invariant on `s` in configuration order, ignoring `skip_invariants` (used by
+    /// `everystate diff` to inspect safety across the full bounded graph without stopping BFS early).
+    pub fn check_invariants(&self, s: &StateRef) -> Option<(usize, R<bool>)> {
+        for i in 0..self.model.invariants.len() {
+            match self.eval_invariant(i, s) {
+                Ok(true) => {}
+                other => return Some((i, other)),
+            }
+        }
+        None
+    }
     /// An invariant in a state where those before it hold: compiled code when there is some and it
     /// succeeds, else the tree-walker.
     fn eval_invariant(&self, i: usize, s: &StateRef) -> R<bool> {

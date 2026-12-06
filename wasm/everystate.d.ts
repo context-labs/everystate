@@ -172,3 +172,75 @@ export interface PlusCalTranslation {
  * Pure: no file is read or written (so no .cfg and no .old file).
  */
 export function translatePlusCal(source: string, options?: string[] | PlusCalOptions): PlusCalTranslation;
+
+export interface StepperInput {
+  root: string;
+  modules: Record<string, string>;
+  config: string;
+  print?: (line: string) => void;
+}
+export interface StepperInitState {
+  index: number;
+  state: Record<string, unknown>;
+}
+export interface StepperInitResult {
+  initStates: StepperInitState[];
+  selectedIndex: number;
+  vars: string[];
+  actions: string[];
+  invariants: string[];
+}
+export interface StepperTransition {
+  index: number;
+  action: string;
+  params?: unknown[];
+  nextState: Record<string, unknown>;
+}
+export interface StepperEnabledResult {
+  state: Record<string, unknown>;
+  transitions: StepperTransition[];
+}
+export type StepperStepOptions =
+  | number
+  | { index: number }
+  | { action: string; params?: unknown[] | Record<string, unknown>; nextState?: Record<string, unknown> };
+export interface StepperStepResult {
+  ok: true;
+  step: number;
+  action: string;
+  params?: unknown[];
+  state: Record<string, unknown>;
+  invariantsOk: boolean;
+  violatedInvariants: string[];
+}
+export interface StepperInvariantsResult {
+  ok: boolean;
+  violated: string[];
+}
+export interface StepperStateResult {
+  step: number;
+  state: Record<string, unknown> | null;
+  historyLen: number;
+}
+export interface StepperResetResult {
+  index: number;
+  step: number;
+  state: Record<string, unknown>;
+}
+export interface StepperTraceStep {
+  action: string | null;
+  params?: unknown[];
+  state: Record<string, unknown>;
+}
+export class Stepper {
+  init(index?: number): StepperInitResult;
+  enabled(): StepperEnabledResult;
+  step(opts: StepperStepOptions): StepperStepResult;
+  checkInvariants(state?: Record<string, unknown>): StepperInvariantsResult;
+  state(): StepperStateResult;
+  reset(index?: number): StepperResetResult;
+  trace(): StepperTraceStep[];
+  free(): void;
+}
+export function createStepper(spec: string, cfg: string, modules?: Record<string, string>): Stepper;
+export function createStepper(input: StepperInput): Stepper;
