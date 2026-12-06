@@ -24,10 +24,42 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    │    └ par.rs          the same search on several threads (-workers N)
    ├─ liveness.rs         temporal properties, on the state graph the search recorded
    ├─ simulate.rs         -simulate, -generate: random behaviours
+<<<<<<< HEAD
    ├─ analyze.rs          -analyze / analyze-sweep: sub-branch probes, vacuity, variable liveness, static checks
    ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec? (+ -coverage-out)
    ├─ bridge.rs           `everystate bridge`: 3-way join of spec analysis, @code/-map anchors, trace-cov, and LCOV
+||||||| d506c50
+   ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
+=======
+   ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
+   ├─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+<<<<<<< HEAD
+   └─ probe.rs            `everystate probe` / `-save-graph`: canonical SQLite state graph, offline probing, stats
+||||||| d506c50
+>>>>>>> origin/main
    └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+=======
+<<<<<<< HEAD
+   └─ explain.rs          `everystate explain` + `-difftrace`: structural diffs, COI slicing, causal pivot, shrinking
+||||||| d506c50
+   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+=======
+<<<<<<< HEAD
+   └─ diff.rs             `everystate diff`: semantic spec diff across isolated checks
+||||||| d506c50
+   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+=======
+<<<<<<< HEAD
+   ├─ schedule.rs         `everystate schedule`: deterministic DST interleaving and fault schedule export
+   └─ stepper.rs          `everystate stepper` + WASM stepper: live stateful JSON-RPC oracle
+||||||| d506c50
+   └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
+=======
+   └─ witness.rs          `everystate witness`: targeted reachability, fault-minimizing 0-1 BFS, covering suites
+>>>>>>> origin/main
+>>>>>>> origin/main
+>>>>>>> origin/main
+>>>>>>> origin/main
 
 eval.rs (tree-walker), compile.rs (compiled plans), stepcache.rs: how successors and predicates are computed
 value.rs, intern.rs: values and strings          stdlib.rs, community.rs: operators implemented in Rust
@@ -86,7 +118,7 @@ the string table and the settings as well as for the memory.
 |---|---|
 | `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
-| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces, `-tool` framing, `-dump`, `-json`, `-analyze` flags, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `analyze-sweep`, `bridge`, and `pcal` subcommands. |
+| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces (`-difftrace` structural deltas), `-tool` framing, `-dump`, `-save-graph`, `-json`, `-analyze` flags, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `witness`, `analyze-sweep`, `bridge`, `explain`, `diff`, `probe`, `schedule`, `stepper`, and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
 | `src/lexer.rs` | Tokens for one source file. |
 | `src/parser.rs` | Recursive descent with precedence climbing and column-sensitive junction lists. Reports SANY's precedence conflicts. Proofs are parsed and dropped. A label is not a node: it is recorded on the node it labels (`Node::wraps`). Nor are parentheses: an expression keeps its own position inside them and where the outermost one opens (`Node::paren`), and an expression whose first operand is in parentheses begins at that parenthesis, as in SANY (TLC locates the action `(A) /\ B` there). |
@@ -114,12 +146,18 @@ the string table and the settings as well as for the memory.
 | `src/analyze.rs` | `everystate -analyze` and `everystate analyze-sweep`: deterministic pre-order AST `ProbeTable` (actions, `\/` branches, `IF/THEN/ELSE`, `CASE` arms with `shadowed_case_arm` detection, action guards, `=>` antecedents, quantifier domains), `fruitless_branch` tracking via top-level successor emission, static read/write variable liveness and unused-definition analysis, dynamic variable constancy/mutation tracking, contrarian caveat stamping (bounded, symmetry, view, constraint, PlusCal, partial-run downgrade), and multi-config bound sweeps (`sweep_confirmed`). Zero overhead when disabled; routes through `eval.rs` tree-walker with `plans = None` and `flat = false` when enabled. |
 | `src/bridge.rs` | `everystate bridge`: 3-way join of spec analysis JSON, inline `\* @code` TLA+ comments and/or external `-map` JSON anchors, `conform -coverage-out` trace probe hits, and optional LCOV line coverage. Emits `dead_code_candidate`, `bounded_dead_candidate`, `defensive_unmodeled`, `untested_live_branch`, and `spec_code_divergence` verdicts (exit 23 on divergence, exit 24 on dead candidates). |
 | `src/audit.rs` | `everystate audit`: single-pass bounded state-graph builder (`CoverageGraph`) and multi-trace test suite auditor. Classifies dead/impossible/vacuous tests and dead spec actions, computes exact `may`/`must` coverage attribution and minimal set-cover redundancy rankings, synthesizes `conform`-ready BFS witnesses for uncovered gaps, and runs AST-level spec mutation testing (`-mutate`). |
+| `src/witness.rs` | `everystate witness`: targeted reachability (`-pred`, `-avoid`) via in-memory root-module predicate injection, exact O(V + E) layered 0-1 BFS minimizing `(fault_count, hop_count)` (`-faults`), multi-target `-k N` witness extraction, minimal covering suites (`-cover-actions`, `-cover-edges`), and `VIEW`/`SYMMETRY`-safe `conform`-ready JSONL export (`-out`). |
+| `src/explain.rs` | `everystate explain` and `-difftrace`: recursive structural diffs (`ValueDiff`) for records, functions, sets, sequences, and scalars; backward cone-of-influence (COI) slicing via `stepmemo::coi_reads`; O(V + E) backward-attractor causal pivot ("point of no return") with safe alternative actions; and greedy `CONSTANTS` bound shrinking (`-shrink`) via isolated child subprocesses (`Host::exec` / `Host::install`). |
+| `src/diff.rs` | `everystate diff Old.tla New.tla`: semantic spec diffing across two isolated `--dump-canonical` subprocesses (`Host::exec` / `Host::install`) to preserve one-check-per-process string interning. Serializes `GLOBAL_STRS`-independent canonical state/edge snapshots and runs pure wasm32-compatible diff analysis (`diff_snapshots`) for variable schema deltas, projected reachable/lost states with shortest BFS witnesses, refinement modulo stuttering, action liveness deltas, and safety/deadlock regressions. |
+| `src/probe.rs` | `everystate probe` and `-save-graph`: canonical cross-run SQLite state graph (`meta`, `vars`, `actions`, `states`, `edges`, gated under feature `sqlite`) using lossless `GLOBAL_STRS`-independent JSON (`value_to_json` / `json_to_value`), plus offline `-stats` summaries, batch `-inv` candidate invariant screening with vacuity checks and shortest BFS counterexamples, and 1-step `-inductive` checks (`Init => Inv`, `Inv /\ Next => Inv'`) with concrete CTIs. |
+| `src/schedule.rs` | `everystate schedule`: deterministic interleaving and fault schedule exporter for DST harnesses. Runs bounded BFS with recorded real steps, computes fault-minimizing shortest paths (lexicographic Dijkstra), and applies greedy set cover for `actions`, `pairs`, and `boundaries` targets. |
+| `src/stepper.rs` | `everystate stepper` and WASM stateful oracle: owns a single `Model` and `Checker` per session (keeping `hashcons` intact) and serves `init`, `enabled`, `step`, `checkInvariants`, `state`, `reset`, `trace`, and `quit` over newline-delimited JSON-RPC. |
 | `src/pprint.rs` | Port of TLC's value pretty-printer (line breaking at 80 columns): states, what Print and PrintT print, and the values in the messages that are worded as TLC's (`pfmt`). |
 | `src/tlcstrings.rs` | The strings TLC has in its table besides a specification's own, in its order: its built-in tables and the tokens of its standard modules (see "String order"). |
 | `src/tshash.rs` | The node identifiers of `-dump dot`, kept bit-identical to the earlier TypeScript engine. |
 | `src/pcal/` | Port of the Java PlusCal translator, class by class (`tokenize`, `parse`, `symtab`, `explode`, `gen`, `trans`); output is byte-identical, including layout and checksums. |
-| `src/wasm.rs` | The exported WebAssembly functions (`es_check`, `es_check_stored`, `es_simulate`, `es_conform`, `es_pcal`), and the state store's SQL run by JavaScript (`JsSql`). |
-| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module; every call runs in a fresh instance (see "One check per process"), and `checkAsync` in a worker thread that is handed the compiled module. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
+| `src/wasm.rs` | The exported WebAssembly functions (`es_check`, `es_check_stored`, `es_simulate`, `es_conform`, `es_pcal`, `es_stepper_new`, `es_stepper_call`, `es_stepper_free`, `es_result_ptr`), and the state store's SQL run by JavaScript (`JsSql`). |
+| `wasm/everystate.mjs`, `.d.ts` | The JavaScript API over the module (`check`, `checkAsync`, `conform`, `translatePlusCal`, `createStepper` / `Stepper`); every call or stepper runs in a fresh instance (see "One check per process"), and `checkAsync` in a worker thread that is handed the compiled module. `wasm/cli.mjs` is the command built on it (JSON output only). `wasm/everystate.wasm` is a tracked build output of `wasm/build.sh`. |
 | `bin/everystate.mjs` | What npm installs as `everystate`: runs `native/<platform>-<arch>/everystate` (put there by the release workflow), or `EVERYSTATE_BINARY`, or falls back to `wasm/cli.mjs`. |
 
 ## Labels and subexpression selectors

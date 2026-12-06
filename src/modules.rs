@@ -201,6 +201,20 @@ impl Loader {
         Loader { hidden: vec![], modules: HashMap::new(), builtins, resolve_source, load_order: vec![], refused: vec![], loading: HashSet::new(), globals: OrdMap::default(), extra_sources: HashMap::new(), lab: Default::default(), ahead: HashMap::new(), rel: HashMap::new() }
     }
 
+    /// Resolves a standalone expression against the final symbol table of `m` (all declarations and
+    /// definitions of `m` are in scope regardless of line number).
+    pub fn resolve_expr(&mut self, n: N, m: &ModuleInfo) -> R<()> {
+        let view = ModuleInfo {
+            name: m.name,
+            syms: m.syms.clone(),
+            ..Default::default()
+        };
+        let mut scope: Scope = vec![];
+        self.lab = Default::default();
+        self.hidden.clear();
+        self.resolve(n, &mut scope, &view)
+    }
+
     fn scan_extra_modules(&mut self, src: &str) {
         // /^[ \t]*-{4,}[ \t]*MODULE[ \t]+(\w+)[ \t]*-{4,}/gm
         let mut first = true;

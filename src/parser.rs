@@ -1535,3 +1535,14 @@ pub fn parse_module(src: &str, name_hint: &str) -> R<ModuleNode> {
     m.rel = rel;
     Ok(m)
 }
+
+/// Parses a standalone TLA+ expression (used by `probe` for CLI candidate predicates).
+pub fn parse_expr_str(src: &str, name_hint: &str) -> R<Node> {
+    let toks = lex(src, name_hint, false)?;
+    let mut p = Parser::new(toks, name_hint);
+    let e = p.parse_expr()?;
+    if p.raw().t != T::Eof {
+        return p.fail(&format!("Unexpected token '{}'", p.raw().v));
+    }
+    Ok(e)
+}
