@@ -22,8 +22,8 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
 
 ## Wave 2: Counterexample Debugging & Semantic PR Diffs
 
-4. **`everystate explain` (`src/explain.rs`)**
-   - Structural nested state deltas (`-difftrace` + JSON `delta`), cone-of-influence slicing via `stepmemo::Reads`, backward-attractor causal pivot ("point of no return"), and automatic `CONSTANTS` bound shrinking (`--shrink`).
+4. **`everystate explain` (implemented in `src/explain.rs`)**
+   - Structural nested state deltas (`-difftrace` + JSON `delta`), cone-of-influence slicing via `stepmemo::coi_reads`, backward-attractor causal pivot ("point of no return") with safe alternative actions, and automatic `CONSTANTS` bound shrinking (`-shrink` / `--shrink`) via isolated subprocesses.
 
 5. **`everystate diff Old.tla New.tla` (`src/diff.rs`)**
    - Semantic spec diffing across isolated checks with canonical `GLOBAL_STRS`-independent state/edge digests: newly reachable/lost states with shortest witnesses, refinement violations, newly dead/live actions, and invariant regressions.
