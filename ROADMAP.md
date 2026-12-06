@@ -11,9 +11,9 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
    - Synthesizes shortest BFS `conform`-compatible JSONL witnesses for every uncovered reachable action, terminal state, and transition (with `-witness-dir` and `-consolidate`).
    - Runs spec-level AST mutation testing (`-mutate`) with equivalent-mutant filtering and separated positive (strengthen/effect) vs negative (weaken) kill scores.
 
-2. **`everystate witness` (planned: `src/witness.rs`)**
-   - Targeted reachability without editing `.tla`/`.cfg`: `everystate witness -pred "expr" [-avoid "expr"] [-faults A,B] [-k N] SPEC[.tla]`.
-   - 0-1 BFS / lexicographic Dijkstra minimizing fault actions first, then hop count.
+2. **`everystate witness` (implemented in `src/witness.rs`)**
+   - Targeted reachability without editing `.tla`/`.cfg`: `everystate witness -pred "expr" [-avoid "expr"] [-faults A,B] [-k N] [-out DIR] SPEC[.tla]`.
+   - Exact O(V + E) layered 0-1 BFS minimizing fault actions first, then hop count, plus `-cover-actions` and `-cover-edges` minimal covering trace suites with `conform`-ready JSONL export.
 
 3. **`everystate -analyze` + `everystate bridge` (planned: `src/analyze.rs`, `src/bridge.rs`)**
    - Sub-branch `ProbeTable` instrumentation across `Next` disjuncts, `IF/THEN/ELSE`, `CASE` (including `shadowed_case_arm`), `Guard` conjuncts (`always_true_guard`, `fruitless_branch`), invariant vacuity (`P => Q` antecedent never true, `\A` over empty domains), and static/dynamic variable read-write liveness.

@@ -34,5 +34,6 @@ pub mod store;
 pub mod tlcstrings;
 pub mod tshash;
 pub mod value;
+pub mod witness;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
