@@ -666,7 +666,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, analyze: false });
     let mut scratch = Scratch::default();
     if flags.bits {
         // this thread's copy of what the main thread has (`liveness::model_check`): the same

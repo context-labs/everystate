@@ -15,10 +15,10 @@ High-leverage verification, test-auditing, and dead-code/dead-test capabilities 
    - Targeted reachability without editing `.tla`/`.cfg`: `everystate witness -pred "expr" [-avoid "expr"] [-faults A,B] [-k N] [-out DIR] SPEC[.tla]`.
    - Exact O(V + E) layered 0-1 BFS minimizing fault actions first, then hop count, plus `-cover-actions` and `-cover-edges` minimal covering trace suites with `conform`-ready JSONL export.
 
-3. **`everystate -analyze` + `everystate bridge` (planned: `src/analyze.rs`, `src/bridge.rs`)**
-   - Sub-branch `ProbeTable` instrumentation across `Next` disjuncts, `IF/THEN/ELSE`, `CASE` (including `shadowed_case_arm`), `Guard` conjuncts (`always_true_guard`, `fruitless_branch`), invariant vacuity (`P => Q` antecedent never true, `\A` over empty domains), and static/dynamic variable read-write liveness.
-   - Explicit caveat tagging for bounded constants, `SYMMETRY`, `VIEW`, `CONSTRAINT` truncation, partial runs, and PlusCal boilerplate.
-   - Language-agnostic 3-way `everystate bridge` joining spec analysis, `conform` trace coverage, `@code` annotations / `mapping.json`, and LCOV coverage (with `defensive` role suppression and `spec_code_divergence` alerts).
+3. **`everystate -analyze` + `everystate analyze-sweep` + `everystate bridge` (implemented in `src/analyze.rs`, `src/bridge.rs`, `src/conform.rs`)**
+   - Sub-branch `ProbeTable` instrumentation across `Next` disjuncts, `IF/THEN/ELSE`, `CASE` (including `shadowed_case_arm`), `Guard` conjuncts (`always_true_guard`, `fruitless_branch`), invariant vacuity (`P => Q` antecedent never true, `\A` over empty domains), and static/dynamic variable read-write liveness + unused definitions.
+   - Explicit caveat tagging for bounded constants, `SYMMETRY`, `VIEW`, `CONSTRAINT` truncation, partial runs (downgraded to `unexercised_in_partial_run`), and PlusCal boilerplate (`-analyze-ignore-pcal`), plus multi-config `everystate analyze-sweep` (`sweep_confirmed`).
+   - Language-agnostic 3-way `everystate bridge` joining spec analysis, `everystate conform -coverage-out` trace coverage, inline `\* @code` annotations / `-map` JSON, and LCOV coverage (with `defensive` role suppression and `spec_code_divergence` exit 23 / `dead_code_candidate` exit 24).
 
 ## Wave 2: Counterexample Debugging & Semantic PR Diffs
 

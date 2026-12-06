@@ -24,11 +24,19 @@ Model: variables, initial predicates, actions (Next split up), invariants, const
    │    └ par.rs          the same search on several threads (-workers N)
    ├─ liveness.rs         temporal properties, on the state graph the search recorded
    ├─ simulate.rs         -simulate, -generate: random behaviours
+<<<<<<< HEAD
+   ├─ analyze.rs          -analyze / analyze-sweep: sub-branch probes, vacuity, variable liveness, static checks
+   ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec? (+ -coverage-out)
+   ├─ bridge.rs           `everystate bridge`: 3-way join of spec analysis, @code/-map anchors, trace-cov, and LCOV
+||||||| d506c50
+   ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
+=======
    ├─ conform.rs          `everystate conform`: is a recorded trace a behaviour of the spec?
    ├─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
 <<<<<<< HEAD
    └─ probe.rs            `everystate probe` / `-save-graph`: canonical SQLite state graph, offline probing, stats
 ||||||| d506c50
+>>>>>>> origin/main
    └─ audit.rs            `everystate audit`: multi-trace test suite auditing, coverage, witnesses, mutation
 =======
 <<<<<<< HEAD
@@ -110,7 +118,7 @@ the string table and the settings as well as for the memory.
 |---|---|
 | `src/main.rs` | The binary: picks the Java stand-in when called as `everystate java ...`, starts the big-stack thread, installs mimalloc (`Alloc`: a block whose alignment mimalloc gives anyway is asked for with `mi_malloc`, about half the instructions of the entry point the crate uses for every block). |
 | `src/lib.rs` | Module list. `par` is native only, `wasm` is wasm32 only. |
-| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces (`-difftrace` structural deltas), `-tool` framing, `-dump`, `-save-graph`, `-json`, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `witness`, `explain`, `diff`, `probe`, `schedule`, `stepper`, and `pcal` subcommands. |
+| `src/cli.rs` | TLC's command line and output: flags, banner, progress, traces (`-difftrace` structural deltas), `-tool` framing, `-dump`, `-save-graph`, `-json`, `-analyze` flags, the `java ... tlc2.TLC` / `tla2sany.xml.XMLExporter` / `pcal.trans` stand-ins. Dispatches the `conform`, `audit`, `witness`, `analyze-sweep`, `bridge`, `explain`, `diff`, `probe`, `schedule`, `stepper`, and `pcal` subcommands. |
 | `src/host.rs` | The `Host` trait (files, environment, processes, printing, clock), `NullHost` and `NativeHost`. |
 | `src/lexer.rs` | Tokens for one source file. |
 | `src/parser.rs` | Recursive descent with precedence climbing and column-sensitive junction lists. Reports SANY's precedence conflicts. Proofs are parsed and dropped. A label is not a node: it is recorded on the node it labels (`Node::wraps`). Nor are parentheses: an expression keeps its own position inside them and where the outermost one opens (`Node::paren`), and an expression whose first operand is in parentheses begins at that parenthesis, as in SANY (TLC locates the action `(A) /\ B` there). |
@@ -134,7 +142,9 @@ the string table and the settings as well as for the memory.
 | `src/par.rs` | `-workers N`: value numbers (`Dict`), worker threads and which values a worker keeps (`Nums::end_level`), the level-by-level merge, in the flat case the claim of new states by segment of the fingerprint set (`level_ids`), and for a recorded graph the states as rows of ids (`to_rows`). |
 | `src/liveness.rs` | Temporal formula normalisation, tableau, strongly connected components over state graph x tableau; `model_check`; periodic checks on the partial graph (`-lncheck`); the predicates evaluated during the search so that the states need not be kept (`LivePlan`, `LiveBits`); the POSTCONDITIONs, and the `CounterExample` they see after a violation. |
 | `src/simulate.rs` | `-simulate` and `-generate`: random behaviours with a seeded generator. |
-| `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). Also exposes multi-parent accepting DAG analysis (`analyze_trace_with_checker`) and custom-action checks (`check_obs_with_actions`) for `audit`. |
+| `src/conform.rs` | Trace conformance, with its own JSON reader: the spec states consistent with each observation, the invariants on them, and the action properties and initial predicates of PROPERTY on the behaviours that lead to them (a state remembers a violation only if every way to it has one). Supports `-coverage-out FILE` to emit probe hits along the matched witness behaviour, and exposes multi-parent accepting DAG analysis (`analyze_trace_with_checker`) and custom-action checks (`check_obs_with_actions`) for `audit`. |
+| `src/analyze.rs` | `everystate -analyze` and `everystate analyze-sweep`: deterministic pre-order AST `ProbeTable` (actions, `\/` branches, `IF/THEN/ELSE`, `CASE` arms with `shadowed_case_arm` detection, action guards, `=>` antecedents, quantifier domains), `fruitless_branch` tracking via top-level successor emission, static read/write variable liveness and unused-definition analysis, dynamic variable constancy/mutation tracking, contrarian caveat stamping (bounded, symmetry, view, constraint, PlusCal, partial-run downgrade), and multi-config bound sweeps (`sweep_confirmed`). Zero overhead when disabled; routes through `eval.rs` tree-walker with `plans = None` and `flat = false` when enabled. |
+| `src/bridge.rs` | `everystate bridge`: 3-way join of spec analysis JSON, inline `\* @code` TLA+ comments and/or external `-map` JSON anchors, `conform -coverage-out` trace probe hits, and optional LCOV line coverage. Emits `dead_code_candidate`, `bounded_dead_candidate`, `defensive_unmodeled`, `untested_live_branch`, and `spec_code_divergence` verdicts (exit 23 on divergence, exit 24 on dead candidates). |
 | `src/audit.rs` | `everystate audit`: single-pass bounded state-graph builder (`CoverageGraph`) and multi-trace test suite auditor. Classifies dead/impossible/vacuous tests and dead spec actions, computes exact `may`/`must` coverage attribution and minimal set-cover redundancy rankings, synthesizes `conform`-ready BFS witnesses for uncovered gaps, and runs AST-level spec mutation testing (`-mutate`). |
 | `src/witness.rs` | `everystate witness`: targeted reachability (`-pred`, `-avoid`) via in-memory root-module predicate injection, exact O(V + E) layered 0-1 BFS minimizing `(fault_count, hop_count)` (`-faults`), multi-target `-k N` witness extraction, minimal covering suites (`-cover-actions`, `-cover-edges`), and `VIEW`/`SYMMETRY`-safe `conform`-ready JSONL export (`-out`). |
 | `src/explain.rs` | `everystate explain` and `-difftrace`: recursive structural diffs (`ValueDiff`) for records, functions, sets, sequences, and scalars; backward cone-of-influence (COI) slicing via `stepmemo::coi_reads`; O(V + E) backward-attractor causal pivot ("point of no return") with safe alternative actions; and greedy `CONSTANTS` bound shrinking (`-shrink`) via isolated child subprocesses (`Host::exec` / `Host::install`). |

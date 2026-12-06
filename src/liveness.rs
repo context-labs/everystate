@@ -3024,6 +3024,7 @@ pub const LNCHECK_GROWTH: usize = 4;
 /// A periodic check is due: `ck.head` states have been expanded. Returns the result that ends the run
 /// (a violation, or an error in evaluating a temporal formula).
 pub(crate) fn periodic(ck: &mut Checker, events: &mut dyn Events) -> Option<CheckResult> {
+    let _pause = crate::analyze::ProbePause::pause(ck.model.ev);
     let n = ck.head;
     ck.live_next = n.saturating_mul(LNCHECK_GROWTH).max(n.saturating_add(1));
     let mut live = match ck.live.take() {
@@ -3060,13 +3061,17 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     let need_live = !model.live_props.is_empty();
     let record = opts.record_graph || need_live;
     let lncheck = opts.lncheck;
-    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store, coverage: opts.coverage });
+    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store, coverage: opts.coverage, analyze: opts.analyze });
     let real = model.view.is_some() || model.symmetry.is_some();
     let mut branches = 0;
     // The temporal formulas are normalised before the search starts (errors in them are reported first),
     // on a checker that has no states yet.
     let mut prepared: Option<Box<PreparedLiveness>> = None;
-    match PreparedLiveness::new(model, &checker) {
+    let prep_res = {
+        let _pause = crate::analyze::ProbePause::pause(model.ev);
+        PreparedLiveness::new(model, &checker)
+    };
+    match prep_res {
         Err(r) => return (r, checker),
         Ok(None) => {}
         Ok(Some(p)) => {
@@ -3102,6 +3107,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             events.liveness("off", branches, checker.depth, checker.generated, checker.states.len() as u64);
         } else {
             events.liveness("start", branches, checker.depth, checker.generated, checker.states.len() as u64);
+            let _pause = crate::analyze::ProbePause::pause(model.ev);
             let mut p = prepared.take().unwrap();
             let found = match checker.bits.take() {
                 Some(mut bits) => {
@@ -3181,6 +3187,7 @@ pub(crate) fn postconditions_with(model: &Model, res: &CheckResult) -> Option<(u
 /// the code and the message of the first that is not true.
 fn eval_postconditions(model: &Model, ce: Option<Value>) -> Option<(u32, String)> {
     let ev = model.ev;
+    let _pause = crate::analyze::ProbePause::pause(ev);
     let ce_none = ce.is_none();
     *ev.counterexample.borrow_mut() = ce;
     let mut found = None;
@@ -3236,6 +3243,7 @@ pub(crate) fn eval_alias(model: &Model, res: &CheckResult, recs: &Rc<Vec<Value>>
     };
     let upto = if res.status == "liveness" && !res.finite && i < start { i } else { i + 1 };
     let ev = model.ev;
+    let _pause = crate::analyze::ProbePause::pause(ev);
     let level = ev.stats.level.replace(i as i64 + 1);
     let at = ev.trace_at.replace(TraceAt::Upto(recs.clone(), upto));
     ev.set_state(&t.state, Some(nxt));

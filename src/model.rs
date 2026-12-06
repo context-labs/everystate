@@ -185,6 +185,8 @@ pub struct Model {
     pub alias: Option<Pred>,
     pub postconditions: Vec<PostCond>,
     pub check_deadlock: bool,
+    /// Root operator names referenced in the .cfg file (for static unused-definition analysis).
+    pub cfg_roots: Vec<String>,
 }
 
 /// The standard modules TLC loads whatever the specification extends.
@@ -622,6 +624,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
             alias: None,
             postconditions: vec![],
             check_deadlock: true,
+            cfg_roots: vec![],
         });
     }
     *ev.host.borrow_mut() = host;
@@ -987,6 +990,37 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         }
     }
 
+    let mut cfg_roots: Vec<String> = Vec::new();
+    if let Some(s) = &cfg.spec {
+        cfg_roots.push(s.clone());
+    }
+    if let Some(s) = &cfg.init {
+        cfg_roots.push(s.clone());
+    }
+    if let Some(s) = &cfg.next {
+        cfg_roots.push(s.clone());
+    }
+    cfg_roots.extend(cfg.invariants.iter().cloned());
+    cfg_roots.extend(cfg.properties.iter().cloned());
+    cfg_roots.extend(cfg.constraints.iter().cloned());
+    cfg_roots.extend(cfg.action_constraints.iter().cloned());
+    if let Some(s) = &cfg.symmetry {
+        cfg_roots.push(s.clone());
+    }
+    if let Some(s) = &cfg.view {
+        cfg_roots.push(s.clone());
+    }
+    if let Some(s) = &cfg.alias {
+        cfg_roots.push(s.clone());
+    }
+    cfg_roots.extend(cfg.postconditions.iter().cloned());
+    cfg_roots.extend(cfg.possible.iter().cloned());
+    for c in &cfg.constants {
+        if let Some(s) = &c.subst {
+            cfg_roots.push(s.clone());
+        }
+    }
+
     Ok(Model {
         refused: None,
         root_name: root_name.to_string(),
@@ -1009,6 +1043,7 @@ pub fn build_model_unchecked(root_name: &str, resolve: SourceResolver, cfg: &Con
         alias,
         postconditions,
         check_deadlock: cfg.check_deadlock.unwrap_or(true),
+        cfg_roots,
     })
 }
 

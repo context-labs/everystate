@@ -1328,7 +1328,7 @@ impl<'a, 'b> Engine<'a, 'b> {
 
 /// Checks a trace against a model.
 pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report {
-    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
+    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, analyze: false });
     analyze_trace_with_checker(model, &ck, trace, opts, false).report
 }
 
@@ -1877,6 +1877,7 @@ pub const USAGE: &str = concat!(
     "  -hidden N        up to N unlogged steps may happen before each observation (default 0)\n",
     "  -stutter         an observation without an \"action\" may also be a snapshot of an unchanged state\n",
     "  -behavior        print one full-state behaviour of the spec that matches the trace\n",
+    "  -coverage-out FILE   write JSON probe coverage of the matched witness behaviour to FILE\n",
     "  -limit N         stop when more than N spec states are consistent with the trace (default 100000)\n",
     "  -noconstraints   ignore CONSTRAINT and ACTION_CONSTRAINT bounds of the configuration\n",
     "  -json            print a single JSON result object\n\n",
@@ -1901,7 +1902,7 @@ pub const USAGE: &str = concat!(
 /// `everystate conform ...` (the arguments after `conform`).
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
     let mut opts = ConformOptions::default();
-    let (mut spec, mut config, mut trace): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let (mut spec, mut config, mut trace, mut coverage_out): (Option<String>, Option<String>, Option<String>, Option<String>) = (None, None, None, None);
     let mut json = false;
     let mut i = 0;
     let usage_error = |m: &str| -> i32 {
@@ -1933,6 +1934,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             },
             "-stutter" => opts.stutter = true,
             "-behavior" | "-behaviour" => opts.behavior = true,
+            "-coverage-out" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(f) => coverage_out = Some(f.clone()),
+                    None => return usage_error("-coverage-out requires a file path"),
+                }
+            }
             "-noconstraints" => opts.constraints = false,
             "-json" => json = true,
             // a trace is checked by one thread, whatever the number of workers asked for
@@ -2003,10 +2011,26 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return code;
         }
     };
-    let rep = match host.read_file(&trace) {
+    let user_behavior = opts.behavior;
+    if coverage_out.is_some() {
+        opts.behavior = true;
+    }
+    let mut rep = match host.read_file(&trace) {
         Ok(bytes) => check_trace(&model, &String::from_utf8_lossy(&bytes), &opts),
         Err(e) => Report::new("trace-error", format!("cannot read the trace file {}", e)),
     };
+    if let Some(cov_path) = &coverage_out {
+        let steps = rep.behavior.as_deref().unwrap_or(&[]);
+        let cov_json = crate::analyze::trace_coverage_json(&model, &trace, rep.status, steps);
+        host.make_parent(cov_path);
+        if let Err(e) = host.write_file(cov_path, format!("{}\n", cov_json.text()).as_bytes()) {
+            host.print(&format!("Error: cannot write coverage file {}: {}\n", cov_path, e));
+            return 1;
+        }
+        if !user_behavior && !matches!(rep.status, "invariant" | "property") {
+            rep.behavior = None;
+        }
+    }
     if json {
         host.print(&format!("{}\n", report_json(&model, &rep)));
     } else {

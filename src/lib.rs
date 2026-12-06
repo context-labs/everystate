@@ -3,8 +3,10 @@
 //!
 //! One check per process: a check frees neither what it parsed nor the string table, whose order the
 //! next check in the same process would inherit (ARCHITECTURE.md, "One check per process").
+pub mod analyze;
 pub mod ast;
 pub mod audit;
+pub mod bridge;
 pub mod bundled;
 pub mod cfg;
 pub mod checker;

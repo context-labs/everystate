@@ -1050,6 +1050,7 @@ pub fn check_inductive(
                 par: None,
                 store: None,
                 coverage: false,
+                analyze: false,
             },
         ))
     } else {
@@ -1588,6 +1589,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 par: None,
                 store: None,
                 coverage: false,
+                analyze: false,
             },
         );
         ck.set_limits(max_states, max_depth);

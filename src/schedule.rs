@@ -683,6 +683,7 @@ pub fn generate_schedules(model: &Model, opts: &ScheduleOptions) -> R<ScheduleRe
             par: None,
             store: None,
             coverage: false,
+            analyze: false,
         },
     );
     ck.set_limits(opts.max_states, opts.max_depth);

@@ -799,6 +799,7 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
             par: None,
             store: None,
             coverage: false,
+            analyze: false,
         },
     );
     ck.set_limits(opts.max_states, opts.max_depth);

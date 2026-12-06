@@ -460,7 +460,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -difftrace          print counterexample traces as structural state deltas (and JSON `delta`)\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -generate [num=N]   like -simulate, but each step makes one successor by random choices instead of\n                      all successors of an action (TLC's generator, for statistics over behaviors)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -save-graph FILE    write the explored canonical SQLite state graph to FILE\n                      (needs a build with the sqlite feature)\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -DTLA-Library=DIR[:DIR...]   more directories to look for modules in (TLC's java option)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\n       everystate audit [options] SPEC[.tla]\n\n  audits a suite of test traces against the spec: dead/vacuous tests, dead actions,\n  behavioral subsumption set cover, coverage-gap witnesses, and spec mutation testing\n  (see: everystate audit -help)\n\n       everystate witness [options] SPEC[.tla]\n\n  finds shortest witness traces reaching a TLA+ state predicate (-pred), avoiding\n  states (-avoid), minimizing fault actions before hop count (-faults), or\n  synthesizing minimal covering trace suites (-cover-actions, -cover-edges)\n  (see: everystate witness -help)\n\n       everystate explain [options] SPEC[.tla]\n\n  explains counterexamples with structural state deltas, cone-of-influence slicing,\n  backward-attractor causal pivot (point of no return), and constant shrinking\n  (see: everystate explain -help)\n\n       everystate diff [options] OLD_SPEC[.tla] NEW_SPEC[.tla]\n\n  semantic diff between two TLA+ specs across isolated checks: reachable state delta,\n  refinement modulo stuttering, action liveness delta, and safety/deadlock regressions\n  (see: everystate diff -help)\n\n       everystate probe [options] GRAPH.db [SPEC[.tla]]\n\n  builds and queries canonical SQLite state graphs: offline invariant screening (-inv),\n  1-step inductiveness checks (-inductive), and graph/variable statistics (-stats)\n  (see: everystate probe -help)\n\n       everystate schedule [options] SPEC[.tla]\n\n  exports deterministic interleaving and fault schedules for DST harnesses\n  (see: everystate schedule -help)\n\n       everystate stepper [options] SPEC[.tla]\n\n  runs a live stateful TLA+ oracle over newline-delimited stdin/stdout JSON-RPC\n  (see: everystate stepper -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 14 Assert, 75 evaluation error, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -difftrace          print counterexample traces as structural state deltas (and JSON `delta`)\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -generate [num=N]   like -simulate, but each step makes one successor by random choices instead of\n                      all successors of an action (TLC's generator, for statistics over behaviors)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -save-graph FILE    write the explored canonical SQLite state graph to FILE\n                      (needs a build with the sqlite feature)\n  -json               print a single JSON result object instead of TLC-style output\n  -analyze[=MODE]     spec quality & dead-code analysis (MODE: all|branches|guards|invariants|vars|static)\n  -analyze-strict     exit 15 if >=1 non-caveated analysis finding is reported\n  -analyze-out FILE   write standalone analysis JSON report to FILE\n  -analyze-ignore-pcal   filter PlusCal-generated findings (e.g. Terminating / pc = \"Done\")\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -store sqlite:FILE  keep the states found in the SQLite database FILE instead of in memory\n                      (one worker; needs a build with the sqlite feature)\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -DTLA-Library=DIR[:DIR...]   more directories to look for modules in (TLC's java option)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\n       everystate audit [options] SPEC[.tla]\n\n  audits a suite of test traces against the spec: dead/vacuous tests, dead actions,\n  behavioral subsumption set cover, coverage-gap witnesses, and spec mutation testing\n  (see: everystate audit -help)\n\n       everystate witness [options] SPEC[.tla]\n\n  finds shortest witness traces reaching a TLA+ state predicate (-pred), avoiding\n  states (-avoid), minimizing fault actions before hop count (-faults), or\n  synthesizing minimal covering trace suites (-cover-actions, -cover-edges)\n  (see: everystate witness -help)\n\n       everystate analyze-sweep -configs c1.cfg,c2.cfg[,...] [options] SPEC[.tla]\n\n  runs -analyze across multiple config bounds and upgrades findings that persist across all bounds\n  to confidence \"sweep_confirmed\" (see: everystate analyze-sweep -help)\n\n       everystate bridge -analysis A.json [options]\n\n  joins spec analysis with code anchors (@code / -map), trace coverage, and LCOV to classify\n  dead-code candidates, defensive code, untested branches, and spec/code divergence\n  (see: everystate bridge -help)\n\n       everystate explain [options] SPEC[.tla]\n\n  explains counterexamples with structural state deltas, cone-of-influence slicing,\n  backward-attractor causal pivot (point of no return), and constant shrinking\n  (see: everystate explain -help)\n\n       everystate diff [options] OLD_SPEC[.tla] NEW_SPEC[.tla]\n\n  semantic diff between two TLA+ specs across isolated checks: reachable state delta,\n  refinement modulo stuttering, action liveness delta, and safety/deadlock regressions\n  (see: everystate diff -help)\n\n       everystate probe [options] GRAPH.db [SPEC[.tla]]\n\n  builds and queries canonical SQLite state graphs: offline invariant screening (-inv),\n  1-step inductiveness checks (-inductive), and graph/variable statistics (-stats)\n  (see: everystate probe -help)\n\n       everystate schedule [options] SPEC[.tla]\n\n  exports deterministic interleaving and fault schedules for DST harnesses\n  (see: everystate schedule -help)\n\n       everystate stepper [options] SPEC[.tla]\n\n  runs a live stateful TLA+ oracle over newline-delimited stdin/stdout JSON-RPC\n  (see: everystate stepper -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 14 Assert, 15 analyze-strict findings, 75 evaluation error, 150 parse error, 151 config error.\n");
 
 /// `-store sqlite:FILE`: the provider that keeps the states in that database.
 #[cfg(feature = "sqlite")]
@@ -552,6 +552,14 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     if argv.len() > 1 && argv[0] == "witness" {
         return crate::witness::run_cli(&argv[1..], host, library_paths);
     }
+    // `everystate analyze-sweep ...`: multi-config bound sweep for `-analyze`
+    if argv.len() > 1 && argv[0] == "analyze-sweep" {
+        return crate::analyze::run_sweep_cli(&argv[1..], host, library_paths);
+    }
+    // `everystate bridge ...`: 3-way join of spec analysis, code anchors, and trace/LCOV coverage
+    if argv.len() > 1 && argv[0] == "bridge" {
+        return crate::bridge::run_cli(&argv[1..], host);
+    }
     // `everystate explain ...`: counterexample explanation (a lone `explain` is still explain.tla)
     if argv.len() > 1 && argv[0] == "explain" {
         return crate::explain::run_cli(&argv[1..], host, library_paths);
@@ -590,6 +598,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut sim = crate::simulate::SimArgs::default();
     // -store sqlite:FILE: the database the states are kept in; None = memory
     let mut store_file: Option<String> = None;
+    let mut analyze_mode: Option<crate::analyze::AnalyzeMode> = None;
+    let mut analyze_strict = false;
+    let mut analyze_out: Option<String> = None;
+    let mut analyze_ignore_pcal = false;
     // -save-graph FILE.db: save canonical SQLite state graph after model checking
     let mut save_graph: Option<String> = None;
     let mut ignored: Vec<&str> = vec![];
@@ -690,6 +702,41 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             "-tool" => tool = true,
             "-json" => json = true,
             "-difftrace" => difftrace = true,
+            "-analyze" => analyze_mode = Some(crate::analyze::AnalyzeMode::All),
+            _ if a.starts_with("-analyze=") => match crate::analyze::AnalyzeMode::parse(&a["-analyze=".len()..]) {
+                Ok(m) => analyze_mode = Some(m),
+                Err(e) => {
+                    host.print(&format!("Error: {}\n", e));
+                    return 1;
+                }
+            },
+            "-analyze-strict" => {
+                analyze_strict = true;
+                if analyze_mode.is_none() {
+                    analyze_mode = Some(crate::analyze::AnalyzeMode::All);
+                }
+            }
+            "-analyze-out" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(f) => {
+                        analyze_out = Some(f.clone());
+                        if analyze_mode.is_none() {
+                            analyze_mode = Some(crate::analyze::AnalyzeMode::All);
+                        }
+                    }
+                    None => {
+                        host.print("Error: -analyze-out requires a file path.\n");
+                        return 1;
+                    }
+                }
+            }
+            "-analyze-ignore-pcal" => {
+                analyze_ignore_pcal = true;
+                if analyze_mode.is_none() {
+                    analyze_mode = Some(crate::analyze::AnalyzeMode::All);
+                }
+            }
             "-dump" => {
                 i += 1;
                 let x = argv.get(i).cloned().unwrap_or_default();
@@ -801,6 +848,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let sim = sim.options(json, host.now_ms());
     // -store: a store is read and written by one thread, in state order; simulation keeps no states
     let mut notes: Vec<&str> = vec![];
+    let analyze_cfg = analyze_mode.map(|mode| crate::analyze::AnalyzeConfig {
+        mode,
+        strict: analyze_strict,
+        ignore_pcal: analyze_ignore_pcal,
+        out_file: analyze_out,
+    });
+    let analyze_dynamic = analyze_cfg.as_ref().is_some_and(|c| c.mode.needs_dynamic());
     if store_file.is_some() && sim.is_some() {
         store_file = None;
         notes.push("Note: -simulate keeps no states, so the state store (-store) is not used.");
@@ -811,7 +865,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         save_graph = None;
         notes.push("Note: -simulate keeps no states, so -save-graph is not used.");
     }
-    let workers = if cfg!(target_arch = "wasm32") || sim.is_some() || store_file.is_some() { 1 } else { workers };
+    if analyze_dynamic && workers > 1 && sim.is_none() && store_file.is_none() {
+        notes.push("Note: -analyze runs on one worker for deterministic probe counts; -workers is not used.");
+    }
+    let workers = if cfg!(target_arch = "wasm32") || sim.is_some() || store_file.is_some() || analyze_dynamic { 1 } else { workers };
     crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
     let sources: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![]));
     let cfg_text: RefCell<String> = RefCell::new(String::new());
@@ -944,7 +1001,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         return finish(exit);
     }
     if let Some(o) = &sim {
-        let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0);
+        let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0, analyze_cfg.as_ref());
         return if json { code } else { finish(code) };
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
@@ -964,7 +1021,26 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return finish(151);
         }
     };
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some() || save_graph.is_some(), lncheck, par, store, coverage }, &mut events);
+    let probe_table = if analyze_dynamic { Some(crate::analyze::ProbeTable::new(&model)) } else { None };
+    if let Some(pt) = &probe_table {
+        *model.ev.probes.borrow_mut() = Some(pt.clone());
+        model.ev.probe_active.set(true);
+    }
+    let (res, checker) = model_check(
+        &model,
+        CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some() || save_graph.is_some(), lncheck, par, store, coverage, analyze: analyze_dynamic },
+        &mut events,
+    );
+    model.ev.probe_active.set(false);
+    let analysis = analyze_cfg.as_ref().map(|cfg| crate::analyze::build_report(&model, &res, Some(&checker), probe_table.as_deref(), cfg, false));
+    if let (Some(cfg), Some(report)) = (&analyze_cfg, &analysis) {
+        if let Some(path) = &cfg.out_file {
+            host.make_parent(path);
+            if let Err(e) = host.write_file(path, format!("{}\n", report.to_json().text()).as_bytes()) {
+                rep.msg(1000, 1, &format!("Failed to write the analysis report: {}", e));
+            }
+        }
+    }
     let first = events.first;
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
@@ -976,6 +1052,14 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             rep.msg(1000, 1, &format!("Failed to write the state graph: {}", e));
         }
     }
+    let mut code = exit_of(&res);
+    if code == 0 {
+        if let (Some(cfg), Some(report)) = (&analyze_cfg, &analysis) {
+            if cfg.strict && report.has_strict_findings() {
+                code = crate::analyze::EXIT_STRICT_FINDINGS;
+            }
+        }
+    }
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
         crate::liveness::postconditions_after(&model, &res);
@@ -983,18 +1067,24 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         if let Some(lines) = checker.coverage().filter(|_| res.print_summary) {
             o.insert_str(o.len() - 1, &coverage_json(&lines));
         }
+        if let Some(report) = &analysis {
+            o.insert_str(o.len() - 1, &format!(",\"analysis\":{}", report.to_json().text()));
+        }
         host.print(&format!("{}\n", o));
-        return exit_of(&res);
+        return code;
     }
     *rep.coverage.borrow_mut() = checker.coverage();
     if first {
         rep.msg(2189, 0, "Computing initial states...");
     }
     report(&rep, &model, &res, t0);
+    if let Some(report) = &analysis {
+        host.print(&report.to_text());
+    }
     if res.exit == Some(1) {
         return 1; // liveness.rs, `not_recovered`: TLC ends with the exception, without its last line
     }
-    finish(exit_of(&res))
+    finish(code)
 }
 
 /// ALIAS: the text TLC prints for a trace state when the configuration names an alias

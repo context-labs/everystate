@@ -241,7 +241,7 @@ fn run(root: &str, cfg_text: &str, deadlock: bool, sim: Option<crate::simulate::
         return crate::simulate::sim_json(&model, &out, &opts, true);
     }
     let store: Option<Box<dyn crate::store::StateStore>> = if stored { crate::store::sql::SqlStore::new(JsSql).ok().map(|s| Box::new(s) as _) } else { None };
-    let (res, _checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: false, lncheck: Default::default(), par: None, store, coverage: false }, &mut NoEvents);
+    let (res, _checker) = crate::liveness::model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: false, lncheck: Default::default(), par: None, store, coverage: false, analyze: false }, &mut NoEvents);
     // (a postcondition after a violation is evaluated for what it does; the result is the violation)
     crate::liveness::postconditions_after(&model, &res);
     result_json(&model, &res, true)

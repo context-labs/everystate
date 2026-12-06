@@ -193,6 +193,7 @@ impl Stepper {
                 par: None,
                 store: None,
                 coverage: false,
+                analyze: false,
             },
         );
         if let Some(res) = checker.check_assumptions() {

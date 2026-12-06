@@ -102,6 +102,9 @@ pub struct CheckOptions {
     pub store: Option<Box<dyn crate::store::StateStore>>,
     /// count the states each action generates and finds (`-coverage`; `Checker::coverage`)
     pub coverage: bool,
+    /// `-analyze`: disable compiled plans and idmode/StepMemo so every expression runs through
+    /// the instrumented tree-walker, and track dynamic variable/constraint statistics.
+    pub analyze: bool,
 }
 
 /// What `-coverage` counts during a search (`Checker::cover`). The states an action found are not
@@ -939,6 +942,8 @@ pub struct Checker<'a> {
     /// one worker, on values: `Trace` may be asked for in any state, and its value is the order of
     /// the search.
     tlog: Option<Rc<TraceLog>>,
+    /// Dynamic state/variable/constraint tracker populated when `CheckOptions::analyze` is true.
+    pub analyze_tracker: Option<crate::analyze::AnalyzeTracker>,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -960,6 +965,7 @@ impl<'a> Checker<'a> {
         let ev = model.ev;
         let ext = opts.store.take().map(|p| Box::new(crate::store::Stored::new(p, model.vars.len())));
         let opts_record = opts.record_graph;
+        let analyze = opts.analyze;
         crate::hashcons::reset();
         ev.stats.active.set(true);
         ev.stats.check_deadlock.set(opts.check_deadlock);
@@ -1031,9 +1037,9 @@ impl<'a> Checker<'a> {
             outdeg: vec![],
             cur_level: 0,
             empty: StateData::blank(0),
-            plans: if crate::compile::enabled() { Some(crate::compile::compile(model, ext.is_none())) } else { None },
+            plans: if !analyze && crate::compile::enabled() { Some(crate::compile::compile(model, ext.is_none())) } else { None },
             act_now: Cell::new(0),
-            flat: !opts_record && model.constraints.is_empty() && model.action_constraints.is_empty() && model.view.is_none() && model.symmetry.is_none(),
+            flat: !analyze && !opts_record && model.constraints.is_empty() && model.action_constraints.is_empty() && model.view.is_none() && model.symmetry.is_none(),
             idmode: false,
             store: IdStore { nv: model.vars.len(), ..Default::default() },
             rows: false,
@@ -1051,6 +1057,7 @@ impl<'a> Checker<'a> {
                 let preds = preds_of(model);
                 (preds.iter().any(|p| crate::compile::reads_trace(p.e, &p.ctx)) || model.actions.iter().any(|a| crate::compile::reads_trace(a.e, &a.ctx))).then(Default::default)
             },
+            analyze_tracker: if analyze { Some(crate::analyze::AnalyzeTracker::new(model.vars.len())) } else { None },
             level_end: usize::MAX,
             last_progress: 0.0,
             t_start: 0.0,
@@ -1594,6 +1601,7 @@ impl<'a> Checker<'a> {
         }
         let constrained = !m.constraints.is_empty() || !m.action_constraints.is_empty();
         if constrained || lost {
+            let _pause = crate::analyze::ProbePause::pause(self.ev);
             // (a step out of the model is not recorded, and counts as a state generated; without the
             // states the steps are not recorded either, and are taken again to be counted)
             let (mut succs, mut acts) = (vec![], vec![]);
@@ -1644,6 +1652,7 @@ impl<'a> Checker<'a> {
     /// True when it was an action that failed, before the state had any successor: TLC's worker then
     /// takes the state for a deadlock too, which matters to `-coverage` only (`run`).
     fn second_pass(&mut self, r: &mut CheckResult, sid: usize, quiet: i32) -> bool {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let s = self.state_at(sid);
         let lvl = self.level_of(sid);
         self.set_level(lvl);
@@ -1822,6 +1831,7 @@ impl<'a> Checker<'a> {
     /// to the action that gives the second state (Tool.getState). It knows the second state by its
     /// fingerprint, and the last one, with `last_known`, by its values.
     fn cover_replay(&mut self, init: bool, steps: &[(StateRef, StateRef)], last_known: bool) {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let of = self.tlc_actions();
         let mut more = vec![0u64; of.len()];
         let (mut succs, mut acts) = (vec![], vec![]);
@@ -1994,6 +2004,7 @@ impl<'a> Checker<'a> {
 
     /// Re-run a failing evaluation while recording the chain of nested expressions being evaluated.
     pub fn nested_expressions(&self, p: &Pred, s: &StateRef, t: Option<&StateRef>) -> String {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let ev = self.ev;
         ev.trace_stack.borrow_mut().clear();
         ev.set_tracing(true);
@@ -2021,6 +2032,7 @@ impl<'a> Checker<'a> {
     }
 
     pub fn check_assumptions(&self) -> Option<CheckResult> {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let ev = self.ev;
         for a in &self.model.root.assumes {
             if a.axiom {
@@ -2295,6 +2307,9 @@ impl<'a> Checker<'a> {
             for c in 0..m.constraints.len() {
                 if !self.eval_constraint(c, &s)? {
                     in_model = false;
+                    if let Some(tr) = &mut self.analyze_tracker {
+                        tr.constraint_pruned_states += 1;
+                    }
                     break;
                 }
             }
@@ -2304,6 +2319,9 @@ impl<'a> Checker<'a> {
                 id = nid as i64;
                 unseen = self.fps.put(fp, self.set_id()).is_none();
                 if unseen {
+                    if let Some(tr) = &mut self.analyze_tracker {
+                        tr.observe_state(&s, self.nvars);
+                    }
                     if self.idmode || self.rows {
                         debug_assert_eq!(self.store.count(), nid);
                         s.with(|v| self.store.push_values(v));
@@ -2525,6 +2543,12 @@ impl<'a> Checker<'a> {
                 }
             }
             let nxt = &nxt;
+            let act_pid = if ev.probing() {
+                ev.probes.borrow().as_ref().and_then(|t| t.action_probe(ai))
+            } else {
+                None
+            };
+            let before_emitted = if act_pid.is_some() { ev.probe_emitted.get() } else { 0 };
             let mut found = || {
                 if !nxt.all_defined(n) {
                     let missing = self.missing(nxt);
@@ -2539,10 +2563,26 @@ impl<'a> Checker<'a> {
                         ),
                     }));
                 }
+                if ev.probe_active.get() {
+                    ev.probe_emitted.set(ev.probe_emitted.get() + 1);
+                }
                 nxt.with(|v| sink.emit(&v[..n], ai as u32));
                 Ok(())
             };
-            ev.enumerate(a.e, &a.ctx, &mut found)?;
+            let enum_res = ev.enumerate(a.e, &a.ctx, &mut found);
+            if let Some(pid) = act_pid {
+                let produced = ev.probe_emitted.get().saturating_sub(before_emitted);
+                ev.with_probes(|t| {
+                    t.bump_reached(pid);
+                    if produced > 0 {
+                        t.bump_taken(pid);
+                        t.bump_yielded(pid, produced);
+                    } else {
+                        t.bump_not_taken(pid);
+                    }
+                });
+            }
+            enum_res?;
         }
         Ok(())
     }
@@ -2759,6 +2799,7 @@ impl<'a> Checker<'a> {
     /// successor of the state before it, by the step's action, with the state's fingerprint. That is
     /// the state the search stored, because it stored the first state it met with that fingerprint.
     fn rebuild_trace(&self, trace: &mut [TraceStep]) -> R<()> {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let m = self.model;
         for j in 0..trace.len() {
             if !Rc::ptr_eq(&trace[j].state, &self.empty) {
@@ -2849,6 +2890,7 @@ impl<'a> Checker<'a> {
     /// The state that step number `place` of state `from` leads to, of its steps inside the model in
     /// the order the search takes them.
     pub(crate) fn step_again(&self, from: &StateRef, place: usize) -> R<StateRef> {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let m = self.model;
         let (mut succs, mut acts) = (vec![], vec![]);
         let extra = self.ev.extra_generated.get();
@@ -2878,6 +2920,7 @@ impl<'a> Checker<'a> {
     /// to, their actions, and the number of the state the search kept for each fingerprint (u32::MAX:
     /// one it never met, which a state that is not kept for its own fingerprint may lead to).
     pub(crate) fn steps_from(&self, from: &StateRef) -> R<(Vec<StateRef>, Vec<u32>, Vec<u32>)> {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let m = self.model;
         let (mut succs, mut acts) = (vec![], vec![]);
         let extra = self.ev.extra_generated.get();
@@ -3282,6 +3325,9 @@ impl<'a> Checker<'a> {
                     for c in 0..m.constraints.len() {
                         if !self.eval_constraint(c, &t)? {
                             in_model = false;
+                            if let Some(tr) = &mut self.analyze_tracker {
+                                tr.constraint_pruned_states += 1;
+                            }
                             break;
                         }
                     }
@@ -3290,12 +3336,18 @@ impl<'a> Checker<'a> {
                         for c in &m.action_constraints {
                             if !self.eval_pred(c, &s, Some(&t))? {
                                 in_model = false;
+                                if let Some(tr) = &mut self.analyze_tracker {
+                                    tr.action_constraint_pruned_steps += 1;
+                                }
                                 break;
                             }
                         }
                     }
                     self.set_level(lvl + 1);
                     if in_model {
+                        if let Some(tr) = &mut self.analyze_tracker {
+                            tr.observe_step(&s, &t, nv);
+                        }
                         let fp = match known_fp {
                             Some(fp) => fp,
                             None => self.fingerprint(&t).inspect_err(|_| no_fp = true)?,
@@ -3303,6 +3355,9 @@ impl<'a> Checker<'a> {
                         let nid = self.states.len();
                         match self.fps.put(fp, self.set_id()) {
                             None => {
+                                if let Some(tr) = &mut self.analyze_tracker {
+                                    tr.observe_state(&t, nv);
+                                }
                                 id = nid as i64;
                                 if idmode {
                                     let r = idrows.borrow();

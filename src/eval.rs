@@ -728,6 +728,12 @@ pub struct Evaluator {
     /// of its successors ends at the first one `gen_found` is set for (TLC: `nss.hasStates()`).
     pub gen: Cell<bool>,
     pub gen_found: Cell<bool>,
+    /// `-analyze` / `conform -coverage-out`: AST probe table (None when disabled).
+    pub probes: RefCell<Option<Rc<crate::analyze::ProbeTable>>>,
+    /// Single-bit gate for probe recording (false when disabled or paused).
+    pub probe_active: Cell<bool>,
+    /// Monotonic counter of complete successors emitted in action enumeration (for fruitless_branch).
+    pub probe_emitted: Cell<u64>,
     pub(crate) at: Name,
     lambda: Name,
     enabled_mark: Name,
@@ -784,6 +790,9 @@ impl Evaluator {
             rng: Cell::new(0x9E3779B97F4A7C15),
             gen: Cell::new(false),
             gen_found: Cell::new(false),
+            probes: RefCell::new(None),
+            probe_active: Cell::new(false),
+            probe_emitted: Cell::new(0),
             at: name("@"),
             lambda: name("LAMBDA"),
             enabled_mark: name("\u{0}enabled"),
@@ -794,6 +803,170 @@ impl Evaluator {
 
     pub fn set_tracing(&self, on: bool) {
         self.tracing.set(on);
+    }
+
+    #[inline(always)]
+    pub(crate) fn probing(&self) -> bool {
+        self.probe_active.get() && self.in_enabled.get() == 0
+    }
+
+    #[inline]
+    pub(crate) fn probe_id(&self, key: crate::analyze::ProbeKey) -> Option<usize> {
+        self.probes.borrow().as_ref().and_then(|t| t.lookup(key))
+    }
+
+    #[inline]
+    pub(crate) fn with_probes(&self, f: impl FnOnce(&crate::analyze::ProbeTable)) {
+        if let Some(t) = self.probes.borrow().as_ref() {
+            f(t);
+        }
+    }
+
+    #[cold]
+    fn eval_or_probed(&self, a: &'static [Node], ctx: &C) -> R<Value> {
+        for x in a {
+            let pid = self.probe_id(crate::analyze::ProbeKey::OrBranch(x as *const Node as usize));
+            let b = self.eval_bool(x, ctx)?;
+            if let Some(id) = pid {
+                self.with_probes(|t| {
+                    t.bump_reached(id);
+                    if b {
+                        t.bump_taken(id);
+                    } else {
+                        t.bump_not_taken(id);
+                    }
+                });
+            }
+            if b {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
+    }
+
+    #[cold]
+    fn eval_if_probed(&self, n: N, a: &'static [Node], ctx: &C, lazy: bool) -> R<Value> {
+        let ptr = n as *const Node as usize;
+        let cond = self.eval_bool(&a[0], ctx)?;
+        let then_id = self.probe_id(crate::analyze::ProbeKey::IfBranch(ptr, true));
+        let else_id = self.probe_id(crate::analyze::ProbeKey::IfBranch(ptr, false));
+        self.with_probes(|t| {
+            if let Some(id) = then_id {
+                t.bump_reached(id);
+                if cond {
+                    t.bump_taken(id);
+                } else {
+                    t.bump_not_taken(id);
+                }
+            }
+            if let Some(id) = else_id {
+                t.bump_reached(id);
+                if cond {
+                    t.bump_not_taken(id);
+                } else {
+                    t.bump_taken(id);
+                }
+            }
+        });
+        let branch = if cond { &a[1] } else { &a[2] };
+        if lazy { self.eval_lazy(branch, ctx) } else { self.eval(branch, ctx) }
+    }
+
+    #[cold]
+    fn eval_imp_probed(&self, n: N, a: &'static [Node], ctx: &C) -> R<Value> {
+        let pid = self.probe_id(crate::analyze::ProbeKey::Implication(n as *const Node as usize));
+        let ant = self.eval_bool(&a[0], ctx)?;
+        if let Some(id) = pid {
+            self.with_probes(|t| {
+                t.bump_reached(id);
+                if ant {
+                    t.bump_taken(id);
+                } else {
+                    t.bump_not_taken(id);
+                }
+            });
+        }
+        if !ant {
+            return Ok(Value::Bool(true));
+        }
+        Ok(Value::Bool(self.eval_bool(&a[1], ctx)?))
+    }
+
+    #[cold]
+    fn eval_case_probed(&self, n: N, arms: &'static [(Node, Node)], other: Option<&'static Node>, ctx: &C, lazy: bool) -> R<Value> {
+        let ptr = n as *const Node as usize;
+        let mut first_true: Option<usize> = None;
+        for (idx, (c, _)) in arms.iter().enumerate() {
+            let pid = self.probe_id(crate::analyze::ProbeKey::CaseArm(ptr, idx));
+            if let Some(id) = pid {
+                self.with_probes(|t| t.bump_reached(id));
+            }
+            if first_true.is_none() {
+                let b = self.eval_bool(c, ctx)?;
+                if b {
+                    first_true = Some(idx);
+                    if let Some(id) = pid {
+                        self.with_probes(|t| t.bump_cond_true(id));
+                    }
+                } else if let Some(id) = pid {
+                    self.with_probes(|t| t.bump_not_taken(id));
+                }
+            } else {
+                let _pause = crate::analyze::ProbePause::pause(self);
+                if matches!(self.eval_bool(c, ctx), Ok(true)) {
+                    if let Some(id) = pid {
+                        self.with_probes(|t| t.bump_cond_true(id));
+                    }
+                } else if let Some(id) = pid {
+                    self.with_probes(|t| t.bump_not_taken(id));
+                }
+            }
+        }
+        if let Some(win) = first_true {
+            if let Some(id) = self.probe_id(crate::analyze::ProbeKey::CaseArm(ptr, win)) {
+                self.with_probes(|t| t.bump_taken(id));
+            }
+            if other.is_some() {
+                if let Some(id) = self.probe_id(crate::analyze::ProbeKey::CaseOther(ptr)) {
+                    self.with_probes(|t| {
+                        t.bump_reached(id);
+                        t.bump_not_taken(id);
+                    });
+                }
+            }
+            return if lazy { self.eval_lazy(&arms[win].1, ctx) } else { self.eval(&arms[win].1, ctx) };
+        }
+        if let Some(o) = other {
+            if let Some(id) = self.probe_id(crate::analyze::ProbeKey::CaseOther(ptr)) {
+                self.with_probes(|t| {
+                    t.bump_reached(id);
+                    t.bump_taken(id);
+                });
+            }
+            return if lazy { self.eval_lazy(o, ctx) } else { self.eval(o, ctx) };
+        }
+        self.fail("Attempted to evaluate a CASE expression in which none of the conditions were true.".into(), n)
+    }
+
+    #[cold]
+    fn eval_quant_probed(&self, n: N, forall: bool, bounds: &'static [Bound], body: N, ctx: &C) -> R<Value> {
+        let pid = self.probe_id(crate::analyze::ProbeKey::QuantDomain(n as *const Node as usize));
+        let mut count = 0u64;
+        let res = if forall {
+            !self.walk_bindings(bounds, ctx, &mut |c| {
+                count += 1;
+                Ok(!self.eval_bool(body, c)?)
+            })?
+        } else {
+            self.walk_bindings(bounds, ctx, &mut |c| {
+                count += 1;
+                self.eval_bool(body, c)
+            })?
+        };
+        if let Some(id) = pid {
+            self.with_probes(|t| t.bump_quant(id, count == 0));
+        }
+        Ok(Value::Bool(res))
     }
     pub fn fail<T>(&self, msg: String, n: N) -> R<T> {
         Err(Box::new(Fail::Tla(TlaError { msg, loc: Some(n.loc), module: n.module_str(), kind: "eval" })))
@@ -1952,6 +2125,9 @@ impl Evaluator {
                 Ok(Value::Bool(true))
             }
             K::Or => {
+                if self.probing() {
+                    return self.eval_or_probed(a, ctx);
+                }
                 for x in a {
                     if self.eval_bool(x, ctx)? {
                         return Ok(Value::Bool(true));
@@ -1983,6 +2159,9 @@ impl Evaluator {
                 Ok(Value::Bool(eq == (k == K::Eq)))
             }
             K::If => {
+                if self.probing() {
+                    return self.eval_if_probed(n, a, ctx, false);
+                }
                 if self.eval_bool(&a[0], ctx)? {
                     self.eval(&a[1], ctx)
                 } else {
@@ -2008,6 +2187,9 @@ impl Evaluator {
             }
             E::Op(k, a) => self.eval_op(n, *k, a, ctx),
             E::Case { arms, other } => {
+                if self.probing() {
+                    return self.eval_case_probed(n, arms, other.as_deref(), ctx, false);
+                }
                 for (c, e) in arms {
                     if self.eval_bool(c, ctx)? {
                         return self.eval(e, ctx);
@@ -2021,6 +2203,9 @@ impl Evaluator {
             E::Let { defs, body } => self.eval(body, &self.bind_let(defs, ctx)),
             E::Quant { forall, bounds, body } => {
                 let body: N = body;
+                if self.probing() {
+                    return self.eval_quant_probed(n, *forall, bounds, body, ctx);
+                }
                 if *forall {
                     Ok(Value::Bool(!self.walk_bindings(bounds, ctx, &mut |c| Ok(!self.eval_bool(body, c)?))?))
                 } else {
@@ -2221,6 +2406,9 @@ impl Evaluator {
                 Ok(Value::Bool(true))
             }
             K::Or => {
+                if self.probing() {
+                    return self.eval_or_probed(a, ctx);
+                }
                 for x in a {
                     if self.eval_bool(x, ctx)? {
                         return Ok(Value::Bool(true));
@@ -2229,7 +2417,12 @@ impl Evaluator {
                 Ok(Value::Bool(false))
             }
             K::Not => Ok(Value::Bool(!self.eval_bool(&a[0], ctx)?)),
-            K::Imp => Ok(Value::Bool(!self.eval_bool(&a[0], ctx)? || self.eval_bool(&a[1], ctx)?)),
+            K::Imp => {
+                if self.probing() {
+                    return self.eval_imp_probed(n, a, ctx);
+                }
+                Ok(Value::Bool(!self.eval_bool(&a[0], ctx)? || self.eval_bool(&a[1], ctx)?))
+            }
             K::Eqv => Ok(Value::Bool(self.eval_bool(&a[0], ctx)? == self.eval_bool(&a[1], ctx)?)),
             K::Eq => Ok(Value::Bool(val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
             K::Ne => Ok(Value::Bool(!val_eq(&self.eval(&a[0], ctx)?, &self.eval(&a[1], ctx)?)?)),
@@ -2359,6 +2552,9 @@ impl Evaluator {
                 Ok(Value::Set(Rc::new(SetV::new(SetK::Cross(sets)))))
             }
             K::If => {
+                if self.probing() {
+                    return self.eval_if_probed(n, a, ctx, false);
+                }
                 if self.eval_bool(&a[0], ctx)? {
                     self.eval(&a[1], ctx)
                 } else {
@@ -2449,8 +2645,16 @@ impl Evaluator {
     pub fn eval_lazy(&self, n: N, ctx: &C) -> R<Value> {
         match &n.e {
             E::FnDef { .. } => return Ok(Value::LazyFcn(LazyFcn::new(n, ctx.clone()))),
-            E::Op(K::If, a) => return if self.eval_bool(&a[0], ctx)? { self.eval_lazy(&a[1], ctx) } else { self.eval_lazy(&a[2], ctx) },
+            E::Op(K::If, a) => {
+                if self.probing() {
+                    return self.eval_if_probed(n, a, ctx, true);
+                }
+                return if self.eval_bool(&a[0], ctx)? { self.eval_lazy(&a[1], ctx) } else { self.eval_lazy(&a[2], ctx) };
+            }
             E::Case { arms, other } => {
+                if self.probing() {
+                    return self.eval_case_probed(n, arms, other.as_deref(), ctx, true);
+                }
                 for (c, e) in arms {
                     if self.eval_bool(c, ctx)? {
                         return self.eval_lazy(e, ctx);
@@ -3142,13 +3346,52 @@ impl Evaluator {
                     if self.generating() {
                         return self.gen_or(a, e.junction, ctx, k);
                     }
+                    if self.probing() && !self.init_mode.get() {
+                        for d in a {
+                            let pid = self.probe_id(crate::analyze::ProbeKey::OrBranch(d as *const Node as usize));
+                            let before = self.probe_emitted.get();
+                            let mut local_k = 0u64;
+                            let r = self.enumerate(d, ctx, &mut || {
+                                local_k += 1;
+                                k()
+                            });
+                            let produced = self.probe_emitted.get().saturating_sub(before);
+                            if let Some(id) = pid {
+                                self.with_probes(|t| {
+                                    t.bump_reached(id);
+                                    if local_k > 0 {
+                                        t.bump_taken(id);
+                                        t.bump_action_taken(id);
+                                        t.bump_yielded(id, produced);
+                                    } else {
+                                        t.bump_not_taken(id);
+                                    }
+                                });
+                            }
+                            r?;
+                        }
+                        return Ok(());
+                    }
                     for d in a {
                         self.enumerate(d, ctx, k)?;
                     }
                     return Ok(());
                 }
                 K::Imp => {
-                    if !self.eval_bool(&a[0], ctx)? {
+                    let ant = self.eval_bool(&a[0], ctx)?;
+                    if self.probing() && !self.init_mode.get() {
+                        if let Some(id) = self.probe_id(crate::analyze::ProbeKey::Implication(e as *const Node as usize)) {
+                            self.with_probes(|t| {
+                                t.bump_reached(id);
+                                if ant {
+                                    t.bump_taken(id);
+                                } else {
+                                    t.bump_not_taken(id);
+                                }
+                            });
+                        }
+                    }
+                    if !ant {
                         return k();
                     }
                     return self.enumerate(&a[1], ctx, k);
@@ -3193,6 +3436,31 @@ impl Evaluator {
                     }
                 }
                 K::If => {
+                    if self.probing() && !self.init_mode.get() {
+                        let ptr = e as *const Node as usize;
+                        let cond = self.eval_bool(&a[0], ctx)?;
+                        let then_id = self.probe_id(crate::analyze::ProbeKey::IfBranch(ptr, true));
+                        let else_id = self.probe_id(crate::analyze::ProbeKey::IfBranch(ptr, false));
+                        let (taken_id, other_id, branch) = if cond { (then_id, else_id, &a[1]) } else { (else_id, then_id, &a[2]) };
+                        self.with_probes(|t| {
+                            if let Some(id) = taken_id {
+                                t.bump_reached(id);
+                                t.bump_taken(id);
+                                t.bump_action_taken(id);
+                            }
+                            if let Some(id) = other_id {
+                                t.bump_reached(id);
+                                t.bump_not_taken(id);
+                            }
+                        });
+                        let before = self.probe_emitted.get();
+                        let r = self.enumerate(branch, ctx, k);
+                        let produced = self.probe_emitted.get().saturating_sub(before);
+                        if let Some(id) = taken_id {
+                            self.with_probes(|t| t.bump_yielded(id, produced));
+                        }
+                        return r;
+                    }
                     return if self.eval_bool(&a[0], ctx)? { self.enumerate(&a[1], ctx, k) } else { self.enumerate(&a[2], ctx, k) };
                 }
                 K::Eq => {
@@ -3293,10 +3561,20 @@ impl Evaluator {
                     return self.gen_exists(bounds, body, ctx, k);
                 }
                 if !*forall {
+                    let pid = if self.probing() && !self.init_mode.get() {
+                        self.probe_id(crate::analyze::ProbeKey::QuantDomain(e as *const Node as usize))
+                    } else {
+                        None
+                    };
+                    let mut count = 0u64;
                     self.walk_bindings(bounds, ctx, &mut |c| {
+                        count += 1;
                         self.enumerate(body, c, k)?;
                         Ok(false)
                     })?;
+                    if let Some(id) = pid {
+                        self.with_probes(|t| t.bump_quant(id, count == 0));
+                    }
                     return Ok(());
                 }
                 // \A is a conjunction over all bindings
@@ -3305,6 +3583,11 @@ impl Evaluator {
                     ctxs.push(c.clone());
                     Ok(false)
                 })?;
+                if self.probing() && !self.init_mode.get() {
+                    if let Some(id) = self.probe_id(crate::analyze::ProbeKey::QuantDomain(e as *const Node as usize)) {
+                        self.with_probes(|t| t.bump_quant(id, ctxs.is_empty()));
+                    }
+                }
                 fn go(ev: &Evaluator, body: N, ctxs: &[C], i: usize, k: &mut dyn FnMut() -> R<()>) -> R<()> {
                     if i == ctxs.len() {
                         return k();
@@ -3317,6 +3600,78 @@ impl Evaluator {
                 if self.generating() {
                     // TLC's generator has no CASE: java.lang.UnsupportedOperationException
                     return Err(Box::new(Fail::Check { status: "generate-case", message: "Probabilistic evaluation of next-state relation not implemented for CASE yet.".into() }));
+                }
+                if self.probing() && !self.init_mode.get() {
+                    let ptr = e as *const Node as usize;
+                    let mut first_true: Option<usize> = None;
+                    for (idx, (c, _)) in arms.iter().enumerate() {
+                        let pid = self.probe_id(crate::analyze::ProbeKey::CaseArm(ptr, idx));
+                        if let Some(id) = pid {
+                            self.with_probes(|t| t.bump_reached(id));
+                        }
+                        if first_true.is_none() {
+                            let b = self.eval_bool(c, ctx)?;
+                            if b {
+                                first_true = Some(idx);
+                                if let Some(id) = pid {
+                                    self.with_probes(|t| t.bump_cond_true(id));
+                                }
+                            } else if let Some(id) = pid {
+                                self.with_probes(|t| t.bump_not_taken(id));
+                            }
+                        } else {
+                            let _pause = crate::analyze::ProbePause::pause(self);
+                            if matches!(self.eval_bool(c, ctx), Ok(true)) {
+                                if let Some(id) = pid {
+                                    self.with_probes(|t| t.bump_cond_true(id));
+                                }
+                            } else if let Some(id) = pid {
+                                self.with_probes(|t| t.bump_not_taken(id));
+                            }
+                        }
+                    }
+                    if let Some(win) = first_true {
+                        let win_id = self.probe_id(crate::analyze::ProbeKey::CaseArm(ptr, win));
+                        if let Some(id) = win_id {
+                            self.with_probes(|t| {
+                                t.bump_taken(id);
+                                t.bump_action_taken(id);
+                            });
+                        }
+                        if other.is_some() {
+                            if let Some(id) = self.probe_id(crate::analyze::ProbeKey::CaseOther(ptr)) {
+                                self.with_probes(|t| {
+                                    t.bump_reached(id);
+                                    t.bump_not_taken(id);
+                                });
+                            }
+                        }
+                        let before = self.probe_emitted.get();
+                        let r = self.enumerate(&arms[win].1, ctx, k);
+                        let produced = self.probe_emitted.get().saturating_sub(before);
+                        if let Some(id) = win_id {
+                            self.with_probes(|t| t.bump_yielded(id, produced));
+                        }
+                        return r;
+                    }
+                    if let Some(o) = other {
+                        let other_id = self.probe_id(crate::analyze::ProbeKey::CaseOther(ptr));
+                        if let Some(id) = other_id {
+                            self.with_probes(|t| {
+                                t.bump_reached(id);
+                                t.bump_taken(id);
+                                t.bump_action_taken(id);
+                            });
+                        }
+                        let before = self.probe_emitted.get();
+                        let r = self.enumerate(o, ctx, k);
+                        let produced = self.probe_emitted.get().saturating_sub(before);
+                        if let Some(id) = other_id {
+                            self.with_probes(|t| t.bump_yielded(id, produced));
+                        }
+                        return r;
+                    }
+                    return self.fail("Attempted to evaluate a CASE expression in which none of the conditions were true.".into(), e);
                 }
                 for (c, x) in arms {
                     if self.eval_bool(c, ctx)? {
@@ -3518,6 +3873,34 @@ impl Evaluator {
     pub(crate) fn enum_conj(&self, items: &'static [Node], i: usize, ctx: &C, k: &mut dyn FnMut() -> R<()>) -> R<()> {
         if i == items.len() {
             return k();
+        }
+        if self.probing() && !self.init_mode.get() {
+            if let Some(pid) = self.probe_id(crate::analyze::ProbeKey::Guard(&items[i] as *const Node as usize)) {
+                let before = self.probe_emitted.get();
+                let mut passed = false;
+                let r = if i == items.len() - 1 {
+                    self.enumerate(&items[i], ctx, &mut || {
+                        passed = true;
+                        k()
+                    })
+                } else {
+                    self.enumerate(&items[i], ctx, &mut || {
+                        passed = true;
+                        self.enum_conj(items, i + 1, ctx, &mut *k)
+                    })
+                };
+                let produced = self.probe_emitted.get().saturating_sub(before);
+                self.with_probes(|t| {
+                    t.bump_reached(pid);
+                    if passed {
+                        t.bump_taken(pid);
+                        t.bump_yielded(pid, produced);
+                    } else {
+                        t.bump_not_taken(pid);
+                    }
+                });
+                return r;
+            }
         }
         if i == items.len() - 1 {
             return self.enumerate(&items[i], ctx, k);

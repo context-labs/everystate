@@ -583,7 +583,7 @@ pub fn run_witness(
     // Stage 0: Build bounded BFS state graph once.
     let mut ck = Checker::new(
         model,
-        CheckOptions { check_deadlock: false, record_graph: true, lncheck: LnCheck::Off, par: None, store: None, coverage: false },
+        CheckOptions { check_deadlock: false, record_graph: true, lncheck: LnCheck::Off, par: None, store: None, coverage: false, analyze: false },
     );
     ck.set_limits(opts.max_states, opts.max_depth);
     if opts.no_invariants {
