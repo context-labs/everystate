@@ -732,3 +732,83 @@ test('diff: detects temporal PROPERTY regressions (Flips S4 vs Base) and flags i
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('diff: ignores lossy VIEW (Unkept VIEW NoLimit, Hidden VIEW V) and fails closed on truncated -max-states', () => {
+  const dir = mkTmp('view-and-trunc');
+  try {
+    // 1) Unkept Gone vs Back with VIEW NoLimit on Back must still catch the refinement violation.
+    const unkeptSrc = fs.readFileSync(path.resolve(here, 'liveness/Unkept.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Unkept.tla'), unkeptSrc);
+    fs.writeFileSync(path.join(dir, 'gone.cfg'), 'SPECIFICATION Gone\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'back_view.cfg'), 'SPECIFICATION Back\nVIEW NoLimit\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'back.cfg'), 'SPECIFICATION Back\nCHECK_DEADLOCK FALSE\n');
+
+    const rView = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-old-config', 'gone.cfg', '-new-config', 'back_view.cfg', 'Unkept.tla', 'Unkept.tla'],
+      dir,
+    );
+    assert.equal(rView.code, 1, `expected exit 1 with VIEW NoLimit, got ${rView.code}: ${rView.out}\n${rView.err}`);
+    const jView = JSON.parse(rView.out);
+    assert.equal(jView.refinement.refinesOld, false);
+    assert.equal(jView.refinement.status, 'violated');
+
+    // 2) Truncated -max-states 2 on Unkept Gone vs Back must fail closed (never holds / exit 0).
+    const rTrunc = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-max-states', '2', '-old-config', 'gone.cfg', '-new-config', 'back.cfg', 'Unkept.tla', 'Unkept.tla'],
+      dir,
+    );
+    assert.equal(rTrunc.code, 1, `expected exit 1 on truncated refinement check, got ${rTrunc.code}: ${rTrunc.out}\n${rTrunc.err}`);
+    const jTrunc = JSON.parse(rTrunc.out);
+    assert.equal(jTrunc.refinement.refinesOld, false);
+    assert.notEqual(jTrunc.refinement.status, 'holds');
+    assert.equal(jTrunc.caveats.incompleteGraph, true);
+
+    // 3) Identical Hidden.tla with VIEW V on old config must NOT emit spurious Up violations.
+    const hiddenSrc = fs.readFileSync(path.resolve(here, 'liveness/Hidden.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Hidden.tla'), hiddenSrc);
+    fs.writeFileSync(path.join(dir, 'hidden_view.cfg'), 'SPECIFICATION Spec\nVIEW V\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'hidden_exact.cfg'), 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    const rHidden = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-old-config', 'hidden_view.cfg', '-new-config', 'hidden_exact.cfg', 'Hidden.tla', 'Hidden.tla'],
+      dir,
+    );
+    assert.equal(rHidden.code, 0, `expected exit 0 for identical Hidden.tla with VIEW V, got ${rHidden.code}: ${rHidden.out}\n${rHidden.err}`);
+    const jHidden = JSON.parse(rHidden.out);
+    assert.equal(jHidden.refinement.refinesOld, true);
+    assert.equal(jHidden.refinement.status, 'holds');
+    assert.equal(jHidden.refinement.refinementViolations.count, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: tracks TLCGet("level") during temporal PROPERTY checking (Levels PROPERTY P7)', () => {
+  const dir = mkTmp('levels-temporal');
+  try {
+    const levelsSrc = fs.readFileSync(path.resolve(here, 'liveness/Levels.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Levels.tla'), levelsSrc);
+    fs.writeFileSync(path.join(dir, 'old.cfg'), 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'new_p7.cfg'), 'SPECIFICATION Spec\nPROPERTY P7\nCHECK_DEADLOCK FALSE\n');
+
+    // Confirm normal checker rejects Levels with PROPERTY P7 (exit 13).
+    const rCheck = cli(['-config', 'new_p7.cfg', 'Levels.tla'], dir);
+    assert.equal(rCheck.code, 13, `expected checker exit 13 on Levels P7, got ${rCheck.code}: ${rCheck.out}`);
+
+    // diff must detect the same temporal violation and fail with exit 1 under -fail-on-regression.
+    const rDiff = cli(
+      ['diff', '-json', '-fail-on-regression', '-old-config', 'old.cfg', '-new-config', 'new_p7.cfg', 'Levels.tla', 'Levels.tla'],
+      dir,
+    );
+    assert.equal(rDiff.code, 1, `expected diff exit 1 on Levels P7 regression, got ${rDiff.code}: ${rDiff.out}\n${rDiff.err}`);
+    const j = JSON.parse(rDiff.out);
+    assert.equal(j.caveats.temporalChecked, true);
+    assert.equal(j.safety.oldTemporalOk, true);
+    assert.equal(j.safety.newTemporalOk, false);
+    assert.equal(j.safety.temporalRegression, true);
+    assert.equal(j.safety.newTemporalViolation.kind, 'liveness');
+    assert.equal(j.safety.newTemporalViolation.name, 'P7');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -456,6 +456,113 @@ fn trace_edge_path(sp: &ShortestPaths, target_sid: u32) -> (u32, Vec<usize>) {
     (cur, eids)
 }
 
+fn parse_fault_list(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+
+    let mut push_item = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                angle += 1;
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                angle = angle.saturating_sub(1);
+                i += 2;
+            }
+            b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                push_item(&raw[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    push_item(&raw[start..]);
+    out
+}
+
+fn strip_outer_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Materializes a concrete `conform`-compatible trace from `(init_sid, path_eids)`.
 ///
 /// Strictly fallible: under `VIEW` or `SYMMETRY`, resolves concrete successors for the exact
@@ -463,7 +570,7 @@ fn trace_edge_path(sp: &ShortestPaths, target_sid: u32) -> (u32, Vec<usize>) {
 /// representative transition when concrete replay fails.
 fn materialize_trace(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     edges: &[(u32, u32, u32)],
     edge_step_idx: &[usize],
     is_fault: &[bool],
@@ -481,16 +588,17 @@ fn materialize_trace(
     for &eid in path_eids {
         let (u, ai, v) = edges[eid];
         let ai_u = ai as usize;
+        let cur_level = steps.len() as u32;
         let next_state = if !use_real {
             ck.state_at(v as usize)
         } else if same_state(&cur_state, &ck.state_at(u as usize), nvars) {
             if let Some(real) = ck.real_step(edge_step_idx[eid]) {
                 real
             } else {
-                resolve_concrete_step(model, ck, &cur_state, ai_u, v)?
+                resolve_concrete_step(model, ck, &cur_state, ai_u, v, cur_level)?
             }
         } else {
-            resolve_concrete_step(model, ck, &cur_state, ai_u, v)?
+            resolve_concrete_step(model, ck, &cur_state, ai_u, v, cur_level)?
         };
         let step_idx = steps.len();
         if is_fault.get(ai_u).copied().unwrap_or(false) {
@@ -504,17 +612,20 @@ fn materialize_trace(
 
 fn resolve_concrete_step(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     cur_state: &StateRef,
     expected_ai: usize,
     target_v: u32,
+    from_level: u32,
 ) -> Option<StateRef> {
     let act_slice = model.actions.get(expected_ai..expected_ai + 1)?;
     let mut succs = vec![];
     let mut acts = vec![];
+    ck.set_level(from_level);
     ck.successors_for_actions(cur_state, act_slice, &mut succs, &mut acts).ok()?;
     for st in succs {
         let mut ok = true;
+        ck.set_level(from_level + 1);
         for c in &model.constraints {
             if !matches!(ck.eval_pred(c, &st, None), Ok(true)) {
                 ok = false;
@@ -522,6 +633,7 @@ fn resolve_concrete_step(
             }
         }
         if ok {
+            ck.set_level(from_level);
             for c in &model.action_constraints {
                 if !matches!(ck.eval_pred(c, cur_state, Some(&st)), Ok(true)) {
                     ok = false;
@@ -538,10 +650,11 @@ fn resolve_concrete_step(
 
 fn is_legal_concrete_step(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     from: &StateRef,
     action_idx: usize,
     to: &StateRef,
+    from_level: u32,
 ) -> bool {
     let nvars = model.vars.len();
     let Some(act_slice) = model.actions.get(action_idx..action_idx + 1) else {
@@ -549,6 +662,7 @@ fn is_legal_concrete_step(
     };
     let mut succs = vec![];
     let mut acts = vec![];
+    ck.set_level(from_level);
     if ck.successors_for_actions(from, act_slice, &mut succs, &mut acts).is_err() {
         return false;
     }
@@ -557,6 +671,7 @@ fn is_legal_concrete_step(
             continue;
         }
         let mut ok = true;
+        ck.set_level(from_level + 1);
         for c in &model.constraints {
             if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
                 ok = false;
@@ -564,6 +679,7 @@ fn is_legal_concrete_step(
             }
         }
         if ok {
+            ck.set_level(from_level);
             for c in &model.action_constraints {
                 if !matches!(ck.eval_pred(c, from, Some(t)), Ok(true)) {
                     ok = false;
@@ -580,7 +696,7 @@ fn is_legal_concrete_step(
 
 fn validate_concrete_trace(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     steps: &[WitnessStep],
     pred_expr: Option<&Pred>,
     avoid_expr: Option<&Pred>,
@@ -591,13 +707,15 @@ fn validate_concrete_trace(
     if steps.is_empty() || steps[0].action_idx.is_some() {
         return false;
     }
+    ck.set_level(1);
     for c in &model.constraints {
         if !matches!(ck.eval_pred(c, &steps[0].state, None), Ok(true)) {
             return false;
         }
     }
     if let Some(ap) = avoid_expr {
-        for st in steps {
+        for (idx, st) in steps.iter().enumerate() {
+            ck.set_level((idx + 1) as u32);
             if !matches!(ck.eval_pred(ap, &st.state, None), Ok(false)) {
                 return false;
             }
@@ -608,7 +726,7 @@ fn validate_concrete_trace(
         let Some(ai) = steps[i].action_idx else {
             return false;
         };
-        if !is_legal_concrete_step(model, ck, &steps[i - 1].state, ai, &steps[i].state) {
+        if !is_legal_concrete_step(model, ck, &steps[i - 1].state, ai, &steps[i].state, i as u32) {
             return false;
         }
         if is_fault.get(ai).copied().unwrap_or(false) {
@@ -619,6 +737,7 @@ fn validate_concrete_trace(
         return false;
     }
     if let Some(pp) = pred_expr {
+        ck.set_level(steps.len() as u32);
         let last = &steps[steps.len() - 1].state;
         if !matches!(ck.eval_pred(pp, last, None), Ok(true)) {
             return false;
@@ -754,20 +873,29 @@ pub fn run_witness(
         }
     }
 
-    // Classify fault actions by `part_name()` or full `part_name(params)`.
+    // Classify fault actions by `part_name()`, full `part_name(params)`, or `a.name`
+    // (with whitespace-normalized fallback outside strings so `Send(1, 2)` matches `Send(1,2)`).
     let fault_set: HashSet<&str> = opts.faults.iter().map(|s| s.as_str()).collect();
+    let fault_norm: HashSet<String> = opts.faults.iter().map(|s| strip_outer_ws(s)).collect();
     let is_fault: Vec<bool> = model
         .actions
         .iter()
         .enumerate()
-        .map(|(ai, a)| fault_set.contains(a.part_name()) || fault_set.contains(action_names[ai].as_str()))
+        .map(|(ai, a)| {
+            fault_set.contains(a.part_name())
+                || fault_set.contains(action_names[ai].as_str())
+                || fault_set.contains(a.name.as_str())
+                || fault_norm.contains(&strip_outer_ws(&action_names[ai]))
+        })
         .collect();
 
-    // Evaluate `-avoid` and `-pred` across all states in the graph.
+    // Evaluate `-avoid` and `-pred` across all states in the graph, setting TLCGet("level")
+    // to each state's BFS discovery level to match checker.rs.
     let mut avoided = vec![false; states];
     let mut avoided_count = 0usize;
     if let Some(ap) = avoid_expr {
         for sid in 0..states {
+            ck.set_level(ck.level_of(sid));
             let st = ck.state_at(sid);
             if ck.eval_pred(ap, &st, None)? {
                 avoided[sid] = true;
@@ -779,6 +907,7 @@ pub fn run_witness(
     let mut matches_pred = vec![false; states];
     if let Some(pp) = pred_expr {
         for sid in 0..states {
+            ck.set_level(ck.level_of(sid));
             let st = ck.state_at(sid);
             if ck.eval_pred(pp, &st, None)? {
                 matches_pred[sid] = true;
@@ -819,11 +948,11 @@ pub fn run_witness(
                 }
                 let (init_sid, path_eids) = trace_edge_path(&sp, sid);
                 let Some((steps, fault_steps)) =
-                    materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+                    materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
                 else {
                     continue;
                 };
-                if !validate_concrete_trace(model, &ck, &steps, pred_expr, avoid_expr, &is_fault, faults, &fault_steps) {
+                if !validate_concrete_trace(model, &mut ck, &steps, pred_expr, avoid_expr, &is_fault, faults, &fault_steps) {
                     continue;
                 }
                 let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
@@ -926,11 +1055,11 @@ pub fn run_witness(
             let faults = sp.dist[u as usize].0 + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
             let hops = path_eids.len() as u32;
             let Some((steps, fault_steps)) =
-                materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+                materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
             else {
                 continue;
             };
-            if !validate_concrete_trace(model, &ck, &steps, None, avoid_expr, &is_fault, faults, &fault_steps) {
+            if !validate_concrete_trace(model, &mut ck, &steps, None, avoid_expr, &is_fault, faults, &fault_steps) {
                 continue;
             }
             let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
@@ -1024,11 +1153,11 @@ pub fn run_witness(
             let c = &cands[ci];
             let v = edges[c.eid].2;
             let Some((steps, fault_steps)) =
-                materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids)
+                materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids)
             else {
                 continue;
             };
-            if !validate_concrete_trace(model, &ck, &steps, None, avoid_expr, &is_fault, c.faults, &fault_steps) {
+            if !validate_concrete_trace(model, &mut ck, &steps, None, avoid_expr, &is_fault, c.faults, &fault_steps) {
                 continue;
             }
             let (new_a, new_e, new_s) = account_coverage(c.init_sid, &c.path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
@@ -1065,12 +1194,16 @@ pub fn run_witness(
         }
     }
 
-    let (status, exit_code) = if pred_found {
-        ("found", 0)
-    } else if complete {
-        ("unreachable", EXIT_UNREACHABLE)
-    } else {
+    let (status, exit_code) = if !pred_found {
+        if complete {
+            ("unreachable", EXIT_UNREACHABLE)
+        } else {
+            ("truncated", EXIT_TRUNCATED)
+        }
+    } else if (opts.cover_actions || opts.cover_edges) && !complete {
         ("truncated", EXIT_TRUNCATED)
+    } else {
+        ("found", 0)
     };
     let mode = match (opts.pred.is_some(), opts.cover_actions, opts.cover_edges) {
         (true, false, false) => "pred",
@@ -1438,9 +1571,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 i += 1;
                 match argv.get(i) {
                     Some(v) => {
-                        for item in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            if !opts.faults.iter().any(|x| x == item) {
-                                opts.faults.push(item.to_string());
+                        for item in parse_fault_list(v) {
+                            if !opts.faults.iter().any(|x| x == &item) {
+                                opts.faults.push(item);
                             }
                         }
                     }
@@ -1538,12 +1671,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
         let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
         let mut cfg = parse_config(&text)?;
-        // Default targeted witness search (-pred / -avoid) to exact concrete states so lossy
-        // VIEW or SYMMETRY reductions cannot hide or mis-evaluate predicates on concrete states.
-        if opts.pred.is_some() || opts.avoid.is_some() {
-            cfg.view = None;
-            cfg.symmetry = None;
-        }
+        // Always explore exact concrete states in witness so lossy VIEW or SYMMETRY
+        // reductions cannot hide reachable actions/edges or mis-evaluate predicates.
+        cfg.view = None;
+        cfg.symmetry = None;
         let model = build_model(&root_name, resolve, &cfg, host.clone())?;
         let pred_p = match opts.pred.as_deref() {
             Some(_) => Some(resolve_injected_pred(&model, PRED_DEF_NAME, "-pred")?),

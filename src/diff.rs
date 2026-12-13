@@ -849,7 +849,16 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
     } else {
         None
     };
-    if model.view.is_some() || model.symmetry.is_some() || has_temporal_props {
+    let temporal_reads_level = has_temporal_props
+        && model
+            .live_props
+            .iter()
+            .chain(model.fairness.iter())
+            .any(|p| crate::compile::reads_level(p.e, &p.ctx));
+    if prepared_live.is_some() {
+        ck.live_levels = model.symmetry.is_none() && temporal_reads_level;
+    }
+    if model.view.is_some() || model.symmetry.is_some() || has_temporal_props || ck.live_levels {
         ck.keep_real_steps();
     }
 
@@ -903,6 +912,7 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
     if violations.safety_ok && !model.invariants.is_empty() {
         if !has_constraints {
             for sid in 0..total_states {
+                ck.set_level(ck.level_of(sid));
                 let st = ck.state_at(sid);
                 if let Some((ii, res)) = ck.check_invariants(&st) {
                     let inv_name = model.invariants[ii].name.clone();
@@ -932,8 +942,10 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
             }
         } else {
             let mut checked_in_model = vec![false; total_states];
+            ck.set_level(1);
             let raw_inits = ck.enumerate_init()?;
             for st in &raw_inits {
+                ck.set_level(1);
                 let mut in_model = true;
                 for c in &model.constraints {
                     if !ck.eval_pred(c, st, None)? {
@@ -986,12 +998,15 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
                 let mut succs_buf = vec![];
                 let mut acts_buf = vec![];
                 'bfs_inv: for sid in 0..expanded_states {
+                    let lvl = ck.level_of(sid);
+                    ck.set_level(lvl);
                     let s = ck.state_at(sid);
                     succs_buf.clear();
                     acts_buf.clear();
                     ck.successors(&s, &mut succs_buf, &mut acts_buf)?;
                     for (t, ai) in succs_buf.iter().zip(acts_buf.iter()) {
                         let mut in_model = true;
+                        ck.set_level(lvl + 1);
                         for c in &model.constraints {
                             if !ck.eval_pred(c, t, None)? {
                                 in_model = false;
@@ -999,6 +1014,7 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
                             }
                         }
                         if in_model {
+                            ck.set_level(lvl);
                             for c in &model.action_constraints {
                                 if !ck.eval_pred(c, &s, Some(t))? {
                                     in_model = false;
@@ -1006,6 +1022,7 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
                                 }
                             }
                         }
+                        ck.set_level(lvl + 1);
                         let mut should_check = true;
                         if in_model {
                             if let Ok(Some(id)) = ck.state_id_of(t) {
@@ -2218,7 +2235,14 @@ pub fn diff_snapshots(
     let (refinement_status, refines_old) =
         if init_violations_count > 0 || refinement_violations_count > 0 {
             ("violated", false)
-        } else if refinement_truncated {
+        } else if refinement_truncated
+            || !old.complete
+            || !new.complete
+            || old.has_view
+            || new.has_view
+            || old.has_symmetry
+            || new.has_symmetry
+        {
             ("unknown", false)
         } else {
             ("holds", true)
@@ -2419,7 +2443,7 @@ fn load_spec_for_dump(
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
 
-    let cfg: Config = match config {
+    let mut cfg: Config = match config {
         Some(explicit) => {
             let mut cfg_path = explicit.to_string();
             if !cfg_path.ends_with(".cfg")
@@ -2469,6 +2493,11 @@ fn load_spec_for_dump(
             }
         }
     };
+
+    // Explore exact concrete state spaces for semantic diff so lossy VIEW or SYMMETRY
+    // reductions cannot hide violations or introduce spurious quotient transitions.
+    cfg.view = None;
+    cfg.symmetry = None;
 
     let mut libs = vec![dir];
     libs.extend(library_paths.iter().cloned());

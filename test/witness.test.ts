@@ -27,7 +27,7 @@ function writeSpec(dir: string, name: string, tla: string, cfg: string) {
   fs.writeFileSync(path.join(dir, `${name}.cfg`), cfg);
 }
 
-function assertAllConform(dir: string, specFile: string, outDir: string, expectedCount: number) {
+function assertAllConform(dir: string, specFile: string, outDir: string, expectedCount: number, cfgFile?: string) {
   const files = fs
     .readdirSync(outDir)
     .filter((f) => f.endsWith('.jsonl'))
@@ -35,7 +35,10 @@ function assertAllConform(dir: string, specFile: string, outDir: string, expecte
   assert.equal(files.length, expectedCount, `expected ${expectedCount} JSONL witnesses in ${outDir}, got ${files.length}`);
   for (const f of files) {
     const tracePath = path.join(outDir, f);
-    const r = cli(['conform', '-json', '-trace', tracePath, specFile], dir);
+    const args = ['conform', '-json', '-trace', tracePath];
+    if (cfgFile) args.push('-config', cfgFile);
+    args.push(specFile);
+    const r = cli(args, dir);
     assert.equal(r.code, 0, `witness ${f} failed conform (exit ${r.code}): ${r.out}\n${fs.readFileSync(tracePath, 'utf8')}`);
     const j = JSON.parse(r.out);
     assert.equal(j.status, 'conforms', `witness ${f} did not conform: ${r.out}`);
@@ -455,10 +458,10 @@ INVARIANT TypeOK
   }
 });
 
-test('witness: handles VIEW and SYMMETRY with concrete states that round-trip through conform', () => {
+test('witness: ignores VIEW and SYMMETRY for exact concrete states that round-trip through conform', () => {
   const dir = mkTmp('viewsym');
   try {
-    // 1) VIEW spec where clock advances while view only tracks state.
+    // 1) VIEW spec where clock advances while view only tracks state (bounded so exact search completes).
     writeSpec(
       dir,
       'ViewSpec',
@@ -467,8 +470,8 @@ EXTENDS Naturals
 VARIABLES s, clk
 
 Init == s = "a" /\\ clk = 0
-ToB == s = "a" /\\ s' = "b" /\\ clk' = clk + 1
-ToA == s = "b" /\\ s' = "a" /\\ clk' = clk + 1
+ToB == s = "a" /\\ clk < 3 /\\ s' = "b" /\\ clk' = clk + 1
+ToA == s = "b" /\\ clk < 3 /\\ s' = "a" /\\ clk' = clk + 1
 Next == ToB \\/ ToA
 View == s
 ====
@@ -482,7 +485,7 @@ VIEW View
     const rView = cli(['witness', '-json', '-cover-edges', '-out', outView, 'ViewSpec.tla'], dir);
     assert.equal(rView.code, 0, rView.out);
     const jView = JSON.parse(rView.out);
-    assert.equal(jView.graph.stateEquivalence, 'view');
+    assert.equal(jView.graph.stateEquivalence, 'exact');
     assert.equal(jView.coverage.transitions.covered, jView.coverage.transitions.total);
     assertAllConform(dir, 'ViewSpec.tla', outView, jView.witnessCount);
 
@@ -512,7 +515,7 @@ NEXT Next
     const rSym = cli(['witness', '-json', '-cover-edges', '-out', outSym, 'SymSpec.tla'], dir);
     assert.equal(rSym.code, 0, rSym.out);
     const jSym = JSON.parse(rSym.out);
-    assert.equal(jSym.graph.stateEquivalence, 'symmetry');
+    assert.equal(jSym.graph.stateEquivalence, 'exact');
     assert.equal(jSym.coverage.transitions.covered, jSym.coverage.transitions.total);
     assertAllConform(dir, 'SymSpec.tla', outSym, jSym.witnessCount);
   } finally {
@@ -636,6 +639,100 @@ test('witness: Flips with lossy VIEW W evaluates -pred/-avoid on exact states an
     assert.equal(w3.faults, 1);
     assert.equal(w3.faultSteps.length, 1);
     assertAllConform(dir, 'Flips.tla', out3, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('witness: tracks TLCGet("level") in -pred evaluation and trace validation (Levels.tla)', () => {
+  const dir = mkTmp('levels-pred');
+  try {
+    const levelsSrc = fs.readFileSync(path.resolve(here, 'liveness/Levels.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Levels.tla'), levelsSrc);
+    fs.writeFileSync(path.join(dir, 'Levels.cfg'), 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    // L = 1 holds at initial states (0 hops, 1 state).
+    const r1 = cli(['witness', '-json', '-pred', 'L = 1', 'Levels.tla'], dir);
+    assert.equal(r1.code, 0, `expected exit 0 for L=1, got ${r1.code}: ${r1.out}`);
+    const j1 = JSON.parse(r1.out);
+    assert.equal(j1.status, 'found');
+    assert.equal(j1.witnesses[0].hops, 0);
+    assert.equal(j1.witnesses[0].steps.length, 1);
+
+    // L = 4 holds only at level 4 (3 hops, 4 states), NOT at initial state 0 hops.
+    const r4 = cli(['witness', '-json', '-pred', 'L = 4', 'Levels.tla'], dir);
+    assert.equal(r4.code, 0, `expected exit 0 for L=4, got ${r4.code}: ${r4.out}`);
+    const j4 = JSON.parse(r4.out);
+    assert.equal(j4.status, 'found');
+    assert.equal(j4.witnesses[0].hops, 3, `expected 3 hops for L=4, got ${JSON.stringify(j4.witnesses[0])}`);
+    assert.equal(j4.witnesses[0].steps.length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('witness: disables VIEW/SYMMETRY in -cover-actions, fails closed on truncation, and parses parameterized -faults', () => {
+  const dir = mkTmp('cover-soundness');
+  try {
+    // 1) P.sym.cfg with -cover-actions -faults 'a(p1)' must cover all 7/7 actions (exact states).
+    const pSrc = fs.readFileSync(path.resolve(here, 'coverage/P.tla'), 'utf8');
+    const pSymCfg = fs.readFileSync(path.resolve(here, 'coverage/P.sym.cfg'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'P.tla'), pSrc);
+    fs.writeFileSync(path.join(dir, 'P.sym.cfg'), pSymCfg);
+    const outP = path.join(dir, 'out_p');
+    const rP = cli(
+      ['witness', '-json', '-noinvariants', '-config', 'P.sym.cfg', '-cover-actions', '-faults', 'a(p1)', '-out', outP, 'P.tla'],
+      dir,
+    );
+    assert.equal(rP.code, 0, rP.out);
+    const jP = JSON.parse(rP.out);
+    assert.equal(jP.graph.stateEquivalence, 'exact');
+    assert.equal(jP.coverage.actions.total, 7);
+    assert.equal(jP.coverage.actions.covered, 7);
+    fs.writeFileSync(path.join(dir, 'P.noinv.cfg'), 'CONSTANT Procs = {p1, p2}\nSPECIFICATION Spec\n');
+    assertAllConform(dir, 'P.tla', outP, jP.witnessCount, 'P.noinv.cfg');
+
+    // 2) Flips with VIEW V and -cover-actions must discover Clear.
+    const flipsSrc = fs.readFileSync(path.resolve(here, 'liveness/Flips.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), flipsSrc);
+    fs.writeFileSync(path.join(dir, 'FlipsV.cfg'), 'INIT Init\nNEXT Next\nVIEW V\n');
+    const rFlips = cli(['witness', '-json', '-config', 'FlipsV.cfg', '-cover-actions', 'Flips.tla'], dir);
+    assert.equal(rFlips.code, 0, rFlips.out);
+    const jFlips = JSON.parse(rFlips.out);
+    const coveredActions = new Set<string>();
+    for (const w of jFlips.witnesses) {
+      for (const st of w.steps) {
+        if (st.action) coveredActions.add(st.action);
+      }
+    }
+    assert.ok(coveredActions.has('Clear'), `expected Clear covered under VIEW V, got ${[...coveredActions].join(', ')}`);
+
+    // 3) -cover-actions -max-states 1 must return status='truncated' with exit 21 (not 'found' with 0 witnesses).
+    const rTrunc = cli(['witness', '-json', '-config', 'FlipsV.cfg', '-cover-actions', '-max-states', '1', 'Flips.tla'], dir);
+    assert.equal(rTrunc.code, 21, `expected exit 21 on truncated -cover-actions, got ${rTrunc.code}: ${rTrunc.out}`);
+    const jTrunc = JSON.parse(rTrunc.out);
+    assert.equal(jTrunc.status, 'truncated');
+    assert.equal(jTrunc.graph.complete, false);
+
+    // 4) Balanced-delimiter -faults parsing: Gossip.tla with -faults 'Send(1,2)' must match Send(1,2).
+    const gossipSrc = fs.readFileSync(path.resolve(here, 'liveness/Gossip.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Gossip.tla'), gossipSrc);
+    fs.writeFileSync(path.join(dir, 'Gossip.cfg'), 'CONSTANTS N = 2 K = 1 Cap = 1\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+    const rGossip = cli(['witness', '-json', '-cover-actions', '-faults', 'Send(1,2)', 'Gossip.tla'], dir);
+    assert.equal(rGossip.code, 0, rGossip.out);
+    const jGossip = JSON.parse(rGossip.out);
+    assert.deepEqual(jGossip.faultActions, ['Send(1,2)']);
+    const isSend12 = (st: { action?: string; params?: unknown[] }) =>
+      st.action === 'Send' && Array.isArray(st.params) && st.params.length === 2 && st.params[0] === 1 && st.params[1] === 2;
+    const send12Wits = jGossip.witnesses.filter((w: { steps: Array<{ action?: string; params?: unknown[] }> }) =>
+      w.steps.some(isSend12),
+    );
+    assert.ok(send12Wits.length >= 1, 'expected witness covering Send(1,2)');
+    for (const w of send12Wits) {
+      const expectedCount = w.steps.filter(isSend12).length;
+      assert.equal(w.faults, expectedCount, `expected faults=${expectedCount} for Send(1,2): ${JSON.stringify(w)}`);
+      assert.equal(w.faultSteps.length, expectedCount);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
