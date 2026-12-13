@@ -185,6 +185,7 @@ pub struct ProbeTable {
     pub infos: Vec<ProbeInfo>,
     pub cells: Vec<ProbeCell>,
     key_to_id: HashMap<ProbeKey, usize>,
+    used_anchors: HashMap<String, usize>,
     /// Maps `model.actions` index `ai` to its `Action` probe id.
     action_to_probe: Vec<usize>,
     /// Maps each probe id back to its owning action probe id (if registered under an action).
@@ -198,6 +199,7 @@ impl ProbeTable {
             infos: Vec::new(),
             cells: Vec::new(),
             key_to_id: HashMap::new(),
+            used_anchors: HashMap::new(),
             action_to_probe: Vec::with_capacity(model.actions.len()),
             probe_parent_action: Vec::new(),
         };
@@ -286,15 +288,52 @@ impl ProbeTable {
             return id;
         }
         let id = self.infos.len();
-        let anchor = format!(
-            "{}:{}:{}-{}:{}:{}",
-            module,
-            loc[0],
-            loc[1],
-            loc[2],
-            loc[3],
-            kind.tag()
-        );
+        let base_anchor = if matches!(kind, ProbeKind::Action) && !owner.is_empty() {
+            format!(
+                "{}:{}:{}-{}:{}:{}:{}",
+                module,
+                loc[0],
+                loc[1],
+                loc[2],
+                loc[3],
+                kind.tag(),
+                owner
+            )
+        } else {
+            format!(
+                "{}:{}:{}-{}:{}:{}",
+                module,
+                loc[0],
+                loc[1],
+                loc[2],
+                loc[3],
+                kind.tag()
+            )
+        };
+        let anchor = if !self.used_anchors.contains_key(&base_anchor) {
+            self.used_anchors.insert(base_anchor.clone(), 1);
+            base_anchor
+        } else {
+            let with_owner = if !matches!(kind, ProbeKind::Action) && !owner.is_empty() {
+                format!("{}:{}", base_anchor, owner)
+            } else {
+                String::new()
+            };
+            if !with_owner.is_empty() && !self.used_anchors.contains_key(&with_owner) {
+                self.used_anchors.insert(with_owner.clone(), 1);
+                with_owner
+            } else {
+                let mut cnt = self.used_anchors.get(&base_anchor).copied().unwrap_or(1) + 1;
+                let mut cand = format!("{}#{}", base_anchor, cnt);
+                while self.used_anchors.contains_key(&cand) {
+                    cnt += 1;
+                    cand = format!("{}#{}", base_anchor, cnt);
+                }
+                self.used_anchors.insert(base_anchor, cnt);
+                self.used_anchors.insert(cand.clone(), 1);
+                cand
+            }
+        };
         self.infos.push(ProbeInfo {
             id,
             anchor,
@@ -886,12 +925,17 @@ struct VarStatic {
     unchanged_in_next: bool,
 }
 
-fn plain_decl_var_idx(n: N) -> Option<usize> {
-    if let E::App { args, r, .. } = &n.e {
+fn resolve_decl_var_idx(n: N, subst_frames: &[&[InstSubst]]) -> Option<usize> {
+    if let E::App { name, args, r, .. } = &n.e {
         if args.is_empty() {
             if let Res::Decl(d) = r.get() {
                 if d.is_var && d.idx.get() >= 0 {
                     return Some(d.idx.get() as usize);
+                }
+                if let Some((top, parent)) = subst_frames.split_last() {
+                    if let Some(s) = top.iter().find(|s| s.name == *name) {
+                        return resolve_decl_var_idx(s.e, parent);
+                    }
                 }
             }
         }
@@ -899,10 +943,10 @@ fn plain_decl_var_idx(n: N) -> Option<usize> {
     None
 }
 
-fn primed_plain_var_idx(n: N) -> Option<usize> {
+fn primed_plain_var_idx(n: N, subst_frames: &[&[InstSubst]]) -> Option<usize> {
     if let E::Op(K::Prime, a) = &n.e {
         if a.len() == 1 {
-            return plain_decl_var_idx(&a[0]);
+            return resolve_decl_var_idx(&a[0], subst_frames);
         }
     }
     None
@@ -930,27 +974,43 @@ fn param_is_primed(n: N, param_name: Name, under_prime: bool) -> bool {
     }
 }
 
-fn collect_unchanged_vars(n: N, out: &mut Vec<usize>, seen_defs: &mut HashSet<usize>) {
+fn collect_unchanged_vars(
+    n: N,
+    out: &mut Vec<usize>,
+    seen_defs: &mut HashSet<(usize, usize)>,
+    subst_frames: &[&[InstSubst]],
+) {
+    let frame_id = subst_frames.last().map_or(0usize, |f| f.as_ptr() as usize);
     match &n.e {
-        E::App { args, r, .. } => {
+        E::App { name, args, r, .. } => {
             if let Res::Decl(d) = r.get() {
                 if d.is_var && d.idx.get() >= 0 {
                     out.push(d.idx.get() as usize);
+                } else if let Some((top, parent)) = subst_frames.split_last() {
+                    if let Some(s) = top.iter().find(|s| s.name == *name) {
+                        collect_unchanged_vars(s.e, out, seen_defs, parent);
+                    }
                 }
             } else if let Res::Def(rd) = r.get() {
                 let d = rd.resolved();
-                if d.builtin.get().is_none() && seen_defs.insert(d as *const Def as usize) {
-                    if let Some(b) = d.body.get() {
-                        collect_unchanged_vars(b, out, seen_defs);
+                if d.builtin.get().is_none() && seen_defs.insert((d as *const Def as usize, frame_id)) {
+                    if let Some(inst) = &d.inst {
+                        if let Some(b) = inst.orig.body.get() {
+                            let mut next_frames = subst_frames.to_vec();
+                            next_frames.push(inst.substs.as_slice());
+                            collect_unchanged_vars(b, out, seen_defs, &next_frames);
+                        }
+                    } else if let Some(b) = d.body.get() {
+                        collect_unchanged_vars(b, out, seen_defs, subst_frames);
                     }
                 }
             }
             for a in args {
-                collect_unchanged_vars(a, out, seen_defs);
+                collect_unchanged_vars(a, out, seen_defs, subst_frames);
             }
         }
         _ => {
-            for_children(n, &mut |c| collect_unchanged_vars(c, out, seen_defs));
+            for_children(n, &mut |c| collect_unchanged_vars(c, out, seen_defs, subst_frames));
         }
     }
 }
@@ -969,7 +1029,8 @@ fn walk_vars(
     prime_depth: u32,
     self_var: Option<usize>,
     matrix: &mut [VarStatic],
-    seen_defs: &mut HashSet<(usize, u8, u32)>,
+    seen_defs: &mut HashSet<(usize, u8, u32, usize)>,
+    subst_frames: &[&[InstSubst]],
 ) {
     let ctx_tag = match ctx_kind {
         VarWalkCtx::Init => 0u8,
@@ -977,11 +1038,12 @@ fn walk_vars(
         VarWalkCtx::InvariantOrProp => 2,
         VarWalkCtx::ConstraintOrView => 3,
     };
+    let frame_id = subst_frames.last().map_or(0usize, |f| f.as_ptr() as usize);
     match &n.e {
         E::Op(K::Unchanged, a) if ctx_kind == VarWalkCtx::Next => {
             let mut vars = Vec::new();
             let mut sdefs = HashSet::new();
-            collect_unchanged_vars(&a[0], &mut vars, &mut sdefs);
+            collect_unchanged_vars(&a[0], &mut vars, &mut sdefs, subst_frames);
             for v in vars {
                 if v < matrix.len() {
                     matrix[v].unchanged_in_next = true;
@@ -990,8 +1052,8 @@ fn walk_vars(
             return;
         }
         E::Op(K::Eq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Next && prime_depth == 0 => {
-            if let Some(v) = primed_plain_var_idx(&a[0]) {
-                if plain_decl_var_idx(&a[1]) == Some(v) {
+            if let Some(v) = primed_plain_var_idx(&a[0], subst_frames) {
+                if resolve_decl_var_idx(&a[1], subst_frames) == Some(v) {
                     if v < matrix.len() {
                         matrix[v].unchanged_in_next = true;
                     }
@@ -1000,11 +1062,11 @@ fn walk_vars(
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
-            if let Some(v) = primed_plain_var_idx(&a[1]) {
-                if plain_decl_var_idx(&a[0]) == Some(v) {
+            if let Some(v) = primed_plain_var_idx(&a[1], subst_frames) {
+                if resolve_decl_var_idx(&a[0], subst_frames) == Some(v) {
                     if v < matrix.len() {
                         matrix[v].unchanged_in_next = true;
                     }
@@ -1013,62 +1075,68 @@ fn walk_vars(
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[0], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[0], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::In | K::Subseteq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Next && prime_depth == 0 => {
-            if let Some(v) = primed_plain_var_idx(&a[0]) {
+            if let Some(v) = primed_plain_var_idx(&a[0], subst_frames) {
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::Eq | K::In | K::Subseteq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Init && prime_depth == 0 => {
-            if let Some(v) = plain_decl_var_idx(&a[0]) {
+            if let Some(v) = resolve_decl_var_idx(&a[0], subst_frames) {
                 if v < matrix.len() {
                     matrix[v].written_in_init = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::Prime, a) => {
             for x in a {
-                walk_vars(x, ctx_kind, prime_depth + 1, self_var, matrix, seen_defs);
+                walk_vars(x, ctx_kind, prime_depth + 1, self_var, matrix, seen_defs, subst_frames);
             }
             return;
         }
-        E::App { args, r, .. } => {
+        E::App { name, args, r, .. } => {
             match r.get() {
-                Res::Decl(d) if d.is_var && d.idx.get() >= 0 => {
-                    let idx = d.idx.get() as usize;
-                    if idx < matrix.len() {
-                        match ctx_kind {
-                            VarWalkCtx::Init => {
-                                if self_var == Some(idx) || self_var.is_none() {
-                                    matrix[idx].written_in_init = true;
-                                } else {
-                                    matrix[idx].read_in_init_other = true;
+                Res::Decl(d) => {
+                    if d.is_var && d.idx.get() >= 0 {
+                        let idx = d.idx.get() as usize;
+                        if idx < matrix.len() {
+                            match ctx_kind {
+                                VarWalkCtx::Init => {
+                                    if self_var == Some(idx) || self_var.is_none() {
+                                        matrix[idx].written_in_init = true;
+                                    } else {
+                                        matrix[idx].read_in_init_other = true;
+                                    }
+                                }
+                                VarWalkCtx::Next => {
+                                    if prime_depth > 0 {
+                                        matrix[idx].mutated_in_next = true;
+                                    } else if self_var == Some(idx) {
+                                        matrix[idx].read_in_next_self = true;
+                                    } else {
+                                        matrix[idx].read_in_next_other = true;
+                                    }
+                                }
+                                VarWalkCtx::InvariantOrProp => {
+                                    matrix[idx].read_in_invariants = true;
+                                }
+                                VarWalkCtx::ConstraintOrView => {
+                                    matrix[idx].read_in_constraints_or_view = true;
                                 }
                             }
-                            VarWalkCtx::Next => {
-                                if prime_depth > 0 {
-                                    matrix[idx].mutated_in_next = true;
-                                } else if self_var == Some(idx) {
-                                    matrix[idx].read_in_next_self = true;
-                                } else {
-                                    matrix[idx].read_in_next_other = true;
-                                }
-                            }
-                            VarWalkCtx::InvariantOrProp => {
-                                matrix[idx].read_in_invariants = true;
-                            }
-                            VarWalkCtx::ConstraintOrView => {
-                                matrix[idx].read_in_constraints_or_view = true;
-                            }
+                        }
+                    } else if let Some((top, parent)) = subst_frames.split_last() {
+                        if let Some(s) = top.iter().find(|s| s.name == *name) {
+                            walk_vars(s.e, ctx_kind, prime_depth, self_var, matrix, seen_defs, parent);
                         }
                     }
                 }
@@ -1076,10 +1144,12 @@ fn walk_vars(
                     let d = rd.resolved();
                     // Check if any parameter is primed in d's body (e.g. `Inc(x)` where `Inc(v) == v' = v + 1`).
                     if ctx_kind == VarWalkCtx::Next && !args.is_empty() && d.builtin.get().is_none() {
-                        if let Some(b) = d.body.get() {
-                            for (p, arg) in d.params.iter().zip(args.iter()) {
+                        let body_opt = d.inst.as_ref().and_then(|i| i.orig.body.get()).or_else(|| d.body.get());
+                        let params = d.inst.as_ref().map_or(&d.params, |i| &i.orig.params);
+                        if let Some(b) = body_opt {
+                            for (p, arg) in params.iter().zip(args.iter()) {
                                 if param_is_primed(b, p.name, false) {
-                                    if let Some(v) = plain_decl_var_idx(arg) {
+                                    if let Some(v) = resolve_decl_var_idx(arg, subst_frames) {
                                         if v < matrix.len() {
                                             matrix[v].mutated_in_next = true;
                                         }
@@ -1089,20 +1159,19 @@ fn walk_vars(
                         }
                     }
                     for a in args {
-                        walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                        walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
                     }
                     if d.builtin.get().is_none() {
-                        let key = (d as *const Def as usize, ctx_tag, prime_depth.min(1));
+                        let key = (d as *const Def as usize, ctx_tag, prime_depth.min(1), frame_id);
                         if seen_defs.insert(key) {
                             if let Some(inst) = &d.inst {
-                                for s in inst.substs.iter() {
-                                    walk_vars(s.e, ctx_kind, prime_depth, None, matrix, seen_defs);
-                                }
                                 if let Some(b) = inst.orig.body.get() {
-                                    walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                                    let mut next_frames = subst_frames.to_vec();
+                                    next_frames.push(inst.substs.as_slice());
+                                    walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs, &next_frames);
                                 }
                             } else if let Some(b) = d.body.get() {
-                                walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                                walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
                             }
                         }
                     }
@@ -1111,23 +1180,23 @@ fn walk_vars(
                 _ => {}
             }
             for a in args {
-                walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
             }
             return;
         }
         _ => {}
     }
-    for_children(n, &mut |c| walk_vars(c, ctx_kind, prime_depth, self_var, matrix, seen_defs));
+    for_children(n, &mut |c| walk_vars(c, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames));
 }
 
 fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
     let mut matrix = vec![VarStatic::default(); model.vars.len()];
     let mut seen = HashSet::new();
     for p in &model.inits {
-        walk_vars(p.e, VarWalkCtx::Init, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::Init, 0, None, &mut matrix, &mut seen, &[]);
     }
     for a in &model.actions {
-        walk_vars(a.e, VarWalkCtx::Next, 0, None, &mut matrix, &mut seen);
+        walk_vars(a.e, VarWalkCtx::Next, 0, None, &mut matrix, &mut seen, &[]);
     }
     for p in model
         .invariants
@@ -1137,10 +1206,10 @@ fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
         .chain(&model.live_props)
         .chain(&model.fairness)
     {
-        walk_vars(p.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen, &[]);
     }
     for pc in &model.postconditions {
-        walk_vars(pc.pred.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen);
+        walk_vars(pc.pred.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen, &[]);
     }
     for p in model
         .constraints
@@ -1149,7 +1218,7 @@ fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
         .chain(model.view.iter())
         .chain(model.alias.iter())
     {
-        walk_vars(p.e, VarWalkCtx::ConstraintOrView, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::ConstraintOrView, 0, None, &mut matrix, &mut seen, &[]);
     }
     matrix
 }
@@ -1506,15 +1575,26 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// Returns true if this finding has zero caveats (strictly excludes bounded_model and all other caveats).
+    pub fn is_non_caveated(&self) -> bool {
+        self.kind != "unexercised_in_partial_run" && self.caveats.is_empty()
+    }
+
     /// Returns true if this finding is actionable under `-analyze-strict` (no disqualifying caveats).
     pub fn is_strict_actionable(&self) -> bool {
-        if self.kind == "unexercised_in_partial_run" {
+        if self.kind == "unexercised_in_partial_run" || self.kind == "init_parameter_variable" {
             return false;
         }
         !self.caveats.iter().any(|c| {
             matches!(
                 c.as_str(),
-                "symmetry_reduction" | "view_lossy" | "constraint_truncated" | "pcal_generated" | "partial_run" | "simulated"
+                "symmetry_reduction"
+                    | "view_lossy"
+                    | "constraint_truncated"
+                    | "pcal_generated"
+                    | "partial_run"
+                    | "simulated"
+                    | "non_distinct_configs"
             )
         })
     }
@@ -1598,10 +1678,12 @@ impl AnalysisReport {
 
     pub fn to_json(&self) -> Json {
         let count_kind = |k: &str| self.findings.iter().filter(|f| f.kind == k).count() as i64;
-        let non_caveated = self.findings.iter().filter(|f| f.is_strict_actionable()).count() as i64;
+        let non_caveated = self.findings.iter().filter(|f| f.is_non_caveated()).count() as i64;
+        let strict_eligible = self.findings.iter().filter(|f| f.is_strict_actionable()).count() as i64;
         let summary = Json::Obj(vec![
             ("totalFindings".into(), Json::Int(self.findings.len() as i64)),
             ("nonCaveatedFindings".into(), Json::Int(non_caveated)),
+            ("strictEligibleFindings".into(), Json::Int(strict_eligible)),
             ("probes".into(), Json::Int(self.total_probes as i64)),
             ("coveredProbes".into(), Json::Int(self.covered_probes as i64)),
             ("deadActions".into(), Json::Int(count_kind("dead_action"))),
@@ -1624,6 +1706,7 @@ impl AnalysisReport {
                     count_kind("dead_variable_unread")
                         + count_kind("ghost_only_variable")
                         + count_kind("static_constant_variable")
+                        + count_kind("init_parameter_variable")
                         + count_kind("dynamically_constant_variable")
                         + count_kind("init_only_variable"),
                 ),
@@ -2224,12 +2307,13 @@ pub fn build_report(
         let varied = tracker.map_or(true, |t| t.var_varied[i]);
         let sample_value = tracker.and_then(|t| t.var_first[i].as_ref().map(fmt));
         let dynamically_constant = states_observed > 0 && !varied && sample_value.is_some();
+        let mutated_in_next = vm.mutated_in_next || mutations > 0;
 
         variables.push(VarReport {
             name: vname.clone(),
             read_in_next: vm.read_in_next_other || vm.read_in_next_self,
             read_in_invariants: vm.read_in_invariants,
-            mutated_in_next: vm.mutated_in_next,
+            mutated_in_next,
             unchanged_in_next: vm.unchanged_in_next,
             mutations,
             distinct_values,
@@ -2247,7 +2331,7 @@ pub fn build_report(
             && !vm.read_in_init_other
             && !vm.read_in_constraints_or_view
             && vm.read_in_invariants;
-        let static_constant = !vm.mutated_in_next;
+        let static_constant = !mutated_in_next;
 
         if cfg.mode.allows_category("vars", true) {
             let static_caveats = if pcal_var { vec!["pcal_generated".to_string()] } else { vec![] };
@@ -2275,7 +2359,7 @@ pub fn build_report(
                         counters: None,
                         is_static: true,
                     });
-                } else if ghost_only && vm.mutated_in_next {
+                } else if ghost_only && mutated_in_next {
                     var_static_findings.push(Finding {
                         id: finding_id("ghost_only_variable", &vmod, &vloc, &vname),
                         kind: "ghost_only_variable".to_string(),
@@ -2300,28 +2384,60 @@ pub fn build_report(
                     });
                 }
                 if static_constant {
-                    var_static_findings.push(Finding {
-                        id: finding_id("static_constant_variable", &vmod, &vloc, &vname),
-                        kind: "static_constant_variable".to_string(),
-                        original_kind: None,
-                        category: "vars".to_string(),
-                        severity: "info".to_string(),
-                        confidence: "exact".to_string(),
-                        caveats: static_caveats,
-                        module: vmod.clone(),
-                        loc: vloc,
-                        head_loc: vloc,
-                        owner: vname.clone(),
-                        probe_id: None,
-                        probe_anchor: None,
-                        probe_kind: None,
-                        message: format!(
-                            "Variable '{}' is never mutated in any Next action (only UNCHANGED or self-copy)",
-                            vname
-                        ),
-                        counters: None,
-                        is_static: true,
-                    });
+                    let is_init_param =
+                        mutations == 0 && states_observed > 0 && (distinct_values > 1 || distinct_overflow);
+                    if is_init_param {
+                        let count_label = if distinct_overflow {
+                            format!(">{}", MAX_DISTINCT_SAMPLE)
+                        } else {
+                            distinct_values.to_string()
+                        };
+                        var_static_findings.push(Finding {
+                            id: finding_id("init_parameter_variable", &vmod, &vloc, &vname),
+                            kind: "init_parameter_variable".to_string(),
+                            original_kind: None,
+                            category: "vars".to_string(),
+                            severity: "info".to_string(),
+                            confidence: "exact".to_string(),
+                            caveats: static_caveats,
+                            module: vmod.clone(),
+                            loc: vloc,
+                            head_loc: vloc,
+                            owner: vname.clone(),
+                            probe_id: None,
+                            probe_anchor: None,
+                            probe_kind: None,
+                            message: format!(
+                                "Variable '{}' takes {} distinct value(s) across Init and is never mutated in Next (input parameter)",
+                                vname, count_label
+                            ),
+                            counters: None,
+                            is_static: true,
+                        });
+                    } else {
+                        var_static_findings.push(Finding {
+                            id: finding_id("static_constant_variable", &vmod, &vloc, &vname),
+                            kind: "static_constant_variable".to_string(),
+                            original_kind: None,
+                            category: "vars".to_string(),
+                            severity: "info".to_string(),
+                            confidence: "exact".to_string(),
+                            caveats: static_caveats,
+                            module: vmod.clone(),
+                            loc: vloc,
+                            head_loc: vloc,
+                            owner: vname.clone(),
+                            probe_id: None,
+                            probe_anchor: None,
+                            probe_kind: None,
+                            message: format!(
+                                "Variable '{}' is never mutated in any Next action (only UNCHANGED or self-copy)",
+                                vname
+                            ),
+                            counters: None,
+                            is_static: true,
+                        });
+                    }
                 }
             }
         }
@@ -2607,6 +2723,7 @@ pub fn trace_coverage_json(model: &Model, trace_path: &str, status: &str, steps:
         ("spec".into(), Json::Str(model.root_name.clone())),
         ("trace".into(), Json::Str(trace_path.to_string())),
         ("status".into(), Json::Str(status.to_string())),
+        ("ok".into(), Json::Bool(status == "conforms")),
         ("steps".into(), Json::Int(transition_steps)),
         ("probes".into(), Json::Arr(table.probes_json())),
     ])
@@ -2667,8 +2784,21 @@ fn set_obj_field(obj: &mut Vec<(String, Json)>, key: &str, val: Json) {
     }
 }
 
-fn finding_is_strict_json(f: &Json) -> bool {
+fn finding_is_non_caveated_json(f: &Json) -> bool {
     if json_str_field(f, "kind") == Some("unexercised_in_partial_run") {
+        return false;
+    }
+    match json_arr_field(f, "caveats") {
+        Some(cavs) => cavs.is_empty(),
+        None => true,
+    }
+}
+
+fn finding_is_strict_json(f: &Json) -> bool {
+    if matches!(
+        json_str_field(f, "kind"),
+        Some("unexercised_in_partial_run" | "init_parameter_variable")
+    ) {
         return false;
     }
     if let Some(cavs) = json_arr_field(f, "caveats") {
@@ -2676,7 +2806,13 @@ fn finding_is_strict_json(f: &Json) -> bool {
             if let Json::Str(s) = c {
                 if matches!(
                     s.as_str(),
-                    "symmetry_reduction" | "view_lossy" | "constraint_truncated" | "pcal_generated" | "partial_run" | "simulated"
+                    "symmetry_reduction"
+                        | "view_lossy"
+                        | "constraint_truncated"
+                        | "pcal_generated"
+                        | "partial_run"
+                        | "simulated"
+                        | "non_distinct_configs"
                 ) {
                     return false;
                 }
@@ -2684,6 +2820,143 @@ fn finding_is_strict_json(f: &Json) -> bool {
         }
     }
     true
+}
+
+/// Strips TLA+ `.cfg` comments (`\* ...` and nested `(* ... *)`) and produces a canonical
+/// state-space signature over state-space-defining directives so identical or comment/whitespace
+/// duplicate configs are detected reliably in `analyze-sweep`.
+fn canonical_cfg_state_space_sig(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut block_depth = 0u32;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            cleaned.push(' ');
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'*' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            cleaned.push('\n');
+            continue;
+        }
+        cleaned.push(bytes[i] as char);
+        i += 1;
+    }
+
+    // Separate punctuation tokens so `N=2` and `N = 2` (or `{a,b}` and `{ a , b }`) normalize identically.
+    let mut spaced = String::with_capacity(cleaned.len() + 32);
+    let cbytes = cleaned.as_bytes();
+    let mut j = 0usize;
+    while j < cbytes.len() {
+        if j + 1 < cbytes.len() && cbytes[j] == b'<' && cbytes[j + 1] == b'-' {
+            spaced.push_str(" <- ");
+            j += 2;
+            continue;
+        }
+        let ch = cbytes[j] as char;
+        if matches!(ch, '=' | '{' | '}' | ',') {
+            spaced.push(' ');
+            spaced.push(ch);
+            spaced.push(' ');
+        } else {
+            spaced.push(ch);
+        }
+        j += 1;
+    }
+
+    let mut sections: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let mut cur_sec: Option<&'static str> = None;
+    let mut ignore_sec = false;
+
+    for tok in spaced.split_whitespace() {
+        match tok {
+            "SPECIFICATION" => {
+                cur_sec = Some("SPECIFICATION");
+                ignore_sec = false;
+            }
+            "INIT" => {
+                cur_sec = Some("INIT");
+                ignore_sec = false;
+            }
+            "NEXT" => {
+                cur_sec = Some("NEXT");
+                ignore_sec = false;
+            }
+            "CONSTANT" | "CONSTANTS" => {
+                cur_sec = Some("CONSTANT");
+                ignore_sec = false;
+            }
+            "CONSTRAINT" | "CONSTRAINTS" => {
+                cur_sec = Some("CONSTRAINT");
+                ignore_sec = false;
+            }
+            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
+                cur_sec = Some("ACTION_CONSTRAINT");
+                ignore_sec = false;
+            }
+            "VIEW" => {
+                cur_sec = Some("VIEW");
+                ignore_sec = false;
+            }
+            "SYMMETRY" => {
+                cur_sec = Some("SYMMETRY");
+                ignore_sec = false;
+            }
+            "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES" | "CHECK_DEADLOCK" | "ALIAS" | "POSTCONDITION"
+            | "TERMINAL" => {
+                cur_sec = None;
+                ignore_sec = true;
+            }
+            _ => {
+                if !ignore_sec {
+                    if let Some(sec) = cur_sec {
+                        sections.entry(sec).or_default().push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keys: Vec<&'static str> = sections.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out = String::new();
+    for k in keys {
+        out.push_str(k);
+        out.push(':');
+        for tok in &sections[k] {
+            out.push(' ');
+            out.push_str(tok);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn push_caveat_json(fields: &mut Vec<(String, Json)>, tag: &str) {
+    if let Some((_, Json::Arr(cavs))) = fields.iter_mut().find(|(k, _)| k == "caveats") {
+        if !cavs.iter().any(|x| matches!(x, Json::Str(s) if s == tag)) {
+            cavs.push(Json::Str(tag.to_string()));
+        }
+    } else {
+        fields.push(("caveats".to_string(), Json::Arr(vec![Json::Str(tag.to_string())])));
+    }
 }
 
 /// `everystate analyze-sweep ...` (arguments after `analyze-sweep`).
@@ -2777,6 +3050,7 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
 
     struct RunData {
         config: String,
+        cfg_sig: String,
         exit_code: i32,
         status: String,
         exhaustive: bool,
@@ -2798,6 +3072,10 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
                 cfg_path = in_dir;
             }
         }
+        let cfg_sig = match host.read_file(&cfg_path) {
+            Ok(bytes) => canonical_cfg_state_space_sig(&String::from_utf8_lossy(&bytes)),
+            Err(_) => cfg_path.clone(),
+        };
         let mut cmd = vec![exe.clone()];
         if !library_paths.is_empty() {
             cmd.push(format!("-DTLA-Library={}", library_paths.join(":")));
@@ -2870,6 +3148,7 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
 
         runs.push(RunData {
             config: cfg.clone(),
+            cfg_sig,
             exit_code: code,
             status,
             exhaustive,
@@ -2882,8 +3161,47 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         });
     }
 
+    let is_lossy_caveat = |c: &str| matches!(c, "symmetry_reduction" | "view_lossy" | "constraint_truncated");
     let all_exhaustive = runs.iter().all(|r| r.exhaustive);
-    let can_confirm = runs.len() >= 2 && all_exhaustive;
+    let any_lossy = runs.iter().any(|r| r.caveats.iter().any(|c| is_lossy_caveat(c)));
+
+    let distinct_cfg_sigs: HashSet<&str> = runs.iter().map(|r| r.cfg_sig.as_str()).collect();
+    let distinct_state_counts: HashSet<i64> = runs.iter().map(|r| r.distinct).collect();
+    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_state_counts.len() >= 2;
+
+    let clean_cfg_sigs: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
+        .map(|r| r.cfg_sig.as_str())
+        .collect();
+    let clean_state_counts: HashSet<i64> = runs
+        .iter()
+        .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
+        .map(|r| r.distinct)
+        .collect();
+    let can_confirm = all_exhaustive
+        && !any_lossy
+        && clean_cfg_sigs.len() >= 2
+        && clean_state_counts.len() >= 2;
+
+    let sweep_caveats: Vec<String> = {
+        let mut c: Vec<String> = Vec::new();
+        if !can_confirm {
+            c.push("bounded_model".to_string());
+        }
+        if !all_exhaustive {
+            c.push("partial_run".to_string());
+        }
+        if runs.len() >= 2 && !has_distinct_configs {
+            c.push("non_distinct_configs".to_string());
+        }
+        for tag in ["symmetry_reduction", "view_lossy", "constraint_truncated"] {
+            if runs.iter().any(|r| r.caveats.iter().any(|x| x == tag)) {
+                c.push(tag.to_string());
+            }
+        }
+        c
+    };
 
     // Build per-run finding ID sets and track all finding IDs seen in any earlier run.
     let run_id_sets: Vec<HashSet<String>> = runs
@@ -2906,14 +3224,21 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
             let Some(fid) = json_str_field(f, "id") else { continue };
             if run_id_sets.iter().all(|s| s.contains(fid)) {
                 let mut f_clone = f.clone();
+                let is_static = json_bool_field(f, "static").unwrap_or(false);
                 if can_confirm {
                     if let Json::Obj(fields) = &mut f_clone {
                         if json_str_field(f, "confidence") == Some("bounded") {
                             set_obj_field(fields, "confidence", Json::Str("sweep_confirmed".to_string()));
-                            // Remove "bounded_model" caveat since multiple increasing bounds confirmed it.
+                            // Remove "bounded_model" caveat since multiple distinct bounds confirmed it.
                             if let Some((_, Json::Arr(cavs))) = fields.iter_mut().find(|(k, _)| k == "caveats") {
                                 cavs.retain(|x| !matches!(x, Json::Str(s) if s == "bounded_model"));
                             }
+                        }
+                    }
+                } else if !is_static {
+                    if let Json::Obj(fields) = &mut f_clone {
+                        for tag in &sweep_caveats {
+                            push_caveat_json(fields, tag);
                         }
                     }
                 }
@@ -2965,22 +3290,6 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         }
     }
 
-    let sweep_caveats: Vec<String> = {
-        let mut c: Vec<String> = Vec::new();
-        if !can_confirm {
-            c.push("bounded_model".to_string());
-        }
-        if !all_exhaustive {
-            c.push("partial_run".to_string());
-        }
-        for tag in ["symmetry_reduction", "view_lossy", "constraint_truncated"] {
-            if runs.iter().all(|r| r.caveats.iter().any(|x| x == tag)) {
-                c.push(tag.to_string());
-            }
-        }
-        c
-    };
-
     let runs_json: Vec<Json> = runs
         .iter()
         .map(|r| {
@@ -2996,6 +3305,7 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         })
         .collect();
 
+    let non_caveated_count = surviving.iter().filter(|f| finding_is_non_caveated_json(f)).count();
     let strict_count = surviving.iter().filter(|f| finding_is_strict_json(f)).count();
     let confirmed_count = surviving
         .iter()
@@ -3020,7 +3330,8 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
                 ("survivingFindings".into(), Json::Int(surviving.len() as i64)),
                 ("sweepConfirmedFindings".into(), Json::Int(confirmed_count as i64)),
                 ("droppedByLargerBound".into(), Json::Int(dropped.len() as i64)),
-                ("nonCaveatedFindings".into(), Json::Int(strict_count as i64)),
+                ("nonCaveatedFindings".into(), Json::Int(non_caveated_count as i64)),
+                ("strictEligibleFindings".into(), Json::Int(strict_count as i64)),
             ]),
         ),
         ("findings".into(), Json::Arr(surviving.clone())),
