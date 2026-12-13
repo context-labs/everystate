@@ -214,9 +214,8 @@ struct CoverageGraph {
     reachable_actions: Vec<bool>,
     reachable_parts: Vec<bool>,
     terminal_states: Vec<u32>,
-    /// Distinct directed labeled edges `(u, act, v)` and the index in `checker.steps` for `real_step`.
+    /// Distinct directed labeled edges `(u, act, v)`.
     edges: Vec<(u32, u32, u32)>,
-    edge_step_idx: Vec<usize>,
     edge_map: HashMap<(u32, u32, u32), usize>,
     out_edges: Vec<Vec<usize>>,
     /// Reachable action bigrams `(a1, a2)`.
@@ -262,22 +261,19 @@ impl CoverageGraph {
         let mut reachable_parts = vec![false; part_names.len()];
         let mut terminal_states: Vec<u32> = vec![];
         let mut edges: Vec<(u32, u32, u32)> = vec![];
-        let mut edge_step_idx: Vec<usize> = vec![];
         let mut edge_map: HashMap<(u32, u32, u32), usize> = HashMap::new();
         let mut out_edges: Vec<Vec<usize>> = vec![vec![]; states];
         let mut in_actions: Vec<Vec<u32>> = vec![vec![]; states];
         let mut in_edges_cnt: Vec<usize> = vec![0; states];
 
         for u in 0..expanded {
-            let range = ck.steps.of(u);
             let tos = ck.steps.to(u);
             let acts = ck.steps.act(u);
             if tos.is_empty() {
                 terminal_states.push(u as u32);
                 continue;
             }
-            for (k, (&v, &ai)) in tos.iter().zip(acts.iter()).enumerate() {
-                let step_j = range.start + k;
+            for (&v, &ai) in tos.iter().zip(acts.iter()) {
                 if (ai as usize) < actions_total {
                     reachable_actions[ai as usize] = true;
                     reachable_parts[action_to_part[ai as usize]] = true;
@@ -287,7 +283,6 @@ impl CoverageGraph {
                     let eid = edges.len();
                     ent.insert(eid);
                     edges.push(key);
-                    edge_step_idx.push(step_j);
                     out_edges[u].push(eid);
                     if (v as usize) < states {
                         in_edges_cnt[v as usize] += 1;
@@ -386,7 +381,6 @@ impl CoverageGraph {
             reachable_parts,
             terminal_states,
             edges,
-            edge_step_idx,
             edge_map,
             out_edges,
             bigrams,
@@ -397,12 +391,6 @@ impl CoverageGraph {
         }
     }
 
-    fn reachable_action_count(&self) -> usize {
-        self.reachable_actions.iter().filter(|&&b| b).count()
-    }
-    fn reachable_part_count(&self) -> usize {
-        self.reachable_parts.iter().filter(|&&b| b).count()
-    }
     fn unreachable_action_names(&self) -> Vec<String> {
         self.reachable_actions
             .iter()
@@ -635,8 +623,9 @@ fn attribute_dag(
         }
     }
 
-    // Build forward adjacency and map active nodes to graph state IDs.
+    // Build forward adjacency, topological order, and map active nodes to graph state IDs.
     let mut active_children: Vec<Vec<(u32, i32)>> = vec![vec![]; n];
+    let mut in_deg: Vec<usize> = vec![0; n];
     let mut init_nodes: Vec<u32> = vec![];
     let mut node_sid: Vec<Option<u32>> = vec![None; n];
     let mut final_set = vec![false; n];
@@ -648,11 +637,13 @@ fn attribute_dag(
     let mut has_stutter = false;
     let mut all_non_stutter_self_loop = true;
     let mut max_in_deg = 0usize;
+    let mut active_count = 0usize;
 
     for v in 0..n {
         if !active[v] {
             continue;
         }
+        active_count += 1;
         node_sid[v] = ck.state_id_of(&analysis.nodes[v].state).ok().flatten();
         let mut active_parents = 0usize;
         for &(p, act) in &analysis.nodes[v].parents {
@@ -661,6 +652,7 @@ fn attribute_dag(
             } else if active[p as usize] {
                 active_parents += 1;
                 active_children[p as usize].push((v as u32, act));
+                in_deg[v] += 1;
                 if act >= 0 {
                     has_non_stutter = true;
                 } else if act == ACT_STUTTER {
@@ -673,16 +665,37 @@ fn attribute_dag(
         }
     }
 
-    // Compute longest effective / stutter counts along accepting paths (simple DP over DAG).
+    // Kahn's topological order over the active DAG (nodes may be created out of topological order
+    // when hidden paths at greater depth merge into an earlier-created matched observation node).
+    let mut topo: Vec<usize> = Vec::with_capacity(active_count);
+    {
+        let mut tq: VecDeque<usize> = VecDeque::new();
+        for v in 0..n {
+            if active[v] && in_deg[v] == 0 {
+                tq.push_back(v);
+            }
+        }
+        let mut rem_in = in_deg;
+        while let Some(u) = tq.pop_front() {
+            topo.push(u);
+            for &(v, _act) in &active_children[u] {
+                let vu = v as usize;
+                rem_in[vu] -= 1;
+                if rem_in[vu] == 0 {
+                    tq.push_back(vu);
+                }
+            }
+        }
+        debug_assert_eq!(topo.len(), active_count, "attribution DAG must be acyclic");
+    }
+
+    // Compute longest effective / stutter counts along accepting paths (exact DP in topological order).
     let mut eff_steps = 0usize;
     let mut stut_steps = 0usize;
     {
         let mut eff_dp = vec![0usize; n];
         let mut stut_dp = vec![0usize; n];
-        for u in 0..n {
-            if !active[u] {
-                continue;
-            }
+        for &u in &topo {
             for &(v, act) in &active_children[u] {
                 let de = if act >= 0 { 1 } else { 0 };
                 let ds = if act == ACT_STUTTER { 1 } else { 0 };
@@ -698,10 +711,7 @@ fn attribute_dag(
 
     // Compute `may` sets across all active nodes and edges.
     let mut may = CovSet::default();
-    for u in 0..n {
-        if !active[u] {
-            continue;
-        }
+    for &u in &topo {
         if let Some(su) = node_sid[u] {
             may.states.insert(su);
         }
@@ -729,10 +739,7 @@ fn attribute_dag(
     // Collect 2-step `may` action bigrams and optional exact edge pairs along accepting paths.
     // Track per node: set of (last_non_stutter_act, last_non_stutter_edge) reachable from init.
     let mut incoming_steps: Vec<HashSet<(u32, Option<usize>)>> = vec![HashSet::new(); n];
-    for u in 0..n {
-        if !active[u] {
-            continue;
-        }
+    for &u in &topo {
         let prevs: Vec<(u32, Option<usize>)> = incoming_steps[u].iter().copied().collect();
         for &(v, act) in &active_children[u] {
             if act >= 0 {
@@ -868,12 +875,23 @@ struct RedundantCandidate {
     observations: usize,
 }
 
+struct AmbiguousTrace {
+    id: String,
+    reason: &'static str,
+    detail: String,
+    may_items: usize,
+    must_items: usize,
+}
+
 struct RedundancyResult {
     solver: &'static str,
     core_set: Vec<String>,
     equivalent_groups: Vec<Vec<String>>,
     ranked_candidates: Vec<RedundantCandidate>,
+    insufficient_evidence: Vec<AmbiguousTrace>,
 }
+
+const TAG_MUTANT: u64 = 6 << 56;
 
 fn solve_set_cover(
     trace_ids: &[String],
@@ -883,16 +901,40 @@ fn solve_set_cover(
     must_keys: &[BTreeSet<u64>],
     attribution: Attribution,
     unique_mut_kills: Option<&HashMap<String, usize>>,
+    pos_kills_per_trace: Option<&HashMap<String, Vec<usize>>>,
 ) -> RedundancyResult {
     let m = trace_ids.len();
     if m == 0 {
-        return RedundancyResult { solver: "exact", core_set: vec![], equivalent_groups: vec![], ranked_candidates: vec![] };
+        return RedundancyResult {
+            solver: "exact",
+            core_set: vec![],
+            equivalent_groups: vec![],
+            ranked_candidates: vec![],
+            insufficient_evidence: vec![],
+        };
+    }
+
+    // When mutation testing is enabled, include killed positive mutant IDs directly in both
+    // `may` and `must` coverage universes so unique or shared mutant killers are preserved by
+    // set cover and never misclassified as equivalent/subsumed by weaker traces.
+    let mut eff_may_keys: Vec<BTreeSet<u64>> = may_keys.to_vec();
+    let mut eff_must_keys: Vec<BTreeSet<u64>> = must_keys.to_vec();
+    if let Some(m_kills) = pos_kills_per_trace {
+        for i in 0..m {
+            if let Some(ks) = m_kills.get(&trace_ids[i]) {
+                for &mi in ks {
+                    let k = TAG_MUTANT | (mi as u64);
+                    eff_may_keys[i].insert(k);
+                    eff_must_keys[i].insert(k);
+                }
+            }
+        }
     }
 
     // Active cover sets used for set-cover minimization.
     let cover_sets: &[BTreeSet<u64>] = match attribution {
-        Attribution::Must => must_keys,
-        Attribution::May => may_keys,
+        Attribution::Must => &eff_must_keys,
+        Attribution::May => &eff_may_keys,
     };
 
     // Map universe items to dense indices 0..U.
@@ -919,12 +961,12 @@ fn solve_set_cover(
     {
         let mut grouped = vec![false; m];
         for i in 0..m {
-            if grouped[i] || may_keys[i].is_empty() || may_keys[i] != must_keys[i] {
+            if grouped[i] || eff_may_keys[i].is_empty() || eff_may_keys[i] != eff_must_keys[i] {
                 continue;
             }
             let mut grp = vec![trace_ids[i].clone()];
             for j in (i + 1)..m {
-                if !grouped[j] && may_keys[j] == must_keys[j] && may_keys[j] == may_keys[i] {
+                if !grouped[j] && eff_may_keys[j] == eff_must_keys[j] && eff_may_keys[j] == eff_may_keys[i] {
                     grouped[j] = true;
                     grp.push(trace_ids[j].clone());
                 }
@@ -940,15 +982,15 @@ fn solve_set_cover(
     // Sound pairwise subsumption: i subsumed by j iff may_i <= must_j (with tie-breaking on equal).
     let mut subsumed_by_single: Vec<Option<usize>> = vec![None; m];
     for i in 0..m {
-        if may_keys[i].is_empty() {
+        if eff_may_keys[i].is_empty() {
             continue;
         }
         for j in 0..m {
             if i == j {
                 continue;
             }
-            if may_keys[i].is_subset(&must_keys[j]) {
-                let mutual = may_keys[j].is_subset(&must_keys[i]);
+            if eff_may_keys[i].is_subset(&eff_must_keys[j]) {
+                let mutual = eff_may_keys[j].is_subset(&eff_must_keys[i]);
                 if !mutual || prefer_keep(j, i, trace_obs_len, trace_max_cands, trace_ids) {
                     subsumed_by_single[i] = Some(j);
                     break;
@@ -1076,6 +1118,78 @@ fn solve_set_cover(
         }
     }
 
+    // Verify the proposed reduced core preserves 100% of the full suite's killed positive mutants
+    // before marking any trace removable/redundant.
+    if let Some(m_kills) = pos_kills_per_trace {
+        let mut core_kills: BTreeSet<usize> = BTreeSet::new();
+        for &c in &chosen {
+            if let Some(ks) = m_kills.get(&trace_ids[c]) {
+                core_kills.extend(ks.iter().copied());
+            }
+        }
+        for i in 0..m {
+            if chosen.contains(&i) {
+                continue;
+            }
+            if let Some(ks) = m_kills.get(&trace_ids[i]) {
+                if ks.iter().any(|k| !core_kills.contains(k)) {
+                    chosen.insert(i);
+                    core_kills.extend(ks.iter().copied());
+                }
+            }
+        }
+    }
+
+    // Fail closed on ambiguous traces: never mark a trace redundant when `may` contains items not
+    // `must`-covered by the core set (or when its cover set is empty, which would falsely claim
+    // `group-subsumed` by `[]`). Protect such traces in `core_set` and report `insufficient_evidence`.
+    let mut insufficient_evidence: Vec<AmbiguousTrace> = vec![];
+    {
+        let mut union_core_proven: BTreeSet<u64> = BTreeSet::new();
+        for &c in &chosen {
+            let src = match attribution {
+                Attribution::Must => &eff_must_keys[c],
+                Attribution::May => &eff_may_keys[c],
+            };
+            union_core_proven.extend(src.iter().copied());
+        }
+        let mut protect: Vec<usize> = vec![];
+        for i in 0..m {
+            if chosen.contains(&i) {
+                continue;
+            }
+            let target = &eff_may_keys[i];
+            let covered_by_core = !target.is_empty() && target.is_subset(&union_core_proven);
+            if !covered_by_core {
+                protect.push(i);
+                let detail = if eff_must_keys[i].is_empty() && !eff_may_keys[i].is_empty() {
+                    format!(
+                        "Ambiguous trace has 0 must-covered items and {} may-covered item(s); protected from deletion.",
+                        eff_may_keys[i].len()
+                    )
+                } else if eff_may_keys[i].is_empty() {
+                    "Trace has 0 graph-attributed coverage items at this granularity; protected from deletion.".to_string()
+                } else {
+                    format!(
+                        "Ambiguous trace has {} may-covered item(s) not must-covered by the core set; protected from deletion.",
+                        eff_may_keys[i].difference(&union_core_proven).count()
+                    )
+                };
+                insufficient_evidence.push(AmbiguousTrace {
+                    id: trace_ids[i].clone(),
+                    reason: "insufficient_evidence",
+                    detail,
+                    may_items: eff_may_keys[i].len(),
+                    must_items: eff_must_keys[i].len(),
+                });
+            }
+        }
+        for i in protect {
+            chosen.insert(i);
+        }
+        insufficient_evidence.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
     let mut core_set: Vec<String> = chosen.iter().map(|&i| trace_ids[i].clone()).collect();
     core_set.sort();
 
@@ -1093,15 +1207,21 @@ fn solve_set_cover(
             }
         }
         let (relation, subsumed_by) = if let Some(j) = subsumed_by_single[i] {
-            let is_eq = may_keys[i] == must_keys[i] && may_keys[j] == must_keys[j] && may_keys[i] == may_keys[j];
+            let is_eq = eff_may_keys[i] == eff_must_keys[i]
+                && eff_may_keys[j] == eff_must_keys[j]
+                && eff_may_keys[i] == eff_may_keys[j];
             (if is_eq { "equivalent" } else { "subsumed" }, vec![trace_ids[j].clone()])
         } else {
-            // Find minimal subset of chosen core traces covering i's items.
+            // Find minimal non-empty subset of chosen core traces covering i's may items.
             let mut witnesses: Vec<String> = vec![];
-            let mut need: BTreeSet<usize> = sets[i].iter().copied().collect();
+            let mut need: BTreeSet<u64> = eff_may_keys[i].clone();
             for &c in &chosen {
-                if sets[c].iter().any(|it| need.contains(it)) {
-                    for it in &sets[c] {
+                let c_set = match attribution {
+                    Attribution::Must => &eff_must_keys[c],
+                    Attribution::May => &eff_may_keys[c],
+                };
+                if c_set.iter().any(|it| need.contains(it)) {
+                    for it in c_set {
                         need.remove(it);
                     }
                     witnesses.push(trace_ids[c].clone());
@@ -1141,7 +1261,13 @@ fn solve_set_cover(
         c.rank = idx + 1;
     }
 
-    RedundancyResult { solver: solver_name, core_set, equivalent_groups: equiv_groups, ranked_candidates: candidates }
+    RedundancyResult {
+        solver: solver_name,
+        core_set,
+        equivalent_groups: equiv_groups,
+        ranked_candidates: candidates,
+        insufficient_evidence,
+    }
 }
 
 fn prefer_keep(a: usize, b: usize, obs_len: &[usize], max_cands: &[usize], ids: &[String]) -> bool {
@@ -1340,34 +1466,66 @@ fn witness_to_jsonl(model: &Model, w: &SynthesizedWitness) -> String {
     out
 }
 
-fn concrete_trace_to(ck: &Checker<'_>, graph: &CoverageGraph, target: usize) -> Vec<WitnessStep> {
-    let raw = ck.trace_to(target);
-    if !ck.steps.of(0).is_empty() && ck.real_step(0).is_some() {
-        // Under VIEW / SYMMETRY, reconstruct concrete successor states along the path.
-        let mut steps = Vec::with_capacity(raw.len());
-        for (idx, ts) in raw.iter().enumerate() {
-            let st = if idx == 0 {
-                ts.state.clone()
-            } else {
-                let prev_id = raw[idx - 1].id as u32;
-                let cur_id = ts.id as u32;
-                let ai = ts.action.unwrap_or(0) as u32;
-                graph
-                    .edge_map
-                    .get(&(prev_id, ai, cur_id))
-                    .and_then(|&eid| ck.real_step(graph.edge_step_idx[eid]))
-                    .unwrap_or_else(|| ts.state.clone())
-            };
-            steps.push(WitnessStep { action_idx: ts.action, state: st });
-        }
-        return steps;
+fn step_satisfies_constraints(model: &Model, ck: &Checker<'_>, prev: &StateRef, next: &StateRef, check_constraints: bool) -> bool {
+    if !check_constraints {
+        return true;
     }
-    raw.into_iter().map(|ts| WitnessStep { action_idx: ts.action, state: ts.state }).collect()
+    for c in &model.constraints {
+        if !matches!(ck.eval_pred(c, next, None), Ok(true)) {
+            return false;
+        }
+    }
+    for c in &model.action_constraints {
+        if !matches!(ck.eval_pred(c, prev, Some(next)), Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
-fn concrete_edge_target(ck: &Checker<'_>, graph: &CoverageGraph, eid: usize) -> StateRef {
-    ck.real_step(graph.edge_step_idx[eid])
-        .unwrap_or_else(|| ck.state_at(graph.edges[eid].2 as usize))
+/// Evaluates action `ai` concretely from `cur` and returns a successor state that satisfies
+/// constraints and maps to `expected_sid` in `ck`, failing closed (`None`) if none exists.
+fn concrete_step(
+    model: &Model,
+    ck: &Checker<'_>,
+    cur: &StateRef,
+    ai: usize,
+    expected_sid: u32,
+    check_constraints: bool,
+) -> Option<StateRef> {
+    let mut succs: Vec<StateRef> = vec![];
+    let mut acts: Vec<u32> = vec![];
+    if ck.successors_for_actions(cur, &model.actions[ai..ai + 1], &mut succs, &mut acts).is_err() {
+        return None;
+    }
+    for st in succs {
+        if !step_satisfies_constraints(model, ck, cur, &st, check_constraints) {
+            continue;
+        }
+        if matches!(ck.state_id_of(&st), Ok(Some(sid)) if sid == expected_sid) {
+            return Some(st);
+        }
+    }
+    None
+}
+
+/// Reconstructs and concretely validates the BFS path to `target` step-by-step from the concrete
+/// initial state. Fails closed (`None`) instead of substituting unrelated representative states.
+fn concrete_trace_to(model: &Model, ck: &Checker<'_>, target: usize, check_constraints: bool) -> Option<Vec<WitnessStep>> {
+    let raw = ck.trace_to(target);
+    if raw.is_empty() {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(raw.len());
+    steps.push(WitnessStep { action_idx: None, state: raw[0].state.clone() });
+    for ts in &raw[1..] {
+        let ai = ts.action?;
+        let expected_sid = ts.id as u32;
+        let prev = &steps.last().unwrap().state;
+        let next_st = concrete_step(model, ck, prev, ai, expected_sid, check_constraints)?;
+        steps.push(WitnessStep { action_idx: Some(ai), state: next_st });
+    }
+    Some(steps)
 }
 
 fn synthesize_witnesses(
@@ -1383,6 +1541,7 @@ fn synthesize_witnesses(
         return vec![];
     }
 
+    let check_constraints = opts.conform.constraints;
     let mut seen_states = covered_states.clone();
     let mut seen_actions = covered_actions.clone();
     let mut seen_edges = covered_edges.clone();
@@ -1424,27 +1583,36 @@ fn synthesize_witnesses(
             }
         }
 
-        // Optional greedy consolidation along uncovered outgoing edges.
+        // Optional greedy consolidation along concretely realizable uncovered outgoing edges.
         if opts.consolidate {
             while steps.len() < opts.max_witness_len {
                 let outs = &graph.out_edges[cur_sid as usize];
-                // Prefer an edge covering an unseen action, then unseen state, then any unseen edge.
-                let next_eid = outs
+                let mut cands: Vec<(usize, usize)> = outs
                     .iter()
                     .copied()
                     .filter(|eid| !seen_e.contains(eid))
-                    .max_by_key(|&eid| {
+                    .map(|eid| {
                         let (_, ai, v) = graph.edges[eid];
                         let a_score = if !seen_a.contains(&ai) { 4 } else { 0 };
                         let s_score = if !seen_s.contains(&v) { 2 } else { 0 };
-                        (a_score + s_score, std::cmp::Reverse(eid))
-                    });
-                let eid = match next_eid {
-                    Some(e) => e,
+                        (a_score + s_score, eid)
+                    })
+                    .collect();
+                cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let cur_state = steps.last().unwrap().state.clone();
+                let mut picked: Option<(usize, StateRef)> = None;
+                for (_, eid) in cands {
+                    let (_, ai, v) = graph.edges[eid];
+                    if let Some(st) = concrete_step(model, ck, &cur_state, ai as usize, v, check_constraints) {
+                        picked = Some((eid, st));
+                        break;
+                    }
+                }
+                let (eid, st) = match picked {
+                    Some(p) => p,
                     None => break,
                 };
                 let (_, ai, v) = graph.edges[eid];
-                let st = concrete_edge_target(ck, graph, eid);
                 steps.push(WitnessStep { action_idx: Some(ai as usize), state: st });
                 if seen_e.insert(eid) {
                     new_e += 1;
@@ -1471,44 +1639,50 @@ fn synthesize_witnesses(
         });
     };
 
-    // Priority 1: Uncovered reachable actions (shortest BFS path to fire each action).
-    let mut best_edge_for_action: Vec<Option<(u32, usize)>> = vec![None; graph.actions_total];
+    // Priority 1: Uncovered reachable actions (shortest concretely realizable BFS path per action).
+    let mut edges_for_action: Vec<Vec<(u32, usize)>> = vec![vec![]; graph.actions_total];
     for (eid, &(u, ai, _v)) in graph.edges.iter().enumerate() {
         let lvl = ck.level_of(u as usize);
-        let slot = &mut best_edge_for_action[ai as usize];
-        if slot.is_none_or(|(bl, _)| lvl < bl) {
-            *slot = Some((lvl, eid));
+        if (ai as usize) < graph.actions_total {
+            edges_for_action[ai as usize].push((lvl, eid));
         }
     }
-    let mut act_targets: Vec<(u32, usize, usize)> = vec![];
-    for (ai, entry) in best_edge_for_action.iter().enumerate() {
-        if graph.reachable_actions[ai] && !seen_actions.contains(&(ai as u32)) {
-            if let Some((lvl, eid)) = entry {
-                act_targets.push((*lvl, ai, *eid));
-            }
+    let mut act_targets: Vec<(u32, usize)> = vec![];
+    for (ai, list) in edges_for_action.iter_mut().enumerate() {
+        if graph.reachable_actions[ai] && !seen_actions.contains(&(ai as u32)) && !list.is_empty() {
+            list.sort_unstable();
+            act_targets.push((list[0].0, ai));
         }
     }
     act_targets.sort_unstable();
-    for (_lvl, ai, eid) in act_targets {
+    for (_lvl, ai) in act_targets {
         if out.len() >= opts.max_witnesses {
             return out;
         }
         if seen_actions.contains(&(ai as u32)) {
             continue;
         }
-        let (u, _, v) = graph.edges[eid];
-        let mut steps = concrete_trace_to(ck, graph, u as usize);
-        steps.push(WitnessStep { action_idx: Some(ai), state: concrete_edge_target(ck, graph, eid) });
-        extend_and_record(
-            steps,
-            v,
-            "uncovered-action",
-            graph.action_names[ai].clone(),
-            &mut seen_states,
-            &mut seen_actions,
-            &mut seen_edges,
-            &mut out,
-        );
+        for &(_elvl, eid) in &edges_for_action[ai] {
+            let (u, _, v) = graph.edges[eid];
+            let Some(mut steps) = concrete_trace_to(model, ck, u as usize, check_constraints) else {
+                continue;
+            };
+            let Some(next_st) = concrete_step(model, ck, &steps.last().unwrap().state, ai, v, check_constraints) else {
+                continue;
+            };
+            steps.push(WitnessStep { action_idx: Some(ai), state: next_st });
+            extend_and_record(
+                steps,
+                v,
+                "uncovered-action",
+                graph.action_names[ai].clone(),
+                &mut seen_states,
+                &mut seen_actions,
+                &mut seen_edges,
+                &mut out,
+            );
+            break;
+        }
     }
 
     // Priority 2: Uncovered terminal (deadlock) states.
@@ -1527,7 +1701,9 @@ fn synthesize_witnesses(
         if seen_states.contains(&sid) {
             continue;
         }
-        let steps = concrete_trace_to(ck, graph, sid as usize);
+        let Some(steps) = concrete_trace_to(model, ck, sid as usize, check_constraints) else {
+            continue;
+        };
         extend_and_record(
             steps,
             sid,
@@ -1554,8 +1730,13 @@ fn synthesize_witnesses(
             continue;
         }
         let (u, ai, v) = graph.edges[eid];
-        let mut steps = concrete_trace_to(ck, graph, u as usize);
-        steps.push(WitnessStep { action_idx: Some(ai as usize), state: concrete_edge_target(ck, graph, eid) });
+        let Some(mut steps) = concrete_trace_to(model, ck, u as usize, check_constraints) else {
+            continue;
+        };
+        let Some(next_st) = concrete_step(model, ck, &steps.last().unwrap().state, ai as usize, v, check_constraints) else {
+            continue;
+        };
+        steps.push(WitnessStep { action_idx: Some(ai as usize), state: next_st });
         extend_and_record(
             steps,
             v,
@@ -1568,7 +1749,6 @@ fn synthesize_witnesses(
         );
     }
 
-    let _ = model;
     out
 }
 
@@ -1621,12 +1801,21 @@ struct MutantSurvivor {
 struct MutationReport {
     mutants_generated: usize,
     equivalent: usize,
+    equiv_check_skipped: bool,
+    equiv_check_skip_reason: Option<String>,
+    invalid: usize,
+    inconclusive: usize,
     pos_tested: usize,
     pos_killed: usize,
+    pos_invalid: usize,
+    pos_inconclusive: usize,
     neg_tested: usize,
     neg_killed: usize,
+    neg_invalid: usize,
+    neg_inconclusive: usize,
     survivors: Vec<MutantSurvivor>,
     unique_kills_per_trace: HashMap<String, usize>,
+    pos_kills_per_trace: HashMap<String, Vec<usize>>,
 }
 
 fn has_prime(n: &Node) -> bool {
@@ -2121,17 +2310,22 @@ fn is_equivalent_mutant(model: &Model, ck_mut: &Checker<'_>, ck_graph: &Checker<
         if ck_mut.successors_for_actions(&s, &m.actions, &mut mut_s, &mut mut_a).is_err() {
             return false;
         }
-        let mut h_orig: Vec<u64> = Vec::with_capacity(orig_s.len());
-        for st in &orig_s {
+        // Compare action-labeled transition sets (part_name, part_params, successor_hash) so
+        // removing or altering a distinct action is never misclassified as equivalent even when
+        // another action produces the same successor states.
+        let mut h_orig: Vec<(&str, &str, u64)> = Vec::with_capacity(orig_s.len());
+        for (st, &ai) in orig_s.iter().zip(orig_a.iter()) {
+            let act = &model.actions[ai as usize];
             match state_hash_raw(st, n) {
-                Ok(h) => h_orig.push(h),
+                Ok(h) => h_orig.push((act.part_name(), act.part_params(), h)),
                 Err(_) => return false,
             }
         }
-        let mut h_mut: Vec<u64> = Vec::with_capacity(mut_s.len());
-        for st in &mut_s {
+        let mut h_mut: Vec<(&str, &str, u64)> = Vec::with_capacity(mut_s.len());
+        for (st, &ai) in mut_s.iter().zip(mut_a.iter()) {
+            let act = &m.actions[ai as usize];
             match state_hash_raw(st, n) {
-                Ok(h) => h_mut.push(h),
+                Ok(h) => h_mut.push((act.part_name(), act.part_params(), h)),
                 Err(_) => return false,
             }
         }
@@ -2146,6 +2340,8 @@ fn is_equivalent_mutant(model: &Model, ck_mut: &Checker<'_>, ck_graph: &Checker<
     true
 }
 
+const AUTO_EQUIV_MAX_STATES: usize = 20_000;
+
 fn run_mutation_testing(
     model: &Model,
     ck_graph: &Checker<'_>,
@@ -2159,7 +2355,27 @@ fn run_mutation_testing(
     // tree-walker and avoid creating a second `Checker::new` (which would reset thread-local `hashcons`).
     let ck_mut = ck_graph;
 
-    let do_equiv = opts.check_equiv.unwrap_or(graph.complete && graph.states <= 20_000);
+    let (do_equiv, equiv_check_skipped, equiv_check_skip_reason) = match opts.check_equiv {
+        Some(true) => (true, false, None),
+        Some(false) => (false, true, Some("disabled via -no-check-equiv".to_string())),
+        None if !graph.complete => (
+            false,
+            true,
+            Some(format!(
+                "auto-disabled because state graph is truncated ({} states explored; pass -check-equiv to force)",
+                graph.states
+            )),
+        ),
+        None if graph.states > AUTO_EQUIV_MAX_STATES => (
+            false,
+            true,
+            Some(format!(
+                "auto-disabled above {} state threshold ({} states; pass -check-equiv to force)",
+                AUTO_EQUIV_MAX_STATES, graph.states
+            )),
+        ),
+        None => (true, false, None),
+    };
 
     // Build inverted index: action_idx -> indices of live positive traces touching that action.
     let mut action_to_pos: Vec<Vec<usize>> = vec![vec![]; model.actions.len()];
@@ -2179,12 +2395,17 @@ fn run_mutation_testing(
     let mut equivalent = 0usize;
     let mut pos_tested = 0usize;
     let mut pos_killed = 0usize;
+    let mut pos_invalid = 0usize;
+    let mut pos_inconclusive = 0usize;
     let mut neg_tested = 0usize;
     let mut neg_killed = 0usize;
+    let mut neg_invalid = 0usize;
+    let mut neg_inconclusive = 0usize;
     let mut survivors: Vec<MutantSurvivor> = vec![];
     let mut unique_kills: HashMap<String, usize> = HashMap::new();
+    let mut pos_kills_per_trace: HashMap<String, Vec<usize>> = HashMap::new();
 
-    for m in &mutants {
+    for (mi, m) in mutants.iter().enumerate() {
         if do_equiv && is_equivalent_mutant(model, &ck_mut, ck_graph, m) {
             equivalent += 1;
             continue;
@@ -2204,20 +2425,33 @@ fn run_mutation_testing(
 
         match m.direction {
             MutDir::Strengthen | MutDir::Effect => {
-                pos_tested += 1;
                 let mut killers: Vec<&str> = vec![];
+                let mut had_error = false;
+                let mut had_limit = false;
                 for &ti in &cand_pos {
                     let rep = check_obs_with_actions(model, &ck_mut, &m.actions, &outcomes[ti].obs, &opts.conform);
-                    if rep.status != "conforms" {
-                        killers.push(&outcomes[ti].id);
+                    match rep.status {
+                        "mismatch" | "invariant" | "property" => killers.push(&outcomes[ti].id),
+                        "conforms" => {}
+                        "limit" => had_limit = true,
+                        _ => had_error = true,
                     }
                 }
                 if !killers.is_empty() {
+                    pos_tested += 1;
                     pos_killed += 1;
+                    for &kid in &killers {
+                        pos_kills_per_trace.entry(kid.to_string()).or_default().push(mi);
+                    }
                     if killers.len() == 1 {
                         *unique_kills.entry(killers[0].to_string()).or_insert(0) += 1;
                     }
+                } else if had_error {
+                    pos_invalid += 1;
+                } else if had_limit {
+                    pos_inconclusive += 1;
                 } else {
+                    pos_tested += 1;
                     let diagnosis = if !touches_covered {
                         format!("Action {} is not covered by any live positive trace.", m.action_name)
                     } else if let Some(v) = &m.mutated_var {
@@ -2249,20 +2483,30 @@ fn run_mutation_testing(
             }
             MutDir::Weaken => {
                 if !live_neg.is_empty() {
-                    neg_tested += 1;
                     let mut killers: Vec<&str> = vec![];
+                    let mut had_error = false;
+                    let mut had_limit = false;
                     for &ti in &live_neg {
                         let rep = check_obs_with_actions(model, &ck_mut, &m.actions, &outcomes[ti].obs, &opts.conform);
-                        if rep.status == "conforms" {
-                            killers.push(&outcomes[ti].id);
+                        match rep.status {
+                            "conforms" => killers.push(&outcomes[ti].id),
+                            "mismatch" | "invariant" | "property" => {}
+                            "limit" => had_limit = true,
+                            _ => had_error = true,
                         }
                     }
                     if !killers.is_empty() {
+                        neg_tested += 1;
                         neg_killed += 1;
                         if killers.len() == 1 {
                             *unique_kills.entry(killers[0].to_string()).or_insert(0) += 1;
                         }
+                    } else if had_error {
+                        neg_invalid += 1;
+                    } else if had_limit {
+                        neg_inconclusive += 1;
                     } else {
+                        neg_tested += 1;
                         survivors.push(MutantSurvivor {
                             id: m.id.clone(),
                             op: m.op.as_str(),
@@ -2286,12 +2530,21 @@ fn run_mutation_testing(
     MutationReport {
         mutants_generated: mutants.len(),
         equivalent,
+        equiv_check_skipped,
+        equiv_check_skip_reason,
+        invalid: pos_invalid + neg_invalid,
+        inconclusive: pos_inconclusive + neg_inconclusive,
         pos_tested,
         pos_killed,
+        pos_invalid,
+        pos_inconclusive,
         neg_tested,
         neg_killed,
+        neg_invalid,
+        neg_inconclusive,
         survivors,
         unique_kills_per_trace: unique_kills,
+        pos_kills_per_trace,
     }
 }
 
@@ -2309,8 +2562,16 @@ fn pct(num: usize, den: usize) -> Json {
     if den == 0 {
         Json::Num(100.0)
     } else {
-        let v = ((num as f64) * 10000.0 / (den as f64)).round() / 100.0;
+        let clamped = num.min(den);
+        let v = ((clamped as f64) * 10000.0 / (den as f64)).round() / 100.0;
         Json::Num(v)
+    }
+}
+
+fn format_trace_error(rep: &Report) -> String {
+    match rep.line {
+        Some(l) if !rep.message.starts_with("line ") => format!("line {}: {}", l, rep.message),
+        _ => rep.message.clone(),
     }
 }
 
@@ -2369,9 +2630,10 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
         let text = match &inp.content {
             Ok(t) => t,
             Err(e) => {
+                let msg = format!("cannot read trace file {}", e);
                 let rep = Report {
                     status: "trace-error",
-                    message: format!("cannot read trace file {}", e),
+                    message: msg.clone(),
                     observations: 0,
                     ignored: 0,
                     matched: 0,
@@ -2393,7 +2655,7 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
                     path: inp.path.clone(),
                     kind: inp.kind,
                     verdict: "trace-error",
-                    reason: Some("unreadable".into()),
+                    reason: Some(msg.clone()),
                     observations: 0,
                     effective_steps: 0,
                     stutter_steps: 0,
@@ -2409,7 +2671,7 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
                     unique_pairs: 0,
                     obs: vec![],
                     report: rep,
-                    dead_message: Some(format!("cannot read trace file {}", e)),
+                    dead_message: Some(msg),
                 });
                 continue;
             }
@@ -2424,16 +2686,19 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
 
         let (verdict, reason, dead_msg, may, must, eff_steps, stut_steps, self_loop_only) = match inp.kind {
             TraceKind::Positive => match analysis.report.status {
-                "trace-error" => (
-                    "trace-error",
-                    Some("malformed-trace".into()),
-                    Some(analysis.report.message.clone()),
-                    CovSet::default(),
-                    CovSet::default(),
-                    0,
-                    0,
-                    false,
-                ),
+                "trace-error" => {
+                    let detail = format_trace_error(&analysis.report);
+                    (
+                        "trace-error",
+                        Some(detail.clone()),
+                        Some(detail),
+                        CovSet::default(),
+                        CovSet::default(),
+                        0,
+                        0,
+                        false,
+                    )
+                }
                 "limit" => (
                     "limit",
                     Some("candidate-limit".into()),
@@ -2563,16 +2828,19 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
                     0,
                     false,
                 ),
-                "trace-error" => (
-                    "trace-error",
-                    Some("malformed-trace".into()),
-                    Some(analysis.report.message.clone()),
-                    CovSet::default(),
-                    CovSet::default(),
-                    0,
-                    0,
-                    false,
-                ),
+                "trace-error" => {
+                    let detail = format_trace_error(&analysis.report);
+                    (
+                        "trace-error",
+                        Some(detail.clone()),
+                        Some(detail),
+                        CovSet::default(),
+                        CovSet::default(),
+                        0,
+                        0,
+                        false,
+                    )
+                }
                 "limit" => (
                     "limit",
                     Some("candidate-limit".into()),
@@ -2722,7 +2990,8 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
         let may_ks: Vec<BTreeSet<u64>> = live_indices.iter().map(|&i| outcomes[i].may.universe_keys(opts.granularity, has_exact_pairs)).collect();
         let must_ks: Vec<BTreeSet<u64>> = live_indices.iter().map(|&i| outcomes[i].must.universe_keys(opts.granularity, has_exact_pairs)).collect();
         let umk = mutation_report.as_ref().map(|m| &m.unique_kills_per_trace);
-        Some(solve_set_cover(&ids, &obs_lens, &max_cs, &may_ks, &must_ks, opts.attribution, umk))
+        let pk = mutation_report.as_ref().map(|m| &m.pos_kills_per_trace);
+        Some(solve_set_cover(&ids, &obs_lens, &max_cs, &may_ks, &must_ks, opts.attribution, umk, pk))
     } else {
         None
     };
@@ -2791,10 +3060,30 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
         0
     };
 
+    // Reconcile known reachability when graph exploration was truncated: any action executed by a
+    // conforming trace is proven reachable, and untraced actions outside a truncated BFS cannot be
+    // declared unreachable.
+    let known_reachable_actions: Vec<bool> = (0..graph.actions_total)
+        .map(|ai| graph.reachable_actions[ai] || union_actions_may.contains(&(ai as u32)))
+        .collect();
+    let known_reachable_parts: Vec<bool> = (0..graph.reachable_parts.len())
+        .map(|pi| graph.reachable_parts[pi] || union_parts_may.contains(&pi))
+        .collect();
+    let known_reachable_action_cnt = known_reachable_actions.iter().filter(|&&b| b).count();
+    let known_reachable_part_cnt = known_reachable_parts.iter().filter(|&&b| b).count();
+
     let uncovered_actions: Vec<String> = (0..graph.actions_total)
-        .filter(|&ai| graph.reachable_actions[ai] && !union_actions_must.contains(&(ai as u32)))
+        .filter(|&ai| known_reachable_actions[ai] && !union_actions_must.contains(&(ai as u32)))
         .map(|ai| graph.action_names[ai].clone())
         .collect();
+    let unexplored_actions: Vec<String> = if graph.complete {
+        vec![]
+    } else {
+        (0..graph.actions_total)
+            .filter(|&ai| !known_reachable_actions[ai])
+            .map(|ai| graph.action_names[ai].clone())
+            .collect()
+    };
 
     // Build JSON output.
     let json = build_json_report(
@@ -2809,6 +3098,9 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
         neg_total,
         neg_live,
         neg_dead,
+        known_reachable_action_cnt,
+        known_reachable_part_cnt,
+        &unexplored_actions,
         &union_states_must,
         &union_states_may,
         &union_actions_must,
@@ -2840,6 +3132,8 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
         neg_total,
         neg_live,
         neg_dead,
+        known_reachable_action_cnt,
+        &unexplored_actions,
         union_states_must.len(),
         union_actions_must.len(),
         union_edges_must.len(),
@@ -2865,6 +3159,9 @@ fn build_json_report(
     neg_total: usize,
     neg_live: usize,
     neg_dead: usize,
+    known_reachable_action_cnt: usize,
+    known_reachable_part_cnt: usize,
+    unexplored_actions: &[String],
     u_states_must: &BTreeSet<u32>,
     u_states_may: &BTreeSet<u32>,
     u_actions_must: &BTreeSet<u32>,
@@ -2882,7 +3179,7 @@ fn build_json_report(
     witnesses: &[SynthesizedWitness],
     mutation: Option<&MutationReport>,
 ) -> String {
-    let unreachable_acts = graph.unreachable_action_names();
+    let unreachable_acts = if graph.complete { graph.unreachable_action_names() } else { vec![] };
     let graph_obj = Json::Obj(vec![
         ("complete".into(), Json::Bool(graph.complete)),
         ("states".into(), ju(graph.states)),
@@ -2893,8 +3190,9 @@ fn build_json_report(
         ("terminalStates".into(), ju(graph.terminal_states.len())),
         ("stateEquivalence".into(), js(graph.state_equivalence)),
         ("actionsTotal".into(), ju(graph.actions_total)),
-        ("actionsReachable".into(), ju(graph.reachable_action_count())),
+        ("actionsReachable".into(), ju(known_reachable_action_cnt)),
         ("unreachableActions".into(), Json::Arr(unreachable_acts.iter().map(|s| js(s)).collect())),
+        ("unexploredActions".into(), Json::Arr(unexplored_actions.iter().map(|s| js(s)).collect())),
     ]);
 
     let summary_obj = Json::Obj(vec![
@@ -2922,6 +3220,7 @@ fn build_json_report(
                     ("kind".into(), js(o.kind.as_str())),
                     ("verdict".into(), js(o.verdict)),
                     ("reason".into(), o.reason.as_deref().map(js).unwrap_or(Json::Null)),
+                    ("detail".into(), o.dead_message.as_deref().map(js).unwrap_or(Json::Null)),
                     ("observations".into(), ju(o.observations)),
                     ("effectiveSteps".into(), ju(o.effective_steps)),
                     ("stutterSteps".into(), ju(o.stutter_steps)),
@@ -2962,13 +3261,15 @@ fn build_json_report(
             .filter(|o| !matches!(o.verdict, "live" | "live-negative"))
             .map(|o| {
                 let conform_json = parse_json(&report_json(model, &o.report)).unwrap_or(Json::Null);
+                let msg = o.dead_message.as_deref().unwrap_or(&o.report.message);
                 Json::Obj(vec![
                     ("id".into(), js(&o.id)),
                     ("kind".into(), js(o.kind.as_str())),
                     ("verdict".into(), js(o.verdict)),
                     ("reason".into(), o.reason.as_deref().map(js).unwrap_or(Json::Null)),
+                    ("detail".into(), js(msg)),
                     ("line".into(), o.report.line.map(ju).unwrap_or(Json::Null)),
-                    ("message".into(), o.dead_message.as_deref().map(js).unwrap_or_else(|| js(&o.report.message))),
+                    ("message".into(), js(msg)),
                     ("conformReport".into(), conform_json),
                 ])
             })
@@ -2976,27 +3277,40 @@ fn build_json_report(
     );
 
     let cov_metric = |must_n: usize, may_n: usize, total: usize| {
+        let den = total.max(must_n).max(may_n);
         Json::Obj(vec![
             ("coveredMust".into(), ju(must_n)),
             ("coveredMay".into(), ju(may_n)),
-            ("total".into(), ju(total)),
-            ("pctMust".into(), pct(must_n, total)),
+            ("total".into(), ju(den)),
+            ("pctMust".into(), pct(must_n, den)),
         ])
     };
     let pairs_json = match &graph.edge_pairs {
         Some(ps) => cov_metric(u_pairs_must.len(), u_pairs_may.len(), ps.len()),
         None => Json::Null,
     };
+    let mut cov_caveats: Vec<Json> = vec![];
+    if !graph.complete {
+        cov_caveats.push(js(
+            "State graph exploration was truncated (-max-depth or -max-states); coverage denominators are lower bounds on the explored subgraph and full-spec reachability is unknown.",
+        ));
+    }
+    if let Some(note) = &graph.pairs_fallback_note {
+        cov_caveats.push(js(note));
+    }
     let mut cov_fields = vec![
         ("granularity".into(), js(opts.granularity.as_str())),
         ("attribution".into(), js(opts.attribution.as_str())),
+        ("truncated".into(), Json::Bool(!graph.complete)),
+        ("denominatorStatus".into(), js(if graph.complete { "exact" } else { "unknown-truncated" })),
         ("states".into(), cov_metric(u_states_must.len(), u_states_may.len(), graph.states)),
-        ("actions".into(), cov_metric(u_actions_must.len(), u_actions_may.len(), graph.reachable_action_count())),
-        ("actionParts".into(), cov_metric(u_parts_must.len(), u_parts_may.len(), graph.reachable_part_count())),
+        ("actions".into(), cov_metric(u_actions_must.len(), u_actions_may.len(), known_reachable_action_cnt)),
+        ("actionParts".into(), cov_metric(u_parts_must.len(), u_parts_may.len(), known_reachable_part_cnt)),
         ("transitions".into(), cov_metric(u_edges_must.len(), u_edges_may.len(), graph.edges.len())),
         ("actionBigrams".into(), cov_metric(u_bigrams_must.len(), u_bigrams_may.len(), graph.bigrams.len())),
         ("pairs".into(), pairs_json),
         ("uncoveredActions".into(), Json::Arr(uncovered_actions.iter().map(|s| js(s)).collect())),
+        ("caveats".into(), Json::Arr(cov_caveats)),
     ];
     if let Some(note) = &graph.pairs_fallback_note {
         cov_fields.push(("note".into(), js(note)));
@@ -3004,39 +3318,62 @@ fn build_json_report(
     let cov_obj = Json::Obj(cov_fields);
 
     let red_json = match redundancy {
-        Some(r) => Json::Obj(vec![
-            ("solver".into(), js(r.solver)),
-            ("coreSet".into(), Json::Arr(r.core_set.iter().map(|s| js(s)).collect())),
-            (
-                "equivalentGroups".into(),
-                Json::Arr(r.equivalent_groups.iter().map(|g| Json::Arr(g.iter().map(|s| js(s)).collect())).collect()),
-            ),
-            (
-                "rankedCandidates".into(),
-                Json::Arr(
-                    r.ranked_candidates
-                        .iter()
-                        .map(|c| {
-                            Json::Obj(vec![
-                                ("id".into(), js(&c.id)),
-                                ("rank".into(), ju(c.rank)),
-                                ("relation".into(), js(c.relation)),
-                                ("subsumedBy".into(), Json::Arr(c.subsumed_by.iter().map(|s| js(s)).collect())),
-                                ("uniqueItems".into(), ju(c.unique_items)),
-                                ("uniqueMutationKills".into(), c.unique_mutation_kills.map(ju).unwrap_or(Json::Null)),
-                                ("observations".into(), ju(c.observations)),
-                            ])
-                        })
-                        .collect(),
+        Some(r) => {
+            let mut red_caveats = vec![js(
+                "Subsumption is at the TLA+ spec abstraction level; verify unmodeled code paths, error handling, boundary inputs, and regression intent before deleting tests.",
+            )];
+            if !r.insufficient_evidence.is_empty() {
+                red_caveats.push(js(
+                    "One or more ambiguous traces had insufficient_evidence to prove redundancy and were kept in coreSet to prevent unsafe deletion.",
+                ));
+            }
+            Json::Obj(vec![
+                ("solver".into(), js(r.solver)),
+                ("coreSet".into(), Json::Arr(r.core_set.iter().map(|s| js(s)).collect())),
+                (
+                    "equivalentGroups".into(),
+                    Json::Arr(r.equivalent_groups.iter().map(|g| Json::Arr(g.iter().map(|s| js(s)).collect())).collect()),
                 ),
-            ),
-            (
-                "caveats".into(),
-                Json::Arr(vec![js(
-                    "Subsumption is at the TLA+ spec abstraction level; verify unmodeled code paths, error handling, boundary inputs, and regression intent before deleting tests.",
-                )]),
-            ),
-        ]),
+                (
+                    "rankedCandidates".into(),
+                    Json::Arr(
+                        r.ranked_candidates
+                            .iter()
+                            .map(|c| {
+                                Json::Obj(vec![
+                                    ("id".into(), js(&c.id)),
+                                    ("rank".into(), ju(c.rank)),
+                                    ("relation".into(), js(c.relation)),
+                                    ("subsumedBy".into(), Json::Arr(c.subsumed_by.iter().map(|s| js(s)).collect())),
+                                    ("uniqueItems".into(), ju(c.unique_items)),
+                                    ("uniqueMutationKills".into(), c.unique_mutation_kills.map(ju).unwrap_or(Json::Null)),
+                                    ("observations".into(), ju(c.observations)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "insufficientEvidence".into(),
+                    Json::Arr(
+                        r.insufficient_evidence
+                            .iter()
+                            .map(|a| {
+                                Json::Obj(vec![
+                                    ("id".into(), js(&a.id)),
+                                    ("status".into(), js("ambiguous")),
+                                    ("reason".into(), js(a.reason)),
+                                    ("detail".into(), js(&a.detail)),
+                                    ("mayItems".into(), ju(a.may_items)),
+                                    ("mustItems".into(), ju(a.must_items)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("caveats".into(), Json::Arr(red_caveats)),
+            ])
+        }
         None => Json::Null,
     };
 
@@ -3064,49 +3401,79 @@ fn build_json_report(
     );
 
     let mut_json = match mutation {
-        Some(m) => Json::Obj(vec![
-            ("mutantsGenerated".into(), ju(m.mutants_generated)),
-            ("equivalent".into(), ju(m.equivalent)),
-            (
-                "positive".into(),
-                Json::Obj(vec![
-                    ("tested".into(), ju(m.pos_tested)),
-                    ("killed".into(), ju(m.pos_killed)),
-                    ("survived".into(), ju(m.pos_tested.saturating_sub(m.pos_killed))),
-                    ("scorePct".into(), pct(m.pos_killed, m.pos_tested)),
-                ]),
-            ),
-            (
-                "negative".into(),
-                Json::Obj(vec![
-                    ("tested".into(), ju(m.neg_tested)),
-                    ("killed".into(), ju(m.neg_killed)),
-                    ("survived".into(), ju(m.neg_tested.saturating_sub(m.neg_killed))),
-                    ("scorePct".into(), pct(m.neg_killed, m.neg_tested)),
-                ]),
-            ),
-            (
-                "survivors".into(),
-                Json::Arr(
-                    m.survivors
-                        .iter()
-                        .map(|s| {
-                            Json::Obj(vec![
-                                ("id".into(), js(&s.id)),
-                                ("op".into(), js(s.op)),
-                                ("direction".into(), js(s.direction)),
-                                ("action".into(), js(&s.action)),
-                                ("loc".into(), Json::Arr(s.loc.iter().map(|&x| Json::Int(x as i64)).collect())),
-                                ("module".into(), js(&s.module)),
-                                ("description".into(), js(&s.description)),
-                                ("touchesCoveredAction".into(), Json::Bool(s.touches_covered_action)),
-                                ("diagnosis".into(), js(&s.diagnosis)),
-                            ])
-                        })
-                        .collect(),
+        Some(m) => {
+            let mut mut_caveats: Vec<Json> = vec![];
+            if let Some(reason) = &m.equiv_check_skip_reason {
+                mut_caveats.push(js(&format!(
+                    "Equivalent-mutant filtering was skipped ({}); reported survivors may include equivalent mutants.",
+                    reason
+                )));
+            }
+            if m.invalid > 0 {
+                mut_caveats.push(js(&format!(
+                    "{} mutant(s) triggered evaluation errors and were classified as invalid rather than killed.",
+                    m.invalid
+                )));
+            }
+            if m.inconclusive > 0 {
+                mut_caveats.push(js(&format!(
+                    "{} mutant(s) exceeded the conform candidate limit and were classified as inconclusive rather than killed.",
+                    m.inconclusive
+                )));
+            }
+            Json::Obj(vec![
+                ("mutantsGenerated".into(), ju(m.mutants_generated)),
+                ("equivalent".into(), ju(m.equivalent)),
+                ("equivCheckSkipped".into(), Json::Bool(m.equiv_check_skipped)),
+                ("equivCheckSkipReason".into(), m.equiv_check_skip_reason.as_deref().map(js).unwrap_or(Json::Null)),
+                ("invalid".into(), ju(m.invalid)),
+                ("inconclusive".into(), ju(m.inconclusive)),
+                (
+                    "positive".into(),
+                    Json::Obj(vec![
+                        ("tested".into(), ju(m.pos_tested)),
+                        ("killed".into(), ju(m.pos_killed)),
+                        ("survived".into(), ju(m.pos_tested.saturating_sub(m.pos_killed))),
+                        ("invalid".into(), ju(m.pos_invalid)),
+                        ("inconclusive".into(), ju(m.pos_inconclusive)),
+                        ("scorePct".into(), pct(m.pos_killed, m.pos_tested)),
+                    ]),
                 ),
-            ),
-        ]),
+                (
+                    "negative".into(),
+                    Json::Obj(vec![
+                        ("tested".into(), ju(m.neg_tested)),
+                        ("killed".into(), ju(m.neg_killed)),
+                        ("survived".into(), ju(m.neg_tested.saturating_sub(m.neg_killed))),
+                        ("invalid".into(), ju(m.neg_invalid)),
+                        ("inconclusive".into(), ju(m.neg_inconclusive)),
+                        ("scorePct".into(), pct(m.neg_killed, m.neg_tested)),
+                    ]),
+                ),
+                (
+                    "survivors".into(),
+                    Json::Arr(
+                        m.survivors
+                            .iter()
+                            .map(|s| {
+                                Json::Obj(vec![
+                                    ("id".into(), js(&s.id)),
+                                    ("op".into(), js(s.op)),
+                                    ("direction".into(), js(s.direction)),
+                                    ("action".into(), js(&s.action)),
+                                    ("loc".into(), Json::Arr(s.loc.iter().map(|&x| Json::Int(x as i64)).collect())),
+                                    ("module".into(), js(&s.module)),
+                                    ("description".into(), js(&s.description)),
+                                    ("touchesCoveredAction".into(), Json::Bool(s.touches_covered_action)),
+                                    ("diagnosis".into(), js(&s.diagnosis)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("caveats".into(), Json::Arr(mut_caveats)),
+            ])
+        }
         None => Json::Null,
     };
 
@@ -3138,6 +3505,8 @@ fn build_text_report(
     neg_total: usize,
     neg_live: usize,
     neg_dead: usize,
+    known_reachable_action_cnt: usize,
+    unexplored_actions: &[String],
     cov_states: usize,
     cov_actions: usize,
     cov_edges: usize,
@@ -3152,13 +3521,20 @@ fn build_text_report(
         model.root_name,
         graph.states,
         graph.edges.len(),
-        graph.reachable_action_count(),
+        known_reachable_action_cnt,
         graph.actions_total,
         if graph.complete { "" } else { ", TRUNCATED" }
     );
-    let unreach = graph.unreachable_action_names();
-    if !unreach.is_empty() {
-        o += &format!("  Dead (unreachable) spec actions: {}\n", unreach.join(", "));
+    if graph.complete {
+        let unreach = graph.unreachable_action_names();
+        if !unreach.is_empty() {
+            o += &format!("  Dead (unreachable) spec actions: {}\n", unreach.join(", "));
+        }
+    } else if !unexplored_actions.is_empty() {
+        o += &format!(
+            "  Unexplored spec actions (graph truncated; reachability unknown): {}\n",
+            unexplored_actions.join(", ")
+        );
     }
     o += &format!(
         "Traces: {} total ({} live, {} dead, {} vacuous-stutter, {} errors",
@@ -3177,24 +3553,27 @@ fn build_text_report(
     if !dead_items.is_empty() {
         o += "\nDead / vacuous / failing traces:\n";
         for d in dead_items {
-            o += &format!(
-                "  {} [{}] {}: {}\n",
-                d.id,
-                d.verdict,
-                d.reason.as_deref().unwrap_or(""),
-                d.dead_message.as_deref().unwrap_or(&d.report.message)
-            );
+            let msg = d.dead_message.as_deref().unwrap_or(&d.report.message);
+            match d.reason.as_deref() {
+                Some(r) if !r.is_empty() && r != msg => {
+                    o += &format!("  {} [{}] {}: {}\n", d.id, d.verdict, r, msg);
+                }
+                _ => {
+                    o += &format!("  {} [{}] {}\n", d.id, d.verdict, msg);
+                }
+            }
         }
     }
 
     if opts.check_coverage {
-        let sp = if graph.states > 0 { 100.0 * cov_states as f64 / graph.states as f64 } else { 100.0 };
-        let ra = graph.reachable_action_count();
-        let ap = if ra > 0 { 100.0 * cov_actions as f64 / ra as f64 } else { 100.0 };
-        let ep = if !graph.edges.is_empty() { 100.0 * cov_edges as f64 / graph.edges.len() as f64 } else { 100.0 };
+        let sp = if graph.states > 0 { 100.0 * (cov_states.min(graph.states) as f64) / graph.states as f64 } else { 100.0 };
+        let ra = known_reachable_action_cnt.max(cov_actions);
+        let ap = if ra > 0 { 100.0 * (cov_actions.min(ra) as f64) / ra as f64 } else { 100.0 };
+        let ep = if !graph.edges.is_empty() { 100.0 * (cov_edges.min(graph.edges.len()) as f64) / graph.edges.len() as f64 } else { 100.0 };
         o += &format!(
-            "\nCoverage ({}, must): states {}/{} ({:.1}%), actions {}/{} ({:.1}%), transitions {}/{} ({:.1}%)\n",
+            "\nCoverage ({}, must{}): states {}/{} ({:.1}%), actions {}/{} ({:.1}%), transitions {}/{} ({:.1}%)\n",
             opts.granularity.as_str(),
+            if graph.complete { "" } else { ", TRUNCATED GRAPH" },
             cov_states,
             graph.states,
             sp,
@@ -3205,6 +3584,9 @@ fn build_text_report(
             graph.edges.len(),
             ep
         );
+        if !graph.complete {
+            o += "  Note: graph exploration was truncated; denominators are explored-subgraph lower bounds and full-spec coverage is unknown.\n";
+        }
         if !uncovered_actions.is_empty() {
             o += &format!("  Uncovered reachable actions: {}\n", uncovered_actions.join(", "));
         }
@@ -3212,6 +3594,10 @@ fn build_text_report(
 
     if let Some(r) = redundancy {
         o += &format!("\nMinimal covering core ({} solver, {} of {} live traces): {}\n", r.solver, r.core_set.len(), live_cnt, r.core_set.join(", "));
+        if !r.insufficient_evidence.is_empty() {
+            let ids: Vec<&str> = r.insufficient_evidence.iter().map(|a| a.id.as_str()).collect();
+            o += &format!("Protected ambiguous trace(s) (insufficient_evidence, kept in core): {}\n", ids.join(", "));
+        }
         if !r.ranked_candidates.is_empty() {
             o += "Redundant test candidates (ranked; verify unmodeled behavior before deleting):\n";
             for c in &r.ranked_candidates {
@@ -3239,14 +3625,24 @@ fn build_text_report(
     }
 
     if let Some(m) = mutation {
-        o += &format!(
-            "\nSpec mutation testing ({} generated, {} equivalent filtered):\n  positive: {}/{} killed",
-            m.mutants_generated, m.equivalent, m.pos_killed, m.pos_tested
-        );
+        o += &format!("\nSpec mutation testing ({} generated, {} equivalent filtered", m.mutants_generated, m.equivalent);
+        if m.equiv_check_skipped {
+            o += ", equiv-check SKIPPED";
+        }
+        if m.invalid > 0 {
+            o += &format!(", {} invalid", m.invalid);
+        }
+        if m.inconclusive > 0 {
+            o += &format!(", {} inconclusive", m.inconclusive);
+        }
+        o += &format!("):\n  positive: {}/{} killed", m.pos_killed, m.pos_tested);
         if m.neg_tested > 0 {
             o += &format!(" | negative: {}/{} killed", m.neg_killed, m.neg_tested);
         }
         o.push('\n');
+        if let Some(reason) = &m.equiv_check_skip_reason {
+            o += &format!("  Note: equivalent-mutant filtering skipped ({}); survivors may include equivalent mutants.\n", reason);
+        }
         for s in m.survivors.iter().take(10) {
             o += &format!("  survivor {} [{} {}] {}: {}\n", s.id, s.op, s.direction, s.action, s.diagnosis);
         }

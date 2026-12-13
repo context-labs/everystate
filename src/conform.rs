@@ -997,8 +997,16 @@ impl<'a, 'b> Engine<'a, 'b> {
                 Zero::Tag => {
                     if self.obs_match(oi, &s) && !matched.contains_key(&h) {
                         matched.insert(h, (next.len(), from == NONE));
-                        self.nodes[f as usize].obs = oi as u32;
-                        next.push(f);
+                        // When tracking the attribution DAG with hidden steps enabled, create a
+                        // dedicated output node for observation `oi` so hidden paths returning to
+                        // this state cannot add back-edges into the depth-0 initial node.
+                        let id = if self.track_dag && steps.is_some() {
+                            self.push_node(Node { state: s, parent: NONE, action: ACT_INIT, obs: oi as u32, bad: from })
+                        } else {
+                            self.nodes[f as usize].obs = oi as u32;
+                            f
+                        };
+                        next.push(id);
                     }
                 }
                 Zero::Stutter => {
@@ -1026,9 +1034,13 @@ impl<'a, 'b> Engine<'a, 'b> {
         let mut level: Vec<u32> = frontier.to_vec();
         let mut succs: Vec<StateRef> = vec![];
         let mut acts: Vec<u32> = vec![];
-        let mut visited_node: HashMap<u64, u32> = HashMap::new();
         for depth in 0..=hidden {
             let mut new_level: Vec<u32> = vec![];
+            // When `track_dag` is enabled, key hidden nodes by (oi, hidden_depth = depth + 1,
+            // state_hash, clean) so edges move strictly forward in depth, preventing cycles and
+            // preserving the exact `-hidden` step bound. When `!track_dag`, keep cheaper
+            // state-only dedup across depths via `visited`.
+            let mut layer_hidden: HashMap<(u64, bool), u32> = HashMap::new();
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
                 let from = self.bad_of(f);
@@ -1038,10 +1050,11 @@ impl<'a, 'b> Engine<'a, 'b> {
                 for (t, &ai) in succs.iter().zip(acts.iter()) {
                     let h = state_hash(t, n)?;
                     // (a state kept with a violation on the way to it is still wanted without one)
-                    let (was_matched, was_visited) = (matched.get(&h).copied(), visited.get(&h).copied());
+                    let was_matched = matched.get(&h).copied();
+                    let was_visited = if self.track_dag { None } else { visited.get(&h).copied() };
                     let action_ok = mask.as_ref().map_or(true, |m| m[ai as usize]);
                     let mut want_match = action_ok && (!matches!(was_matched, Some((_, true))) || self.track_dag) && self.obs_match(oi, t);
-                    let mut want_hidden = depth < hidden && (was_visited != Some(true) || self.track_dag);
+                    let mut want_hidden = depth < hidden && (self.track_dag || was_visited != Some(true));
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -1055,9 +1068,10 @@ impl<'a, 'b> Engine<'a, 'b> {
                     let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
                     let clean = from == NONE && prop.is_none();
                     let extra_match_edge = self.track_dag && matches!(was_matched, Some((_, wc)) if wc == clean);
-                    let extra_hidden_edge = self.track_dag && matches!(was_visited, Some(wc) if wc == clean);
                     want_match &= was_matched.is_none() || (!matches!(was_matched, Some((_, true))) && clean) || extra_match_edge;
-                    want_hidden &= was_visited.is_none() || (was_visited != Some(true) && clean) || extra_hidden_edge;
+                    if !self.track_dag {
+                        want_hidden &= was_visited.is_none() || (was_visited != Some(true) && clean);
+                    }
                     if want_match {
                         if extra_match_edge {
                             if let Some((at, _)) = was_matched {
@@ -1075,15 +1089,20 @@ impl<'a, 'b> Engine<'a, 'b> {
                         }
                     }
                     if want_hidden {
-                        if extra_hidden_edge {
-                            if let Some(&vid) = visited_node.get(&h) {
+                        if self.track_dag {
+                            if let Some(&vid) = layer_hidden.get(&(h, clean)) {
                                 self.add_dag_parent(vid, f, ai as i32);
+                            } else {
+                                let bad = self.bad_at(from, prop, Kind::Action);
+                                let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
+                                layer_hidden.insert((h, clean), id);
+                                new_level.push(id);
+                                created += 1;
                             }
                         } else {
                             visited.insert(h, clean);
                             let bad = self.bad_at(from, prop, Kind::Action);
                             let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
-                            visited_node.insert(h, id);
                             new_level.push(id);
                             created += 1;
                         }
@@ -1304,6 +1323,9 @@ impl<'a, 'b> Engine<'a, 'b> {
             let steps = if first_state { Some(h - 1) } else { Some(h) };
             let found = matches!(self.advance(frontier, oi, Zero::No, steps), Ok(a) if !a.next.is_empty());
             self.nodes.truncate(keep);
+            if self.track_dag {
+                self.dag_parents.truncate(keep);
+            }
             if found {
                 rep.hints.push(format!(
                     "The observation can be matched if {} step{} went unlogged before it. If the log does not record every step, rerun with -hidden {}.",
