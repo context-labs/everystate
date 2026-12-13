@@ -130,20 +130,30 @@ fn push_len_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 /// Computes a canonical SHA-256 semantic digest over loaded module sources, cfg text,
-/// checker version, and active reduction flags.
-pub fn compute_semantic_digest(model: &Model, cfg_text: &str, sources: &[(String, String)]) -> String {
+/// checker version, reduction flags, and runtime TLCGet("config") settings.
+pub fn compute_semantic_digest(
+    model: &Model,
+    cfg_text: &str,
+    sources: &[(String, String)],
+    check_deadlock: bool,
+    workers: usize,
+    fp: usize,
+) -> String {
     let mut buf = Vec::with_capacity(1024);
-    push_len_str(&mut buf, "everystate_semantic_digest_v1");
+    push_len_str(&mut buf, "everystate_semantic_digest_v2");
     push_len_str(&mut buf, VERSION);
     push_len_str(&mut buf, &model.root_name);
     push_len_str(&mut buf, cfg_text);
     let flags = format!(
-        "symmetry={};view={};cdot={};constraints={};action_constraints={}",
+        "symmetry={};view={};cdot={};constraints={};action_constraints={};deadlock={};workers={};fp={}",
         if model.symmetry.is_some() { 1 } else { 0 },
         if model.view.is_some() { 1 } else { 0 },
         if crate::eval::CDOT.load(std::sync::atomic::Ordering::Relaxed) { 1 } else { 0 },
         model.constraints.len(),
         model.action_constraints.len(),
+        if check_deadlock { 1 } else { 0 },
+        workers,
+        fp,
     );
     push_len_str(&mut buf, &flags);
     let mut canon_mods: BTreeMap<&str, &str> = BTreeMap::new();
@@ -405,7 +415,16 @@ pub fn build_state_graph(
     spec_digest: String,
 ) -> Result<StateGraph, String> {
     let n = ck.states.len();
-    let expanded_limit = ck.head.min(n);
+    let recorded_head = ck.head.min(n);
+    // When exploration stopped early (not cleanly), the last dequeued state (`head - 1`)
+    // may have been interrupted mid-expansion before all of its outgoing transitions were
+    // recorded. Mark it conservatively as unexpanded so `-stats` does not count it as
+    // terminal and `-inductive` re-expands its successors via `Next`.
+    let expanded_limit = if completed_cleanly {
+        recorded_head
+    } else {
+        recorded_head.saturating_sub(1)
+    };
     let vars: Vec<String> = model.vars.iter().map(|v| v.name.to_string()).collect();
     let actions: Vec<String> = model
         .actions
@@ -431,7 +450,7 @@ pub fn build_state_graph(
     }
 
     let mut edges: Vec<StoredEdge> = Vec::new();
-    for u in 0..expanded_limit {
+    for u in 0..recorded_head {
         let tos = ck.steps.to(u);
         let acts = ck.steps.act(u);
         let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(tos.len());
@@ -1231,12 +1250,13 @@ pub fn check_inductive(
     let id_to_idx: HashMap<u32, usize> = graph.states.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
 
     // Create a lightweight Checker (no BFS) only when we need to evaluate `Next` on unexpanded states.
-    let need_next_eval = !graph.meta.complete || model.view.is_some() || model.symmetry.is_some();
+    let need_next_eval =
+        !graph.meta.complete || graph.states.iter().any(|s| !s.expanded) || model.view.is_some() || model.symmetry.is_some();
     let next_checker = if need_next_eval {
         Some(Checker::new(
             model,
             CheckOptions {
-                check_deadlock: false,
+                check_deadlock: model.ev.stats.check_deadlock.get(),
                 record_graph: false,
                 lncheck: LnCheck::Off,
                 par: None,
@@ -1623,7 +1643,15 @@ fn format_text_report(
 // CLI driver (`everystate probe ...`)
 // ---------------------------------------------------------------------------------------------
 
-fn load_model(spec: &str, config: Option<&str>, host: &HostRef, library_paths: &[String]) -> R<(Model, String)> {
+fn load_model(
+    spec: &str,
+    config: Option<&str>,
+    host: &HostRef,
+    library_paths: &[String],
+    deadlock: bool,
+    workers: usize,
+    fp: usize,
+) -> R<(Model, String, bool)> {
     let spec_path = if spec.ends_with(".tla") { spec.to_string() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
@@ -1655,8 +1683,10 @@ fn load_model(spec: &str, config: Option<&str>, host: &HostRef, library_paths: &
     let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
     let cfg = parse_config(&text)?;
     let model = build_model(&root_name, resolve, &cfg, host.clone())?;
-    let digest = compute_semantic_digest(&model, &text, &sources.borrow());
-    Ok((model, digest))
+    let effective_deadlock = deadlock && model.check_deadlock;
+    model.ev.stats.check_deadlock.set(effective_deadlock);
+    let digest = compute_semantic_digest(&model, &text, &sources.borrow(), effective_deadlock, workers, fp);
+    Ok((model, digest, effective_deadlock))
 }
 
 fn emit_error(host: &HostRef, json: bool, msg: &str, code: i32) -> i32 {
@@ -1678,8 +1708,14 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut inds: Vec<String> = Vec::new();
     let mut want_stats = false;
     let mut ignore_digest = false;
+    let mut deadlock = true;
+    let mut workers: usize = 1;
+    let mut fp: usize = 0;
     let mut json = false;
     let mut positionals: Vec<String> = Vec::new();
+    crate::eval::CDOT.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::eval::WORKERS.store(1, std::sync::atomic::Ordering::Relaxed);
+    crate::community::FP_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
 
     let mut i = 0;
     while i < argv.len() {
@@ -1733,6 +1769,22 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 }
             }
             "-stats" | "--stats" => want_stats = true,
+            "-deadlock" | "--deadlock" => deadlock = false,
+            "-cdot" | "--cdot" => crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed),
+            "-workers" | "--workers" => {
+                i += 1;
+                match argv.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) {
+                    Some(n) => workers = n,
+                    None => return emit_error(&host, json, "expect positive integer for -workers option", 1),
+                }
+            }
+            "-fp" | "--fp" => {
+                i += 1;
+                match argv.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n <= 130) {
+                    Some(n) => fp = n,
+                    None => return emit_error(&host, json, "expect integer 0..130 for -fp option", 1),
+                }
+            }
             "--force" | "-force" | "--ignore-digest" | "-ignore-digest" => ignore_digest = true,
             "-json" | "--json" => json = true,
             _ if a.starts_with('-') => {
@@ -1769,17 +1821,22 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let want_stats = if !built_mode && !has_queries { true } else { want_stats };
     let need_spec = built_mode || !invs.is_empty() || !inds.is_empty() || spec_opt.is_some();
 
+    crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
+    crate::community::FP_INDEX.store(fp, std::sync::atomic::Ordering::Relaxed);
+
     let mut model_opt: Option<Model> = None;
     let mut expected_digest: Option<String> = None;
+    let mut effective_deadlock = deadlock;
     if need_spec {
         let spec = match &spec_opt {
             Some(s) => s,
             None => return emit_error(&host, json, "SPEC[.tla] is required for --build, -inv, and -inductive", 1),
         };
-        match load_model(spec, config.as_deref(), &host, library_paths) {
-            Ok((m, digest)) => {
+        match load_model(spec, config.as_deref(), &host, library_paths, deadlock, workers, fp) {
+            Ok((m, digest, eff_deadlock)) => {
                 model_opt = Some(m);
                 expected_digest = Some(digest);
+                effective_deadlock = eff_deadlock;
             }
             Err(e) => {
                 if json {
@@ -1801,7 +1858,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         let mut ck = Checker::new(
             model,
             CheckOptions {
-                check_deadlock: false,
+                check_deadlock: effective_deadlock,
                 record_graph: true,
                 lncheck: LnCheck::Off,
                 par: None,
@@ -1812,6 +1869,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         );
         ck.set_limits(max_states, max_depth);
         ck.skip_invariants();
+        ck.collect_violations();
         ck.keep_real_steps();
         let mut ev = NoEvents;
         let check_res = ck.run(&mut ev);

@@ -1006,8 +1006,17 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         return if json { code } else { finish(code) };
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
+    let effective_deadlock = deadlock && model.check_deadlock;
+    let fp_index = crate::community::FP_INDEX.load(std::sync::atomic::Ordering::Relaxed);
     let graph_digest = if save_graph.is_some() {
-        Some(crate::probe::compute_semantic_digest(&model, &cfg_text.borrow(), &sources.borrow()))
+        Some(crate::probe::compute_semantic_digest(
+            &model,
+            &cfg_text.borrow(),
+            &sources.borrow(),
+            effective_deadlock,
+            workers,
+            fp_index,
+        ))
     } else {
         None
     };

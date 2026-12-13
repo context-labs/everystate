@@ -739,11 +739,11 @@ fn compute_pivot(
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut bad_states_count = 0usize;
 
-    let bad_action_edges: HashSet<(u32, i64, usize)> = if status == "action-property" {
-        col.bad_actions.iter().map(|(u, v, a, _)| (*u, *v, *a)).collect()
-    } else {
-        HashSet::new()
-    };
+    let bad_action_edges: HashSet<(u32, i64, usize)> = col
+        .bad_actions
+        .iter()
+        .map(|(u, v, a, _)| (*u, *v, *a))
+        .collect();
 
     let mut bad = vec![false; n];
     for &sid in &col.bad_inv_set {
@@ -768,58 +768,38 @@ fn compute_pivot(
     }
 
     let mut seen_stamp: Vec<u32> = vec![0; n];
-    if status == "action-property" {
-        for u in 0..expanded {
-            if bad[u] {
-                continue;
-            }
-            let to = ck.steps.to(u);
-            let act = ck.steps.act(u);
-            if to.is_empty() {
-                continue;
-            }
-            let stamp = (u + 1) as u32;
-            let mut safe_count = 0u32;
-            for j in 0..to.len() {
-                let v = to[j];
-                let vi = v as usize;
-                let ai = act[j] as usize;
-                if !bad_action_edges.contains(&(u as u32, v as i64, ai)) && vi < n && seen_stamp[vi] != stamp {
-                    seen_stamp[vi] = stamp;
-                    rev[vi].push(u as u32);
-                    safe_count += 1;
-                }
-            }
-            if safe_count == 0 {
-                doomed[u] = true;
-                bad_states_count += 1;
-                queue.push_back(u);
-            } else {
-                rem[u] = safe_count;
+    // Only expanded non-bad states have complete outgoing edges in `ck.steps`.
+    // Unexpanded frontier states stay `doomed = false` (sound conservative approximation).
+    // Transitions violating any action property are excluded from safe exits regardless of
+    // which violation kind fired first, so states whose only continuations violate action
+    // properties are marked doomed too.
+    for u in 0..expanded {
+        if bad[u] {
+            continue;
+        }
+        let to = ck.steps.to(u);
+        let act = ck.steps.act(u);
+        if to.is_empty() {
+            continue;
+        }
+        let stamp = (u + 1) as u32;
+        let mut safe_count = 0u32;
+        for j in 0..to.len() {
+            let v = to[j];
+            let vi = v as usize;
+            let ai = act[j] as usize;
+            if !bad_action_edges.contains(&(u as u32, v as i64, ai)) && vi < n && seen_stamp[vi] != stamp {
+                seen_stamp[vi] = stamp;
+                rev[vi].push(u as u32);
+                safe_count += 1;
             }
         }
-    } else {
-        // Only expanded non-bad states have complete outgoing edges in `ck.steps`.
-        // Unexpanded frontier states stay `doomed = false` (sound conservative approximation).
-        for u in 0..expanded {
-            if bad[u] {
-                continue;
-            }
-            let to = ck.steps.to(u);
-            if to.is_empty() {
-                continue;
-            }
-            let stamp = (u + 1) as u32;
-            let mut deg = 0u32;
-            for &v in to {
-                let vi = v as usize;
-                if vi < n && seen_stamp[vi] != stamp {
-                    seen_stamp[vi] = stamp;
-                    rev[vi].push(u as u32);
-                    deg += 1;
-                }
-            }
-            rem[u] = deg;
+        if safe_count == 0 {
+            doomed[u] = true;
+            bad_states_count += 1;
+            queue.push_back(u);
+        } else {
+            rem[u] = safe_count;
         }
     }
 
@@ -915,7 +895,7 @@ fn compute_pivot(
             for offset in 0..to.len() {
                 let t = to[offset] as usize;
                 let ai = act[offset] as usize;
-                if status == "action-property" && bad_action_edges.contains(&(u as u32, t as i64, ai)) {
+                if bad_action_edges.contains(&(u as u32, t as i64, ai)) {
                     continue;
                 }
                 if doomed[t] {
@@ -1095,6 +1075,26 @@ fn same_violation(orig_status: &str, orig_name: Option<&str>, child_status: &str
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_shrink_child_exit(
+    orig_status: &str,
+    orig_name: Option<&str>,
+    code: i32,
+    c_status: &str,
+    c_name: Option<&str>,
+) -> (bool, bool) {
+    let expected_repro_exit = exit_code(orig_status);
+    let matched_violation = same_violation(orig_status, orig_name, c_status, c_name);
+    let repro = matched_violation && code == expected_repro_exit;
+    let valid_child_exit = if matched_violation {
+        code == expected_repro_exit
+    } else if c_status == "ok" {
+        code == 0
+    } else {
+        code == exit_code(c_status) || matches!(code, 10 | 11 | 12 | 13 | 75 | 76)
+    };
+    (repro, valid_child_exit)
+}
+
 fn run_shrink(
     cfg: &Config,
     spec_path: &str,
@@ -1223,13 +1223,12 @@ fn run_shrink(
                             Some(Json::Arr(a)) => Some(a.len()),
                             _ => None,
                         };
-                        let expected_exit = matches!(code, 0 | 10 | 11 | 12 | 13 | 75 | 150 | 151);
-                        let repro = expected_exit && same_violation(orig_status, orig_name, &c_status, c_name);
-                        let attempt_err = if !expected_exit {
-                            Some(
-                                err_detail
-                                    .unwrap_or_else(|| format!("unexpected child exit status {}", code)),
-                            )
+                        let (repro, valid_child_exit) =
+                            validate_shrink_child_exit(orig_status, orig_name, code, &c_status, c_name);
+                        let attempt_err = if !valid_child_exit {
+                            Some(err_detail.unwrap_or_else(|| {
+                                format!("unexpected child exit status {} for reported status {}", code, c_status)
+                            }))
                         } else {
                             err_detail
                         };
@@ -2002,5 +2001,25 @@ mod tests {
             }
             other => panic!("unexpected diff kind: {:?}", other),
         }
+    }
+
+    #[test]
+    fn shrink_child_exit_validation_requires_matching_violation_exit_code() {
+        // Exact match passes
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 12, "invariant", Some("Inv")), (true, true));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 11, "deadlock", None), (true, true));
+        assert_eq!(
+            validate_shrink_child_exit("action-property", Some("AP"), 13, "action-property", Some("AP")),
+            (true, true)
+        );
+        assert_eq!(validate_shrink_child_exit("liveness", Some("L"), 13, "liveness", Some("L")), (true, true));
+        // Write/config error (151) or mismatched violation exit code must NOT count as reproduction
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 151, "invariant", Some("Inv")), (false, false));
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 11, "invariant", Some("Inv")), (false, false));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 12, "deadlock", None), (false, false));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 151, "deadlock", None), (false, false));
+        // Clean ok run with exit 0 is valid non-reproduction; ok with exit 151 is invalid
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 0, "ok", None), (false, true));
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 151, "ok", None), (false, false));
     }
 }

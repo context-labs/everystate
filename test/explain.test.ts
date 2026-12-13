@@ -466,3 +466,57 @@ Inv4 == y < 1
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('explain: backward attractor excludes action-property violating continuations on invariant violation', () => {
+  const dir = mkTmp('pivot-ap');
+  try {
+    const vSpec = path.resolve(here, 'coverage/V.tla');
+    const cfgPath = path.join(dir, 'V.inv4.ap.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT NextS\nINVARIANT Inv4\nPROPERTY APseen\n');
+
+    const r = cli(['explain', '-json', '-config', cfgPath, vSpec], dir);
+    assert.equal(r.code, 12, r.out + r.err);
+    const j = JSON.parse(r.out);
+    assert.equal(j.status, 'invariant');
+    assert.equal(j.name, 'Inv4');
+    // From (2,0), every continuation either enters (3,1) -> Inv4 violation, (4,0) -> deadlock,
+    // or (3,0) -> (4,0) deadlock / (5,0) -> (2,0) violating APseen. Thus Init is already doomed.
+    assert.equal(j.pivotStep, 0, `expected pivotStep 0, got: ${JSON.stringify(j.pivot)}`);
+    assert.deepEqual(j.pivot.safeAlternatives, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('explain -shrink: records exact matching child exit codes for invariant (12) and deadlock (11)', () => {
+  const dir = mkTmp('shrink-exit');
+  try {
+    writeSpec(
+      dir,
+      'DeadShrink',
+      `---- MODULE DeadShrink ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == x < N /\\ x' = x + 1
+====
+`,
+      'INIT Init\nNEXT Next\nCONSTANT N = 4\n',
+    );
+    const r = cli(['explain', '-shrink', '-json', 'DeadShrink.tla'], dir);
+    assert.equal(r.code, 11, r.out + r.err);
+    const j = JSON.parse(r.out);
+    assert.equal(j.status, 'deadlock');
+    assert.equal(j.shrunk, true);
+    assert.equal(j.shrunkConstants.N, '1');
+    const reproAttempts = j.shrinkAttempts.filter((a: any) => a.reproduced);
+    assert.ok(reproAttempts.length >= 1);
+    for (const a of reproAttempts) {
+      assert.equal(a.exitCode, 11);
+      assert.equal(a.status, 'deadlock');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
