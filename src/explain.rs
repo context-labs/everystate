@@ -739,81 +739,67 @@ fn compute_pivot(
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut bad_states_count = 0usize;
 
-    let bad_action_edges: HashSet<(u32, i64, usize)> = if status == "action-property" {
-        col.bad_actions.iter().map(|(u, v, a, _)| (*u, *v, *a)).collect()
-    } else {
-        HashSet::new()
-    };
+    let bad_action_edges: HashSet<(u32, i64, usize)> = col
+        .bad_actions
+        .iter()
+        .map(|(u, v, a, _)| (*u, *v, *a))
+        .collect();
 
-    if status == "action-property" {
-        for u in 0..expanded {
-            let to = ck.steps.to(u);
-            let act = ck.steps.act(u);
-            if to.is_empty() {
-                continue;
-            }
-            let mut safe_targets: Vec<u32> = vec![];
-            for j in 0..to.len() {
-                let v = to[j];
-                let ai = act[j] as usize;
-                if !bad_action_edges.contains(&(u as u32, v as i64, ai)) && !safe_targets.contains(&v) {
-                    safe_targets.push(v);
-                }
-            }
-            if safe_targets.is_empty() {
-                doomed[u] = true;
+    let mut bad = vec![false; n];
+    for &sid in &col.bad_inv_set {
+        if (sid as usize) < n && !bad[sid as usize] {
+            bad[sid as usize] = true;
+            bad_states_count += 1;
+        }
+    }
+    if status == "deadlock" || ck.opts.check_deadlock {
+        for &sid in &col.deadlocks {
+            if (sid as usize) < n && !bad[sid as usize] {
+                bad[sid as usize] = true;
                 bad_states_count += 1;
-                queue.push_back(u);
-            } else {
-                rem[u] = safe_targets.len() as u32;
-                for v in safe_targets {
-                    rev[v as usize].push(u as u32);
-                }
             }
         }
-    } else {
-        let mut bad = vec![false; n];
-        if status == "deadlock" {
-            for &sid in &col.deadlocks {
-                if (sid as usize) < n && !bad[sid as usize] {
-                    bad[sid as usize] = true;
-                    bad_states_count += 1;
-                }
+    }
+    for u in 0..n {
+        if bad[u] {
+            doomed[u] = true;
+            queue.push_back(u);
+        }
+    }
+
+    let mut seen_stamp: Vec<u32> = vec![0; n];
+    // Only expanded non-bad states have complete outgoing edges in `ck.steps`.
+    // Unexpanded frontier states stay `doomed = false` (sound conservative approximation).
+    // Transitions violating any action property are excluded from safe exits regardless of
+    // which violation kind fired first, so states whose only continuations violate action
+    // properties are marked doomed too.
+    for u in 0..expanded {
+        if bad[u] {
+            continue;
+        }
+        let to = ck.steps.to(u);
+        let act = ck.steps.act(u);
+        if to.is_empty() {
+            continue;
+        }
+        let stamp = (u + 1) as u32;
+        let mut safe_count = 0u32;
+        for j in 0..to.len() {
+            let v = to[j];
+            let vi = v as usize;
+            let ai = act[j] as usize;
+            if !bad_action_edges.contains(&(u as u32, v as i64, ai)) && vi < n && seen_stamp[vi] != stamp {
+                seen_stamp[vi] = stamp;
+                rev[vi].push(u as u32);
+                safe_count += 1;
             }
+        }
+        if safe_count == 0 {
+            doomed[u] = true;
+            bad_states_count += 1;
+            queue.push_back(u);
         } else {
-            for &sid in &col.bad_inv_set {
-                if (sid as usize) < n && !bad[sid as usize] {
-                    bad[sid as usize] = true;
-                    bad_states_count += 1;
-                }
-            }
-        }
-        for u in 0..n {
-            if bad[u] {
-                doomed[u] = true;
-                queue.push_back(u);
-            }
-        }
-        // Only expanded non-bad states have complete outgoing edges in `ck.steps`.
-        // Unexpanded frontier states stay `doomed = false` (sound conservative approximation).
-        for u in 0..expanded {
-            if bad[u] {
-                continue;
-            }
-            let to = ck.steps.to(u);
-            if to.is_empty() {
-                continue;
-            }
-            let mut targets: Vec<u32> = Vec::with_capacity(to.len());
-            for &v in to {
-                if !targets.contains(&v) {
-                    targets.push(v);
-                }
-            }
-            rem[u] = targets.len() as u32;
-            for v in targets {
-                rev[v as usize].push(u as u32);
-            }
+            rem[u] = safe_count;
         }
     }
 
@@ -909,7 +895,7 @@ fn compute_pivot(
             for offset in 0..to.len() {
                 let t = to[offset] as usize;
                 let ai = act[offset] as usize;
-                if status == "action-property" && bad_action_edges.contains(&(u as u32, t as i64, ai)) {
+                if bad_action_edges.contains(&(u as u32, t as i64, ai)) {
                     continue;
                 }
                 if doomed[t] {
@@ -973,7 +959,9 @@ struct ShrinkAttempt {
     value: String,
     reproduced: bool,
     status: String,
+    exit_code: i32,
     trace_len: Option<usize>,
+    error: Option<String>,
 }
 
 struct ShrinkReport {
@@ -1087,6 +1075,26 @@ fn same_violation(orig_status: &str, orig_name: Option<&str>, child_status: &str
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_shrink_child_exit(
+    orig_status: &str,
+    orig_name: Option<&str>,
+    code: i32,
+    c_status: &str,
+    c_name: Option<&str>,
+) -> (bool, bool) {
+    let expected_repro_exit = exit_code(orig_status);
+    let matched_violation = same_violation(orig_status, orig_name, c_status, c_name);
+    let repro = matched_violation && code == expected_repro_exit;
+    let valid_child_exit = if matched_violation {
+        code == expected_repro_exit
+    } else if c_status == "ok" {
+        code == 0
+    } else {
+        code == exit_code(c_status) || matches!(code, 10 | 11 | 12 | 13 | 75 | 76)
+    };
+    (repro, valid_child_exit)
+}
+
 fn run_shrink(
     cfg: &Config,
     spec_path: &str,
@@ -1144,6 +1152,17 @@ fn run_shrink(
         };
     }
 
+    static SHRINK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid: u32 = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::process::id()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    };
     let stamp = host.now_ms() as u64;
     let mut attempt_idx = 0usize;
     let mut attempts: Vec<ShrinkAttempt> = vec![];
@@ -1153,10 +1172,14 @@ fn run_shrink(
 
     let mut test_candidate = |cname: &str, cand_val: Value, cur_map: &HashMap<String, Value>| -> Result<(bool, Option<Json>), String> {
         attempt_idx += 1;
+        let seq = SHRINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut trial = cur_map.clone();
         trial.insert(cname.to_string(), cand_val.clone());
         let cfg_text = render_cfg(cfg, &trial);
-        let tmp_cfg = path_join(dir, &format!(".everystate-shrink-{}-{}.cfg", stamp, attempt_idx));
+        let tmp_cfg = path_join(
+            dir,
+            &format!(".everystate-shrink-{}-{}-{}-{}.cfg", pid, stamp, seq, attempt_idx),
+        );
         if let Err(e) = host.write_file(&tmp_cfg, cfg_text.as_bytes()) {
             return Err(format!("failed to write temporary config: {}", e));
         }
@@ -1185,7 +1208,11 @@ fn run_shrink(
         let _ = host.remove_file(&tmp_cfg);
 
         match res {
-            Ok((_code, stdout, _stderr)) => {
+            Ok((code, stdout, stderr)) => {
+                let err_detail = {
+                    let s = stderr.trim();
+                    if !s.is_empty() { Some(s.to_string()) } else { None }
+                };
                 let parsed = parse_json(stdout.trim());
                 match parsed {
                     Ok(j) => {
@@ -1196,25 +1223,53 @@ fn run_shrink(
                             Some(Json::Arr(a)) => Some(a.len()),
                             _ => None,
                         };
-                        let repro = same_violation(orig_status, orig_name, &c_status, c_name);
+                        let (repro, valid_child_exit) =
+                            validate_shrink_child_exit(orig_status, orig_name, code, &c_status, c_name);
+                        let attempt_err = if !valid_child_exit {
+                            Some(err_detail.unwrap_or_else(|| {
+                                format!("unexpected child exit status {} for reported status {}", code, c_status)
+                            }))
+                        } else {
+                            err_detail
+                        };
                         attempts.push(ShrinkAttempt {
                             constant: cname.to_string(),
                             value: fmt(&cand_val),
                             reproduced: repro,
                             status: c_status,
+                            exit_code: code,
                             trace_len: tlen,
+                            error: attempt_err,
                         });
                         Ok((repro, if repro { c_trace } else { None }))
                     }
                     Err(_) => {
+                        let detail = err_detail.unwrap_or_else(|| {
+                            let s = stdout.trim();
+                            if s.is_empty() {
+                                format!("empty stdout (exit {})", code)
+                            } else {
+                                s.chars().take(200).collect()
+                            }
+                        });
                         attempts.push(ShrinkAttempt {
                             constant: cname.to_string(),
                             value: fmt(&cand_val),
                             reproduced: false,
-                            status: "parse-error".into(),
+                            status: if code != 0 {
+                                format!("child-error(exit={})", code)
+                            } else {
+                                "parse-error".into()
+                            },
+                            exit_code: code,
                             trace_len: None,
+                            error: Some(detail.clone()),
                         });
-                        Ok((false, None))
+                        if code != 0 {
+                            Err(format!("shrink subprocess failed (exit {}): {}", code, detail))
+                        } else {
+                            Ok((false, None))
+                        }
                     }
                 }
             }
@@ -1607,13 +1662,18 @@ pub fn run_explain(
             sr.attempts
                 .iter()
                 .map(|a| {
-                    Json::Obj(vec![
+                    let mut fields = vec![
                         ("constant".into(), Json::Str(a.constant.clone())),
                         ("value".into(), Json::Str(a.value.clone())),
                         ("reproduced".into(), Json::Bool(a.reproduced)),
                         ("status".into(), Json::Str(a.status.clone())),
+                        ("exitCode".into(), Json::Int(a.exit_code as i64)),
                         ("traceLen".into(), a.trace_len.map_or(Json::Null, |n| Json::Int(n as i64))),
-                    ])
+                    ];
+                    if let Some(err) = &a.error {
+                        fields.push(("error".into(), Json::Str(err.clone())));
+                    }
+                    Json::Obj(fields)
                 })
                 .collect(),
         );
@@ -1941,5 +2001,25 @@ mod tests {
             }
             other => panic!("unexpected diff kind: {:?}", other),
         }
+    }
+
+    #[test]
+    fn shrink_child_exit_validation_requires_matching_violation_exit_code() {
+        // Exact match passes
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 12, "invariant", Some("Inv")), (true, true));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 11, "deadlock", None), (true, true));
+        assert_eq!(
+            validate_shrink_child_exit("action-property", Some("AP"), 13, "action-property", Some("AP")),
+            (true, true)
+        );
+        assert_eq!(validate_shrink_child_exit("liveness", Some("L"), 13, "liveness", Some("L")), (true, true));
+        // Write/config error (151) or mismatched violation exit code must NOT count as reproduction
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 151, "invariant", Some("Inv")), (false, false));
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 11, "invariant", Some("Inv")), (false, false));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 12, "deadlock", None), (false, false));
+        assert_eq!(validate_shrink_child_exit("deadlock", None, 151, "deadlock", None), (false, false));
+        // Clean ok run with exit 0 is valid non-reproduction; ok with exit 151 is invalid
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 0, "ok", None), (false, true));
+        assert_eq!(validate_shrink_child_exit("invariant", Some("Inv"), 151, "ok", None), (false, false));
     }
 }

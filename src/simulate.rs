@@ -1027,10 +1027,17 @@ pub(crate) fn run_cli(
     model.ev.probe_active.set(false);
     let res = &out.result;
     let analysis = analyze.map(|cfg| crate::analyze::build_report(model, res, None, probe_table.as_deref(), cfg, true));
+    let mut write_error: Option<String> = None;
     if let (Some(cfg), Some(report)) = (analyze, &analysis) {
         if let Some(path) = &cfg.out_file {
             rep.host.make_parent(path);
-            let _ = rep.host.write_file(path, format!("{}\n", report.to_json().text()).as_bytes());
+            if let Err(e) = rep.host.write_file(path, format!("{}\n", report.to_json().text()).as_bytes()) {
+                let msg = format!("Failed to write the analysis report: {}", e);
+                if !json {
+                    rep.msg(1000, 1, &msg);
+                }
+                write_error = Some(msg);
+            }
         }
     }
     let mut code = crate::cli::exit_of(res);
@@ -1041,12 +1048,19 @@ pub(crate) fn run_cli(
             }
         }
     }
+    if code == 0 && write_error.is_some() {
+        code = 151;
+    }
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
         out.postconditions(model);
         let mut o = sim_json(model, &out, &opts, false);
         if let Some(report) = &analysis {
             o.insert_str(o.len() - 1, &format!(",\"analysis\":{}", report.to_json().text()));
+        }
+        if let Some(err_msg) = &write_error {
+            let err_field = format!(",\"writeError\":{}", crate::conform::Json::Str(err_msg.clone()).text());
+            o.insert_str(o.len() - 1, &err_field);
         }
         rep.host.print(&format!("{}\n", o));
         return code;

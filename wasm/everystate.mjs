@@ -229,8 +229,14 @@ export class Stepper {
     return resp.result;
   }
 
-  init(index) {
-    return this._call('init', index === undefined ? {} : { index });
+  init(indexOrOpts) {
+    const params =
+      indexOrOpts === undefined
+        ? {}
+        : typeof indexOrOpts === 'number'
+          ? { index: indexOrOpts }
+          : indexOrOpts;
+    return this._call('init', params);
   }
 
   enabled() {

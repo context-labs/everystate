@@ -452,3 +452,221 @@ test('probe reports clean errors for missing DB, bad expressions, and action-lev
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('probe verifies semantic digest and rejects stale graphs unless --force or --ignore-digest is passed', { skip }, () => {
+  const dir = mkTmp('digest');
+  try {
+    fs.writeFileSync(path.join(dir, 'Counter.tla'), COUNTER_SPEC);
+    fs.writeFileSync(path.join(dir, 'Counter.cfg'), COUNTER_CFG);
+    const db = path.join(dir, 'counter.db');
+    const savedDb = path.join(dir, 'saved.db');
+
+    assert.equal(cli(['probe', '--build', db, 'Counter.tla'], dir).code, 0);
+    assert.equal(cli(['-save-graph', savedDb, 'Counter.tla'], dir).code, 0);
+
+    // Matching spec works cleanly on both probe --build and -save-graph databases.
+    assert.equal(cli(['probe', '-inv', 'x = y', '-json', db, 'Counter.tla'], dir).code, 0);
+    assert.equal(cli(['probe', '-inv', 'x = y', '-json', savedDb, 'Counter.tla'], dir).code, 0);
+
+    // Modify Counter.tla (keep same variable set so only semantic digest catches staleness).
+    fs.writeFileSync(path.join(dir, 'Counter.tla'), COUNTER_SPEC.replace('x < 4', 'x < 5'));
+
+    // Stale graph must be rejected cleanly with exit 151.
+    const rStaleInv = cli(['probe', '-inv', 'x = y', '-json', db, 'Counter.tla'], dir);
+    assert.equal(rStaleInv.code, 151, rStaleInv.out + rStaleInv.err);
+    assert.match(rStaleInv.out, /digest|stale|mismatch/i);
+
+    const rStaleStats = cli(['probe', '-stats', '-json', db, 'Counter.tla'], dir);
+    assert.equal(rStaleStats.code, 151, rStaleStats.out + rStaleStats.err);
+    assert.match(rStaleStats.out, /digest|stale|mismatch/i);
+
+    // Explicit --ignore-digest and --force bypass the digest check.
+    assert.equal(cli(['probe', '--ignore-digest', '-inv', 'x = y', '-json', db, 'Counter.tla'], dir).code, 0);
+    assert.equal(cli(['probe', '--force', '-inv', 'x = y', '-json', db, 'Counter.tla'], dir).code, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probe --build and -save-graph refuse to overwrite non-everystate SQLite databases', { skip }, () => {
+  if (!DatabaseSync) return;
+  const dir = mkTmp('ownership');
+  try {
+    fs.writeFileSync(path.join(dir, 'Counter.tla'), COUNTER_SPEC);
+    fs.writeFileSync(path.join(dir, 'Counter.cfg'), COUNTER_CFG);
+    const foreignDb = path.join(dir, 'foreign.db');
+
+    const db = new DatabaseSync(foreignDb);
+    db.exec('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES (1, \'alice\');');
+    db.close();
+
+    // probe --build must refuse to clobber foreign.db
+    const rBuild = cli(['probe', '--build', foreignDb, '-json', 'Counter.tla'], dir);
+    assert.equal(rBuild.code, 151, rBuild.out + rBuild.err);
+    assert.match(rBuild.out, /refusing|everystate/i);
+
+    // everystate -save-graph must also refuse and exit non-zero
+    const rSave = cli(['-save-graph', foreignDb, '-json', 'Counter.tla'], dir);
+    assert.notEqual(rSave.code, 0, rSave.out + rSave.err);
+
+    // Verify foreign.db contents remain untouched
+    const check = new DatabaseSync(foreignDb, { readOnly: true });
+    const rows = check.prepare('SELECT id, name FROM users').all() as Array<{ id: number; name: string }>;
+    assert.deepEqual(rows.map(r => ({ id: r.id, name: r.name })), [{ id: 1, name: 'alice' }]);
+    check.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probe -stats distinguishes unexpanded frontier states from true terminal states and clarifies -inductive help', { skip }, () => {
+  const dir = mkTmp('frontier');
+  try {
+    fs.writeFileSync(path.join(dir, 'Counter.tla'), COUNTER_SPEC);
+    fs.writeFileSync(path.join(dir, 'Counter.cfg'), COUNTER_CFG);
+    const partialDb = path.join(dir, 'partial.db');
+    const fullDb = path.join(dir, 'full.db');
+
+    assert.equal(cli(['probe', '--build', partialDb, '-max-depth', '3', 'Counter.tla'], dir).code, 0);
+    assert.equal(cli(['probe', '--build', fullDb, 'Counter.tla'], dir).code, 0);
+
+    // On partial graph (x = 0, 1, 2): x = 2 is an unexpanded frontier state, NOT terminal!
+    const rPartial = cli(['probe', '-stats', '-json', partialDb], dir);
+    assert.equal(rPartial.code, 0, rPartial.out + rPartial.err);
+    const stPartial = JSON.parse(rPartial.out).stats;
+    assert.equal(stPartial.stateCount, 3);
+    assert.equal(stPartial.terminalStateCount, 0);
+    assert.equal(stPartial.frontierStateCount, 1);
+    assert.equal(stPartial.expandedStateCount, 2);
+
+    // On full graph (x = 0..4): x = 4 was expanded and has 0 successors -> terminalStateCount = 1, frontier = 0.
+    const rFull = cli(['probe', '-stats', '-json', fullDb], dir);
+    assert.equal(rFull.code, 0, rFull.out + rFull.err);
+    const stFull = JSON.parse(rFull.out).stats;
+    assert.equal(stFull.terminalStateCount, 1);
+    assert.equal(stFull.frontierStateCount, 0);
+    assert.equal(stFull.expandedStateCount, 5);
+
+    // Help text clarifies inductiveOnGraph vs universal inductiveness.
+    const rHelp = cli(['probe', '-help'], dir);
+    assert.equal(rHelp.code, 0);
+    assert.match(rHelp.out, /inductiveOnGraph/i);
+    assert.match(rHelp.out, /reachable/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI propagates non-zero exit codes when -save-graph or -analyze-out fails to write', { skip }, () => {
+  const dir = mkTmp('persist-err');
+  try {
+    fs.writeFileSync(path.join(dir, 'Counter.tla'), COUNTER_SPEC);
+    fs.writeFileSync(path.join(dir, 'Counter.cfg'), COUNTER_CFG);
+    const unwritableDir = path.join(dir, 'is-a-directory');
+    fs.mkdirSync(unwritableDir);
+
+    // -save-graph targeting a directory fails both in text and -json modes with non-zero exit.
+    const rSaveText = cli(['-save-graph', unwritableDir, 'Counter.tla'], dir);
+    assert.notEqual(rSaveText.code, 0, `expected non-zero exit for unwritable -save-graph:\n${rSaveText.out}`);
+
+    const rSaveJson = cli(['-save-graph', unwritableDir, '-json', 'Counter.tla'], dir);
+    assert.notEqual(rSaveJson.code, 0, `expected non-zero exit for unwritable -save-graph -json:\n${rSaveJson.out}`);
+    assert.doesNotThrow(() => JSON.parse(rSaveJson.out), `stdout must stay valid JSON:\n${rSaveJson.out}`);
+
+    // -analyze-out targeting a directory fails both in text and -json modes with non-zero exit.
+    const rAnaText = cli(['-analyze', '-analyze-out', unwritableDir, 'Counter.tla'], dir);
+    assert.notEqual(rAnaText.code, 0, `expected non-zero exit for unwritable -analyze-out:\n${rAnaText.out}`);
+
+    const rAnaJson = cli(['-analyze', '-analyze-out', unwritableDir, '-json', 'Counter.tla'], dir);
+    assert.notEqual(rAnaJson.code, 0, `expected non-zero exit for unwritable -analyze-out -json:\n${rAnaJson.out}`);
+    assert.doesNotThrow(() => JSON.parse(rAnaJson.out), `stdout must stay valid JSON:\n${rAnaJson.out}`);
+
+    // Simulation and generate modes also propagate -analyze-out write failures to exit 151.
+    for (const modeFlag of ['-simulate', '-generate']) {
+      const rSimText = cli(['-deadlock', modeFlag, 'num=1', '-analyze', '-analyze-out', unwritableDir, 'Counter.tla'], dir);
+      assert.equal(rSimText.code, 151, `expected exit 151 for ${modeFlag} unwritable -analyze-out:\n${rSimText.out}`);
+
+      const rSimJson = cli(['-deadlock', modeFlag, 'num=1', '-analyze', '-analyze-out', unwritableDir, '-json', 'Counter.tla'], dir);
+      assert.equal(rSimJson.code, 151, `expected exit 151 for ${modeFlag} -json unwritable -analyze-out:\n${rSimJson.out}`);
+      const parsed = JSON.parse(rSimJson.out);
+      assert.match(parsed.writeError, /Failed to write/i);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probe semantic digest includes runtime config (deadlock, workers, fp)', { skip }, () => {
+  const dir = mkTmp('digest-runtime');
+  try {
+    const spec = `---- MODULE CfgCheck ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\\ x' = x + 1
+====
+`;
+    const cfg = 'INIT Init\nNEXT Next\n';
+    fs.writeFileSync(path.join(dir, 'CfgCheck.tla'), spec);
+    fs.writeFileSync(path.join(dir, 'CfgCheck.cfg'), cfg);
+
+    // Save graph with -deadlock enabled (check_deadlock = false)
+    const dbDead = path.join(dir, 'dead.db');
+    assert.equal(cli(['-deadlock', '-save-graph', dbDead, 'CfgCheck.tla'], dir).code, 0);
+
+    // Default probe has check_deadlock = true -> digest mismatch (exit 151)
+    const rMismatchDead = cli(['probe', '-inv', 'x <= 2', '-json', dbDead, 'CfgCheck.tla'], dir);
+    assert.equal(rMismatchDead.code, 151, rMismatchDead.out + rMismatchDead.err);
+    assert.match(rMismatchDead.out, /digest|mismatch/i);
+
+    // Passing matching -deadlock flag passes digest verification
+    assert.equal(cli(['probe', '-deadlock', '-inv', 'x <= 2', '-json', dbDead, 'CfgCheck.tla'], dir).code, 0);
+
+    // Save graph with -fp 7 -> default probe (fp 0) rejects, matching -fp 7 passes
+    const dbFp = path.join(dir, 'fp.db');
+    assert.equal(cli(['-deadlock', '-fp', '7', '-save-graph', dbFp, 'CfgCheck.tla'], dir).code, 0);
+    assert.equal(cli(['probe', '-deadlock', '-inv', 'x <= 2', '-json', dbFp, 'CfgCheck.tla'], dir).code, 151);
+    assert.equal(cli(['probe', '-deadlock', '-fp', '7', '-inv', 'x <= 2', '-json', dbFp, 'CfgCheck.tla'], dir).code, 0);
+
+    // Save graph with -workers 2 -> default probe (workers 1) rejects, matching -workers 2 passes
+    const dbW = path.join(dir, 'workers.db');
+    assert.equal(cli(['-deadlock', '-workers', '2', '-save-graph', dbW, 'CfgCheck.tla'], dir).code, 0);
+    assert.equal(cli(['probe', '-deadlock', '-inv', 'x <= 2', '-json', dbW, 'CfgCheck.tla'], dir).code, 151);
+    assert.equal(cli(['probe', '-deadlock', '-workers', '2', '-inv', 'x <= 2', '-json', dbW, 'CfgCheck.tla'], dir).code, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probe marks interrupted state as unexpanded when -save-graph stops early on violation', { skip }, () => {
+  const dir = mkTmp('interrupted');
+  try {
+    const vSpec = path.resolve(here, 'coverage/V.tla');
+    const vCfg = path.resolve(here, 'coverage/V.inv4.cfg');
+    const partialDb = path.join(dir, 'partial.db');
+
+    // Stops early on Inv4 violation while expanding (x=3, y=1) -> (x=4, y=1), before (x=3, y=1) -> (x=5, y=1).
+    const rSave = cli(['-save-graph', partialDb, '-config', vCfg, vSpec], dir);
+    assert.equal(rSave.code, 12, rSave.out + rSave.err);
+
+    // `x < 5 \/ y = 0` holds on all saved states (including (4,1)), but fails consecution on
+    // the unexplored edge (3,1) -> (5,1). Because (3,1) was interrupted mid-expansion, it must
+    // be marked expanded=0 so `probe -inductive` re-expands it via Next and catches the CTI!
+    const rInd = cli(
+      ['probe', '-inductive', 'x < 5 \\/ y = 0', '-config', vCfg, '-json', partialDb, vSpec],
+      dir,
+    );
+    assert.equal(rInd.code, 12, rInd.out + rInd.err);
+    const j = JSON.parse(rInd.out);
+    assert.equal(j.inductive.length, 1);
+    assert.equal(j.inductive[0].inductiveOnGraph, false);
+    assert.equal(j.inductive[0].consecutionOnGraph, false);
+    assert.ok(j.inductive[0].cti, 'expected CTI from interrupted state (3,1) -> (5,1)');
+    assert.equal(j.inductive[0].cti.preState.x, 3);
+    assert.equal(j.inductive[0].cti.preState.y, 1);
+    assert.equal(j.inductive[0].cti.postState.x, 5);
+    assert.equal(j.inductive[0].cti.postState.y, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -7,22 +7,24 @@
 //!     graph summary, and dead actions
 //!   - `-inv "TLA+ expr"` (repeatable): batch candidate invariant screening with vacuity
 //!     detection and shortest BFS counterexample reconstruction from `states.parent`
-//!   - `-inductive "TLA+ expr"` (repeatable): 1-step inductiveness checking
-//!     (`Init => Inv` and `Inv /\ Next => Inv'`) with concrete CTIs `(preState, action, postState)`
+//!   - `-inductive "TLA+ expr"` (repeatable): 1-step inductiveness checking over the stored
+//!     reachable graph (`inductiveOnGraph`: `Init => Inv` and `Inv /\ Next => Inv'` on saved
+//!     and frontier states, not universal unreachable-state inductiveness) with concrete CTIs
+//!     `(preState, action, postState)`
 use crate::ast::{Res, E, K, N};
 use crate::cfg::parse_config;
 use crate::checker::{CheckOptions, Checker, LnCheck, NoEvents, NO_PARENT};
-use crate::cli::{basename, dirname, file_resolver, path_join, path_resolve, setup_error_json};
+use crate::cli::{basename, dirname, file_resolver, path_join, path_resolve, setup_error_json, VERSION};
 use crate::conform::{parse_json, to_json as conform_to_json, Json};
 use crate::eval::{Evaluator, StateData, StateRef};
 use crate::host::{timestamp, HostRef};
 use crate::intern::{err, model_value, str_id, str_of, Fail, R};
 use crate::model::{build_model, Model};
-use crate::modules::{leak, level_of};
+use crate::modules::{leak, level_of, SourceResolver};
 use crate::parser::parse_expr_str;
 use crate::value::{empty_tuple, fmt, make_fcn_from_pairs, make_record, mk_set, TupleV, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub const SCHEMA_VERSION: &str = "1";
@@ -39,12 +41,132 @@ pub const USAGE: &str = concat!(
     "  -max-depth N           cap BFS graph depth\n\n",
     "Query options:\n",
     "  -inv \"TLA+ expr\"       screen a candidate invariant across all saved states (repeatable)\n",
-    "  -inductive \"TLA+ expr\" check 1-step inductiveness (Init => Inv, Inv /\\ Next => Inv') (repeatable)\n",
+    "  -inductive \"TLA+ expr\" check 1-step inductiveness over the stored reachable graph\n",
+    "                         (inductiveOnGraph: Init => Inv and Inv /\\ Next => Inv' on saved and\n",
+    "                         frontier states; does NOT prove universal unreachable-state\n",
+    "                         inductiveness) (repeatable)\n",
     "  -stats                 compute graph summary, action counts, dead actions, and variable stats\n",
+    "  --ignore-digest        skip semantic digest verification when querying a graph with SPEC[.tla]\n",
+    "  --force                alias for --ignore-digest\n",
     "  -json                  print a single machine-readable JSON report\n\n",
     "Exit status: 0 success, 1 CLI/feature error, 12 invariant/inductive failure,\n",
     "75 evaluation error, 150 parse/semantic error, 151 config/database error.\n"
 );
+
+// ---------------------------------------------------------------------------------------------
+// Pure-Rust SHA-256 and canonical semantic digest
+// ---------------------------------------------------------------------------------------------
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out += &format!("{:08x}", word);
+    }
+    out
+}
+
+fn push_len_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Computes a canonical SHA-256 semantic digest over loaded module sources, cfg text,
+/// checker version, reduction flags, and runtime TLCGet("config") settings.
+pub fn compute_semantic_digest(
+    model: &Model,
+    cfg_text: &str,
+    sources: &[(String, String)],
+    check_deadlock: bool,
+    workers: usize,
+    fp: usize,
+) -> String {
+    let mut buf = Vec::with_capacity(1024);
+    push_len_str(&mut buf, "everystate_semantic_digest_v2");
+    push_len_str(&mut buf, VERSION);
+    push_len_str(&mut buf, &model.root_name);
+    push_len_str(&mut buf, cfg_text);
+    let flags = format!(
+        "symmetry={};view={};cdot={};constraints={};action_constraints={};deadlock={};workers={};fp={}",
+        if model.symmetry.is_some() { 1 } else { 0 },
+        if model.view.is_some() { 1 } else { 0 },
+        if crate::eval::CDOT.load(std::sync::atomic::Ordering::Relaxed) { 1 } else { 0 },
+        model.constraints.len(),
+        model.action_constraints.len(),
+        if check_deadlock { 1 } else { 0 },
+        workers,
+        fp,
+    );
+    push_len_str(&mut buf, &flags);
+    let mut canon_mods: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, src) in sources {
+        canon_mods.insert(name.as_str(), src.as_str());
+    }
+    buf.extend_from_slice(&(canon_mods.len() as u64).to_be_bytes());
+    for (name, src) in canon_mods {
+        push_len_str(&mut buf, name);
+        push_len_str(&mut buf, src);
+    }
+    format!("sha256:{}", sha256_hex(&buf))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Canonical lossless JSON codec for TLA+ Values (GLOBAL_STRS-independent)
@@ -249,6 +371,7 @@ fn state_to_report_json(model: &Model, s: &StateRef) -> Json {
 pub struct GraphMeta {
     pub schema_version: String,
     pub spec_name: String,
+    pub spec_digest: String,
     pub complete: bool,
     pub state_count: usize,
     pub edge_count: usize,
@@ -260,6 +383,7 @@ pub struct GraphMeta {
 pub struct StoredStateRow {
     pub id: u32,
     pub is_init: bool,
+    pub expanded: bool,
     pub parent: Option<u32>,
     pub act: Option<u32>,
     pub depth: u32,
@@ -283,8 +407,24 @@ pub struct StateGraph {
 }
 
 /// Extracts a self-contained `StateGraph` from a `Checker` that recorded its state graph.
-pub fn build_state_graph(model: &Model, ck: &Checker<'_>, completed_cleanly: bool, created_at: String) -> Result<StateGraph, String> {
+pub fn build_state_graph(
+    model: &Model,
+    ck: &Checker<'_>,
+    completed_cleanly: bool,
+    created_at: String,
+    spec_digest: String,
+) -> Result<StateGraph, String> {
     let n = ck.states.len();
+    let recorded_head = ck.head.min(n);
+    // When exploration stopped early (not cleanly), the last dequeued state (`head - 1`)
+    // may have been interrupted mid-expansion before all of its outgoing transitions were
+    // recorded. Mark it conservatively as unexpanded so `-stats` does not count it as
+    // terminal and `-inductive` re-expands its successors via `Next`.
+    let expanded_limit = if completed_cleanly {
+        recorded_head
+    } else {
+        recorded_head.saturating_sub(1)
+    };
     let vars: Vec<String> = model.vars.iter().map(|v| v.name.to_string()).collect();
     let actions: Vec<String> = model
         .actions
@@ -300,17 +440,17 @@ pub fn build_state_graph(model: &Model, ck: &Checker<'_>, completed_cleanly: boo
         if is_init {
             init_count += 1;
         }
+        let expanded = id < expanded_limit;
         let parent = if is_init { None } else { Some(p) };
         let a = ck.act[id];
         let act = if a >= 0 { Some(a as u32) } else { None };
         let depth = ck.level_of(id).saturating_sub(1);
         let state_json = state_to_json(model, &ck.state_at(id))?.text();
-        states.push(StoredStateRow { id: id as u32, is_init, parent, act, depth, state_json });
+        states.push(StoredStateRow { id: id as u32, is_init, expanded, parent, act, depth, state_json });
     }
 
     let mut edges: Vec<StoredEdge> = Vec::new();
-    let expanded = ck.head.min(n);
-    for u in 0..expanded {
+    for u in 0..recorded_head {
         let tos = ck.steps.to(u);
         let acts = ck.steps.act(u);
         let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(tos.len());
@@ -325,6 +465,7 @@ pub fn build_state_graph(model: &Model, ck: &Checker<'_>, completed_cleanly: boo
     let meta = GraphMeta {
         schema_version: SCHEMA_VERSION.to_string(),
         spec_name: model.root_name.clone(),
+        spec_digest,
         complete,
         state_count: states.len(),
         edge_count: edges.len(),
@@ -344,6 +485,42 @@ pub fn save_graph_sqlite(path: &str, graph: &StateGraph) -> Result<(), String> {
     let at = |e: rusqlite::Error| format!("{}: {}", path, e);
     let mut conn = rusqlite::Connection::open(path).map_err(at)?;
     let tx = conn.transaction().map_err(at)?;
+
+    // Ownership guard: refuse to clobber any non-empty SQLite database that lacks
+    // Everystate's meta marker (`everystate_schema_version`) or contains foreign tables.
+    let existing_tables: Vec<String> = {
+        let mut st = tx
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+            .map_err(at)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(at)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(at)?);
+        }
+        out
+    };
+    if !existing_tables.is_empty() {
+        const KNOWN_TABLES: [&str; 5] = ["meta", "vars", "actions", "states", "edges"];
+        let all_known = existing_tables.iter().all(|t| KNOWN_TABLES.contains(&t.as_str()));
+        let has_meta = existing_tables.iter().any(|t| t == "meta");
+        let has_marker = if all_known && has_meta {
+            tx.query_row(
+                "SELECT value FROM meta WHERE key = 'everystate_schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        if !has_marker {
+            return Err(format!(
+                "{}: refusing to overwrite existing SQLite database that is not an everystate state graph (missing meta.everystate_schema_version)",
+                path
+            ));
+        }
+    }
+
     tx.execute_batch(
         "DROP TABLE IF EXISTS edges;
          DROP TABLE IF EXISTS states;
@@ -366,6 +543,7 @@ pub fn save_graph_sqlite(path: &str, graph: &StateGraph) -> Result<(), String> {
          CREATE TABLE states (
              id INTEGER PRIMARY KEY,
              is_init INTEGER NOT NULL,
+             expanded INTEGER NOT NULL,
              parent INTEGER,
              act INTEGER,
              depth INTEGER NOT NULL,
@@ -381,9 +559,11 @@ pub fn save_graph_sqlite(path: &str, graph: &StateGraph) -> Result<(), String> {
 
     {
         let mut st = tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)").map_err(at)?;
-        let entries: [(&str, String); 7] = [
+        let entries: [(&str, String); 9] = [
+            ("everystate_schema_version", graph.meta.schema_version.clone()),
             ("schema_version", graph.meta.schema_version.clone()),
             ("spec_name", graph.meta.spec_name.clone()),
+            ("spec_digest", graph.meta.spec_digest.clone()),
             ("complete", if graph.meta.complete { "1".into() } else { "0".into() }),
             ("state_count", graph.meta.state_count.to_string()),
             ("edge_count", graph.meta.edge_count.to_string()),
@@ -411,12 +591,13 @@ pub fn save_graph_sqlite(path: &str, graph: &StateGraph) -> Result<(), String> {
 
     {
         let mut st = tx
-            .prepare("INSERT INTO states (id, is_init, parent, act, depth, state_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+            .prepare("INSERT INTO states (id, is_init, expanded, parent, act, depth, state_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
             .map_err(at)?;
         for row in &graph.states {
             st.execute(rusqlite::params![
                 row.id as i64,
                 if row.is_init { 1i64 } else { 0i64 },
+                if row.expanded { 1i64 } else { 0i64 },
                 row.parent.map(|x| x as i64),
                 row.act.map(|x| x as i64),
                 row.depth as i64,
@@ -466,9 +647,10 @@ pub fn load_graph_sqlite(path: &str) -> Result<StateGraph, String> {
     }
 
     let schema_version = meta_map
-        .get("schema_version")
+        .get("everystate_schema_version")
+        .or_else(|| meta_map.get("schema_version"))
         .cloned()
-        .ok_or_else(|| format!("{}: missing meta.schema_version (not a canonical state graph database)", path))?;
+        .ok_or_else(|| format!("{}: missing meta.everystate_schema_version (not a canonical state graph database)", path))?;
     if schema_version != SCHEMA_VERSION {
         return Err(format!("{}: unsupported schema_version '{}' (expected '{}')", path, schema_version, SCHEMA_VERSION));
     }
@@ -491,22 +673,39 @@ pub fn load_graph_sqlite(path: &str) -> Result<StateGraph, String> {
         }
     }
 
+    let has_expanded_col = {
+        let mut st = conn.prepare("PRAGMA table_info(states)").map_err(at)?;
+        let rows = st.query_map([], |r| r.get::<_, String>(1)).map_err(at)?;
+        let mut found = false;
+        for r in rows {
+            if r.map_err(at)? == "expanded" {
+                found = true;
+            }
+        }
+        found
+    };
+
     let mut states: Vec<StoredStateRow> = Vec::new();
     {
-        let mut st = conn
-            .prepare("SELECT id, is_init, parent, act, depth, state_json FROM states ORDER BY id ASC")
-            .map_err(at)?;
+        let sql = if has_expanded_col {
+            "SELECT id, is_init, expanded, parent, act, depth, state_json FROM states ORDER BY id ASC"
+        } else {
+            "SELECT id, is_init, 1, parent, act, depth, state_json FROM states ORDER BY id ASC"
+        };
+        let mut st = conn.prepare(sql).map_err(at)?;
         let rows = st
             .query_map([], |r| {
                 let id: i64 = r.get(0)?;
                 let is_init: i64 = r.get(1)?;
-                let parent: Option<i64> = r.get(2)?;
-                let act: Option<i64> = r.get(3)?;
-                let depth: i64 = r.get(4)?;
-                let state_json: String = r.get(5)?;
+                let expanded: i64 = r.get(2)?;
+                let parent: Option<i64> = r.get(3)?;
+                let act: Option<i64> = r.get(4)?;
+                let depth: i64 = r.get(5)?;
+                let state_json: String = r.get(6)?;
                 Ok(StoredStateRow {
                     id: id as u32,
                     is_init: is_init != 0,
+                    expanded: expanded != 0,
                     parent: parent.map(|x| x as u32),
                     act: act.map(|x| x as u32),
                     depth: depth as u32,
@@ -552,6 +751,7 @@ pub fn load_graph_sqlite(path: &str) -> Result<StateGraph, String> {
     let meta = GraphMeta {
         schema_version,
         spec_name: meta_map.get("spec_name").cloned().unwrap_or_default(),
+        spec_digest: meta_map.get("spec_digest").cloned().unwrap_or_default(),
         complete: meta_map.get("complete").map(|v| v == "1").unwrap_or(false),
         state_count,
         edge_count,
@@ -568,11 +768,18 @@ pub fn load_graph_sqlite(_path: &str) -> Result<StateGraph, String> {
 }
 
 /// Saves the graph recorded by a `Checker` to `path` (used by `everystate -save-graph FILE.db`).
-pub fn save_checker_graph(model: &Model, ck: &Checker<'_>, completed_cleanly: bool, path: &str, host: &HostRef) -> Result<GraphMeta, String> {
+pub fn save_checker_graph(
+    model: &Model,
+    ck: &Checker<'_>,
+    completed_cleanly: bool,
+    spec_digest: String,
+    path: &str,
+    host: &HostRef,
+) -> Result<GraphMeta, String> {
     if !cfg!(feature = "sqlite") {
         return Err("SQLite support is not enabled in this build (rebuild with: cargo build --release --features sqlite)".into());
     }
-    let graph = build_state_graph(model, ck, completed_cleanly, timestamp(host.now_ms()))?;
+    let graph = build_state_graph(model, ck, completed_cleanly, timestamp(host.now_ms()), spec_digest)?;
     host.make_parent(path);
     save_graph_sqlite(path, &graph)?;
     Ok(graph.meta)
@@ -606,6 +813,8 @@ pub struct ActionStats {
 pub struct GraphStats {
     pub meta: GraphMeta,
     pub max_depth: u32,
+    pub expanded_state_count: usize,
+    pub frontier_state_count: usize,
     pub terminal_state_count: usize,
     pub actions: Vec<ActionStats>,
     pub dead_actions: Vec<String>,
@@ -683,7 +892,13 @@ pub fn compute_stats(graph: &StateGraph) -> Result<GraphStats, String> {
             act_counts[e.act as usize] += 1;
         }
     }
-    let terminal_state_count = graph.states.iter().filter(|s| out_deg.get(&s.id).copied().unwrap_or(0) == 0).count();
+    let expanded_state_count = graph.states.iter().filter(|s| s.expanded).count();
+    let frontier_state_count = graph.states.len().saturating_sub(expanded_state_count);
+    let terminal_state_count = graph
+        .states
+        .iter()
+        .filter(|s| s.expanded && out_deg.get(&s.id).copied().unwrap_or(0) == 0)
+        .count();
 
     let mut actions = Vec::with_capacity(graph.actions.len());
     let mut dead_actions = Vec::new();
@@ -737,6 +952,8 @@ pub fn compute_stats(graph: &StateGraph) -> Result<GraphStats, String> {
     Ok(GraphStats {
         meta: graph.meta.clone(),
         max_depth,
+        expanded_state_count,
+        frontier_state_count,
         terminal_state_count,
         actions,
         dead_actions,
@@ -1031,20 +1248,15 @@ pub fn check_inductive(
     }
 
     let id_to_idx: HashMap<u32, usize> = graph.states.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
-    let mut has_out_edge = vec![false; graph.states.len()];
-    for e in &graph.edges {
-        if let Some(&src_idx) = id_to_idx.get(&e.src) {
-            has_out_edge[src_idx] = true;
-        }
-    }
 
     // Create a lightweight Checker (no BFS) only when we need to evaluate `Next` on unexpanded states.
-    let need_next_eval = !graph.meta.complete || model.view.is_some() || model.symmetry.is_some();
+    let need_next_eval =
+        !graph.meta.complete || graph.states.iter().any(|s| !s.expanded) || model.view.is_some() || model.symmetry.is_some();
     let next_checker = if need_next_eval {
         Some(Checker::new(
             model,
             CheckOptions {
-                check_deadlock: false,
+                check_deadlock: model.ev.stats.check_deadlock.get(),
                 record_graph: false,
                 lncheck: LnCheck::Off,
                 par: None,
@@ -1122,7 +1334,7 @@ pub fn check_inductive(
                 if !holds_at[si] {
                     continue;
                 }
-                if has_out_edge[si] && model.view.is_none() && model.symmetry.is_none() {
+                if graph.states[si].expanded && model.view.is_none() && model.symmetry.is_none() {
                     continue;
                 }
                 succs.clear();
@@ -1240,9 +1452,12 @@ fn stats_to_json(stats: &GraphStats) -> Json {
     Json::Obj(vec![
         ("schemaVersion".into(), Json::Str(stats.meta.schema_version.clone())),
         ("specName".into(), Json::Str(stats.meta.spec_name.clone())),
+        ("specDigest".into(), Json::Str(stats.meta.spec_digest.clone())),
         ("complete".into(), Json::Bool(stats.meta.complete)),
         ("createdAt".into(), Json::Str(stats.meta.created_at.clone())),
         ("stateCount".into(), Json::Int(stats.meta.state_count as i64)),
+        ("expandedStateCount".into(), Json::Int(stats.expanded_state_count as i64)),
+        ("frontierStateCount".into(), Json::Int(stats.frontier_state_count as i64)),
         ("initCount".into(), Json::Int(stats.meta.init_count as i64)),
         ("edgeCount".into(), Json::Int(stats.meta.edge_count as i64)),
         ("maxDepth".into(), Json::Int(stats.max_depth as i64)),
@@ -1352,8 +1567,13 @@ fn format_text_report(
             db_path, s.meta.spec_name, s.meta.schema_version, s.meta.complete
         );
         out += &format!(
-            "  States: {} (init: {}, terminal: {}, max depth: {})\n",
-            s.meta.state_count, s.meta.init_count, s.terminal_state_count, s.max_depth
+            "  States: {} (init: {}, expanded: {}, frontier: {}, terminal: {}, max depth: {})\n",
+            s.meta.state_count,
+            s.meta.init_count,
+            s.expanded_state_count,
+            s.frontier_state_count,
+            s.terminal_state_count,
+            s.max_depth
         );
         out += &format!("  Edges: {}\n", s.meta.edge_count);
         out += &format!("  Actions ({}):\n", s.actions.len());
@@ -1423,7 +1643,15 @@ fn format_text_report(
 // CLI driver (`everystate probe ...`)
 // ---------------------------------------------------------------------------------------------
 
-fn load_model(spec: &str, config: Option<&str>, host: &HostRef, library_paths: &[String]) -> R<Model> {
+fn load_model(
+    spec: &str,
+    config: Option<&str>,
+    host: &HostRef,
+    library_paths: &[String],
+    deadlock: bool,
+    workers: usize,
+    fp: usize,
+) -> R<(Model, String, bool)> {
     let spec_path = if spec.ends_with(".tla") { spec.to_string() } else { format!("{}.tla", spec) };
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
@@ -1442,10 +1670,23 @@ fn load_model(spec: &str, config: Option<&str>, host: &HostRef, library_paths: &
     }
     let mut libs = vec![dir];
     libs.extend(library_paths.iter().cloned());
-    let resolve = file_resolver(host.clone(), libs, Rc::new(RefCell::new(vec![])));
+    let base_resolve = file_resolver(host.clone(), libs, Rc::new(RefCell::new(vec![])));
+    let sources: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![]));
+    let sources_cap = sources.clone();
+    let resolve: SourceResolver = Box::new(move |name: &str| {
+        let text = base_resolve(name);
+        if let Some(t) = &text {
+            sources_cap.borrow_mut().push((name.to_string(), t.clone()));
+        }
+        text
+    });
     let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
     let cfg = parse_config(&text)?;
-    build_model(&root_name, resolve, &cfg, host.clone())
+    let model = build_model(&root_name, resolve, &cfg, host.clone())?;
+    let effective_deadlock = deadlock && model.check_deadlock;
+    model.ev.stats.check_deadlock.set(effective_deadlock);
+    let digest = compute_semantic_digest(&model, &text, &sources.borrow(), effective_deadlock, workers, fp);
+    Ok((model, digest, effective_deadlock))
 }
 
 fn emit_error(host: &HostRef, json: bool, msg: &str, code: i32) -> i32 {
@@ -1466,8 +1707,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut invs: Vec<String> = Vec::new();
     let mut inds: Vec<String> = Vec::new();
     let mut want_stats = false;
+    let mut ignore_digest = false;
+    let mut deadlock = true;
+    let mut workers: usize = 1;
+    let mut fp: usize = 0;
     let mut json = false;
     let mut positionals: Vec<String> = Vec::new();
+    crate::eval::CDOT.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::eval::WORKERS.store(1, std::sync::atomic::Ordering::Relaxed);
+    crate::community::FP_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
 
     let mut i = 0;
     while i < argv.len() {
@@ -1521,6 +1769,23 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 }
             }
             "-stats" | "--stats" => want_stats = true,
+            "-deadlock" | "--deadlock" => deadlock = false,
+            "-cdot" | "--cdot" => crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed),
+            "-workers" | "--workers" => {
+                i += 1;
+                match argv.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) {
+                    Some(n) => workers = n,
+                    None => return emit_error(&host, json, "expect positive integer for -workers option", 1),
+                }
+            }
+            "-fp" | "--fp" => {
+                i += 1;
+                match argv.get(i).and_then(|s| s.parse::<usize>().ok()).filter(|&n| n <= 130) {
+                    Some(n) => fp = n,
+                    None => return emit_error(&host, json, "expect integer 0..130 for -fp option", 1),
+                }
+            }
+            "--force" | "-force" | "--ignore-digest" | "-ignore-digest" => ignore_digest = true,
             "-json" | "--json" => json = true,
             _ if a.starts_with('-') => {
                 return emit_error(&host, json, &format!("unrecognized option: {}", a), 1);
@@ -1554,16 +1819,25 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
 
     let has_queries = want_stats || !invs.is_empty() || !inds.is_empty();
     let want_stats = if !built_mode && !has_queries { true } else { want_stats };
-    let need_spec = built_mode || !invs.is_empty() || !inds.is_empty();
+    let need_spec = built_mode || !invs.is_empty() || !inds.is_empty() || spec_opt.is_some();
+
+    crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
+    crate::community::FP_INDEX.store(fp, std::sync::atomic::Ordering::Relaxed);
 
     let mut model_opt: Option<Model> = None;
+    let mut expected_digest: Option<String> = None;
+    let mut effective_deadlock = deadlock;
     if need_spec {
         let spec = match &spec_opt {
             Some(s) => s,
             None => return emit_error(&host, json, "SPEC[.tla] is required for --build, -inv, and -inductive", 1),
         };
-        match load_model(spec, config.as_deref(), &host, library_paths) {
-            Ok(m) => model_opt = Some(m),
+        match load_model(spec, config.as_deref(), &host, library_paths, deadlock, workers, fp) {
+            Ok((m, digest, eff_deadlock)) => {
+                model_opt = Some(m);
+                expected_digest = Some(digest);
+                effective_deadlock = eff_deadlock;
+            }
             Err(e) => {
                 if json {
                     let (o, code) = setup_error_json(&e);
@@ -1580,10 +1854,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // Build mode: run bounded BFS with keep_real_steps and persist atomically to SQLite.
     let graph = if built_mode {
         let model = model_opt.as_ref().unwrap();
+        let digest = expected_digest.clone().unwrap_or_default();
         let mut ck = Checker::new(
             model,
             CheckOptions {
-                check_deadlock: false,
+                check_deadlock: effective_deadlock,
                 record_graph: true,
                 lncheck: LnCheck::Off,
                 par: None,
@@ -1594,6 +1869,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         );
         ck.set_limits(max_states, max_depth);
         ck.skip_invariants();
+        ck.collect_violations();
         ck.keep_real_steps();
         let mut ev = NoEvents;
         let check_res = ck.run(&mut ev);
@@ -1603,7 +1879,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 .unwrap_or_else(|| format!("graph build stopped with status {}", check_res.status));
             return emit_error(&host, json, &msg, 75);
         }
-        let g = match build_state_graph(model, &ck, true, timestamp(host.now_ms())) {
+        let g = match build_state_graph(model, &ck, true, timestamp(host.now_ms()), digest) {
             Ok(g) => g,
             Err(e) => return emit_error(&host, json, &e, 151),
         };
@@ -1613,10 +1889,37 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
         g
     } else {
-        match load_graph_sqlite(&db_path) {
+        let g = match load_graph_sqlite(&db_path) {
             Ok(g) => g,
             Err(e) => return emit_error(&host, json, &e, 151),
+        };
+        if !ignore_digest {
+            if let Some(exp) = &expected_digest {
+                if g.meta.spec_digest.is_empty() {
+                    return emit_error(
+                        &host,
+                        json,
+                        &format!(
+                            "{}: graph metadata is missing spec_digest; rebuild the graph or pass --ignore-digest / --force",
+                            db_path
+                        ),
+                        151,
+                    );
+                }
+                if &g.meta.spec_digest != exp {
+                    return emit_error(
+                        &host,
+                        json,
+                        &format!(
+                            "{}: stale or mismatched state graph: semantic digest mismatch (graph={}, spec={}); rebuild the graph or pass --ignore-digest / --force",
+                            db_path, g.meta.spec_digest, exp
+                        ),
+                        151,
+                    );
+                }
+            }
         }
+        g
     };
 
     let stats_res = if want_stats {
@@ -1671,6 +1974,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             ("status".into(), Json::Str(if any_failed { "violated" } else { "ok" }.into())),
             ("db".into(), Json::Str(db_path.clone())),
             ("specName".into(), Json::Str(graph.meta.spec_name.clone())),
+            ("specDigest".into(), Json::Str(graph.meta.spec_digest.clone())),
             ("schemaVersion".into(), Json::Str(graph.meta.schema_version.clone())),
             ("complete".into(), Json::Bool(graph.meta.complete)),
             ("stateCount".into(), Json::Int(graph.meta.state_count as i64)),
@@ -1776,6 +2080,7 @@ mod tests {
             meta: GraphMeta {
                 schema_version: SCHEMA_VERSION.into(),
                 spec_name: "Demo".into(),
+                spec_digest: "sha256:test".into(),
                 complete: true,
                 state_count: 3,
                 edge_count: 2,
@@ -1785,9 +2090,9 @@ mod tests {
             vars: vec!["x".into(), "s".into(), "q".into()],
             actions: vec!["Inc".into(), "Dead".into()],
             states: vec![
-                StoredStateRow { id: 0, is_init: true, parent: None, act: None, depth: 0, state_json: r#"{"x":0,"s":{"$set":[]},"q":[]}"#.into() },
-                StoredStateRow { id: 1, is_init: false, parent: Some(0), act: Some(0), depth: 1, state_json: r#"{"x":1,"s":{"$set":[1]},"q":["a"]}"#.into() },
-                StoredStateRow { id: 2, is_init: false, parent: Some(1), act: Some(0), depth: 2, state_json: r#"{"x":5,"s":{"$set":[1,2,3]},"q":["a","b"]}"#.into() },
+                StoredStateRow { id: 0, is_init: true, expanded: true, parent: None, act: None, depth: 0, state_json: r#"{"x":0,"s":{"$set":[]},"q":[]}"#.into() },
+                StoredStateRow { id: 1, is_init: false, expanded: true, parent: Some(0), act: Some(0), depth: 1, state_json: r#"{"x":1,"s":{"$set":[1]},"q":["a"]}"#.into() },
+                StoredStateRow { id: 2, is_init: false, expanded: true, parent: Some(1), act: Some(0), depth: 2, state_json: r#"{"x":5,"s":{"$set":[1,2,3]},"q":["a","b"]}"#.into() },
             ],
             edges: vec![
                 StoredEdge { src: 0, dst: 1, act: 0 },
@@ -1814,6 +2119,7 @@ mod tests {
             meta: GraphMeta {
                 schema_version: SCHEMA_VERSION.into(),
                 spec_name: "RoundTrip".into(),
+                spec_digest: "sha256:roundtrip".into(),
                 complete: true,
                 state_count: 2,
                 edge_count: 1,
@@ -1823,8 +2129,8 @@ mod tests {
             vars: vec!["x".into()],
             actions: vec!["Step".into()],
             states: vec![
-                StoredStateRow { id: 0, is_init: true, parent: None, act: None, depth: 0, state_json: r#"{"x":0}"#.into() },
-                StoredStateRow { id: 1, is_init: false, parent: Some(0), act: Some(0), depth: 1, state_json: r#"{"x":1}"#.into() },
+                StoredStateRow { id: 0, is_init: true, expanded: true, parent: None, act: None, depth: 0, state_json: r#"{"x":0}"#.into() },
+                StoredStateRow { id: 1, is_init: false, expanded: false, parent: Some(0), act: Some(0), depth: 1, state_json: r#"{"x":1}"#.into() },
             ],
             edges: vec![StoredEdge { src: 0, dst: 1, act: 0 }],
         };
