@@ -984,3 +984,53 @@ test('audit: synthesized -consolidate witnesses respect model invariants even un
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('audit: -noconstraints clears BFS constraints so equiv check and set cover match conform (Flips.tla)', () => {
+  const dir = mkTmp('noconstraints-flips');
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'FlipsConstrained.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\nCONSTRAINT Init\n');
+
+    const tShort = writeJsonl(dir, 'short.jsonl', [
+      { action: 'Bump', params: [1], state: { f: { '1': 1, '2': 0 } } },
+    ]);
+    const tLong = writeJsonl(dir, 'long.jsonl', [
+      { action: 'Bump', params: [1], state: { f: { '1': 1, '2': 0 } } },
+      { action: 'Clear', state: { f: { '1': 0, '2': 0 } } },
+    ]);
+
+    const r = cli(
+      [
+        'audit',
+        '-json',
+        '-config',
+        cfgPath,
+        '-noconstraints',
+        '-mutate',
+        '-mutants',
+        'effect-unchanged',
+        '-check-equiv',
+        '-trace',
+        `short=${tShort}`,
+        '-trace',
+        `long=${tLong}`,
+        flipsTla,
+      ],
+      dir,
+    );
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+    assert.ok(j.graph.states > 1, `BFS under -noconstraints must not be limited to CONSTRAINT Init (got ${j.graph.states} state(s))`);
+    assert.equal(j.graph.complete, true);
+    assert.deepEqual(j.graph.unreachableActions, [], `Clear must be reachable under -noconstraints: ${JSON.stringify(j.graph)}`);
+    assert.ok(j.redundancy.coreSet.includes('long'), `long (unique Clear killer) must stay in coreSet: ${JSON.stringify(j.redundancy)}`);
+    assert.ok(
+      !j.redundancy.rankedCandidates.some((c: any) => c.id === 'long'),
+      `long must not be recommended for deletion: ${JSON.stringify(j.redundancy)}`,
+    );
+    assert.ok(j.mutation.positive.killed >= 2, `expected both Bump and Clear effect-unchanged mutants killed: ${JSON.stringify(j.mutation)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

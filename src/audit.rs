@@ -2400,15 +2400,17 @@ fn run_mutation_testing(
     // tree-walker and avoid creating a second `Checker::new` (which would reset thread-local `hashcons`).
     let ck_mut = ck_graph;
 
-    let lossy_reduction = model.view.is_some() || model.symmetry.is_some();
+    let constraint_mismatch = !opts.conform.constraints && (!model.constraints.is_empty() || !model.action_constraints.is_empty());
+    let lossy_reduction = model.view.is_some() || model.symmetry.is_some() || constraint_mismatch;
     let (do_equiv, equiv_check_skipped, equiv_check_skip_reason) = if opts.check_equiv == Some(false) {
         (false, true, Some("disabled via -no-check-equiv".to_string()))
     } else if lossy_reduction {
-        (
-            false,
-            true,
-            Some("skipped because VIEW/SYMMETRY state reduction is active; equivalence cannot be proven on quotient states".to_string()),
-        )
+        let why = if constraint_mismatch {
+            "skipped because -noconstraints differs from model CONSTRAINT/ACTION_CONSTRAINT on the state graph; equivalence cannot be proven"
+        } else {
+            "skipped because VIEW/SYMMETRY state reduction is active; equivalence cannot be proven on quotient states"
+        };
+        (false, true, Some(why.to_string()))
     } else if !graph.complete {
         (
             false,
@@ -2719,7 +2721,8 @@ pub fn run_audit(model: &Model, inputs: &[TraceInput], opts: &AuditOptions, host
 
     let want_pairs = opts.granularity == Granularity::Pairs;
     let graph = CoverageGraph::build(model, &ck, want_pairs);
-    let lossy_reduction = model.view.is_some() || model.symmetry.is_some();
+    let constraint_mismatch = !opts.conform.constraints && (!model.constraints.is_empty() || !model.action_constraints.is_empty());
+    let lossy_reduction = model.view.is_some() || model.symmetry.is_some() || constraint_mismatch;
     let exact_graph = graph.complete && !lossy_reduction;
 
     // Guarantee unique trace IDs even if `run_audit` is invoked directly via the Rust API.
@@ -4082,6 +4085,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // distinct concrete states, hide reachable actions, or falsify mutant equivalence checks.
     model.view = None;
     model.symmetry = None;
+    // Keep BFS state-graph exploration consistent with `-noconstraints` in conform/mutation checks.
+    if !opts.conform.constraints {
+        model.constraints.clear();
+        model.action_constraints.clear();
+    }
 
     // Load all trace inputs.
     let mut inputs: Vec<TraceInput> = vec![];

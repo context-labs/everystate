@@ -861,6 +861,7 @@ enum Zero {
 struct Advance {
     next: Vec<u32>,
     over_limit: bool,
+    action_ambiguous: bool,
 }
 
 fn state_hash(s: &StateRef, n: usize) -> R<u64> {
@@ -991,13 +992,16 @@ impl<'a, 'b> Engine<'a, 'b> {
         // once, with the flag "some way to it violates no property": a way without a violation takes
         // the place of one with, so a state carries a violation only when every way to it has one.
         let mut matched: HashMap<u64, (usize, bool)> = HashMap::new();
-        let mut visited: HashMap<u64, bool> = HashMap::new();
+        let mut matched_origin: Vec<(u32, i32)> = vec![];
+        let mut matched_multi: Vec<bool> = vec![];
+        let mut visited: HashMap<u64, (bool, u32, (u32, i32))> = HashMap::new();
+        let mut ambig_nodes: HashSet<u32> = HashSet::new();
         let mut created = 0usize;
         for &f in frontier {
             let s = self.nodes[f as usize].state.clone();
             let h = state_hash(&s, n)?;
             let from = self.bad_of(f);
-            visited.insert(h, from == NONE);
+            visited.insert(h, (from == NONE, f, (NONE, ACT_INIT)));
             match zero {
                 Zero::No => {}
                 Zero::Tag => {
@@ -1013,9 +1017,11 @@ impl<'a, 'b> Engine<'a, 'b> {
                             f
                         };
                         next.push(id);
+                        matched_origin.push((NONE, ACT_INIT));
+                        matched_multi.push(false);
                         created += 1;
                         if created > self.opts.limit {
-                            return Ok(Advance { next, over_limit: true });
+                            return Ok(Advance { next, over_limit: true, action_ambiguous: false });
                         }
                     }
                 }
@@ -1027,13 +1033,20 @@ impl<'a, 'b> Engine<'a, 'b> {
                                 matched.insert(h, (next.len(), from == NONE));
                                 let id = self.push_node(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
                                 next.push(id);
+                                matched_origin.push((f, ACT_STUTTER));
+                                matched_multi.push(false);
                                 created += 1;
                                 if created > self.opts.limit {
-                                    return Ok(Advance { next, over_limit: true });
+                                    return Ok(Advance { next, over_limit: true, action_ambiguous: false });
                                 }
                             }
-                            Some((at, was_clean)) if self.track_dag && was_clean == (from == NONE) => {
-                                self.add_dag_parent(next[at], f, ACT_STUTTER);
+                            Some((at, was_clean)) if was_clean == (from == NONE) => {
+                                if matched_origin[at] != (f, ACT_STUTTER) {
+                                    matched_multi[at] = true;
+                                }
+                                if self.track_dag {
+                                    self.add_dag_parent(next[at], f, ACT_STUTTER);
+                                }
                             }
                             _ => {}
                         }
@@ -1043,7 +1056,10 @@ impl<'a, 'b> Engine<'a, 'b> {
         }
         let hidden = match steps {
             Some(h) => h,
-            None => return Ok(Advance { next, over_limit: false }),
+            None => {
+                let action_ambiguous = matched_multi.iter().any(|&b| b);
+                return Ok(Advance { next, over_limit: false, action_ambiguous });
+            }
         };
         let mut level: Vec<u32> = frontier.to_vec();
         let mut succs: Vec<StateRef> = vec![];
@@ -1054,10 +1070,11 @@ impl<'a, 'b> Engine<'a, 'b> {
             // state_hash, clean) so edges move strictly forward in depth, preventing cycles and
             // preserving the exact `-hidden` step bound. When `!track_dag`, keep cheaper
             // state-only dedup across depths via `visited`.
-            let mut layer_hidden: HashMap<(u64, bool), u32> = HashMap::new();
+            let mut layer_hidden: HashMap<(u64, bool), (u32, (u32, i32))> = HashMap::new();
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
                 let from = self.bad_of(f);
+                let parent_ambig = ambig_nodes.contains(&f);
                 succs.clear();
                 acts.clear();
                 self.step_successors(&s, &mut succs, &mut acts)?;
@@ -1065,10 +1082,19 @@ impl<'a, 'b> Engine<'a, 'b> {
                     let h = state_hash(t, n)?;
                     // (a state kept with a violation on the way to it is still wanted without one)
                     let was_matched = matched.get(&h).copied();
-                    let was_visited = if self.track_dag { None } else { visited.get(&h).copied() };
+                    let was_visited_info = if self.track_dag { None } else { visited.get(&h).copied() };
+                    let was_visited = was_visited_info.map(|(vc, _, _)| vc);
                     let action_ok = mask.as_ref().map_or(true, |m| m[ai as usize]);
-                    let mut want_match = action_ok && (!matches!(was_matched, Some((_, true))) || self.track_dag) && self.obs_match(oi, t);
-                    let mut want_hidden = depth < hidden && (self.track_dag || was_visited != Some(true));
+                    let check_ambig_match = match was_matched {
+                        Some((at, _)) => !matched_multi[at] && (parent_ambig || matched_origin[at] != (f, ai as i32)),
+                        None => false,
+                    };
+                    let check_ambig_hidden = match was_visited_info {
+                        Some((_, vid, orig)) => !ambig_nodes.contains(&vid) && (parent_ambig || orig != (f, ai as i32)),
+                        None => false,
+                    };
+                    let mut want_match = action_ok && (!matches!(was_matched, Some((_, true))) || self.track_dag || check_ambig_match) && self.obs_match(oi, t);
+                    let mut want_hidden = depth < hidden && (self.track_dag || was_visited != Some(true) || check_ambig_hidden);
                     if !want_match && !want_hidden {
                         continue;
                     }
@@ -1081,48 +1107,78 @@ impl<'a, 'b> Engine<'a, 'b> {
                     }
                     let prop = if from == NONE { self.violated(&s, Some(t))? } else { None };
                     let clean = from == NONE && prop.is_none();
-                    let extra_match_edge = self.track_dag && matches!(was_matched, Some((_, wc)) if wc == clean);
+                    let same_clean_match = matches!(was_matched, Some((_, wc)) if wc == clean);
+                    let extra_match_edge = same_clean_match && (self.track_dag || check_ambig_match);
                     want_match &= was_matched.is_none() || (!matches!(was_matched, Some((_, true))) && clean) || extra_match_edge;
+                    let extra_hidden_ambig = !self.track_dag && check_ambig_hidden && matches!(was_visited, Some(vc) if vc == clean);
                     if !self.track_dag {
-                        want_hidden &= was_visited.is_none() || (was_visited != Some(true) && clean);
+                        want_hidden &= was_visited.is_none() || (was_visited != Some(true) && clean) || extra_hidden_ambig;
                     }
                     if want_match {
                         if extra_match_edge {
                             if let Some((at, _)) = was_matched {
-                                self.add_dag_parent(next[at], f, ai as i32);
+                                if parent_ambig || matched_origin[at] != (f, ai as i32) {
+                                    matched_multi[at] = true;
+                                }
+                                if self.track_dag {
+                                    self.add_dag_parent(next[at], f, ai as i32);
+                                }
                             }
                         } else {
                             let bad = self.bad_at(from, prop, Kind::Action);
                             let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: oi as u32, bad });
-                            match was_matched {
-                                Some((at, _)) => next[at] = id,
-                                None => next.push(id),
-                            }
-                            matched.insert(h, (was_matched.map_or(next.len() - 1, |m| m.0), clean));
+                            let at = match was_matched {
+                                Some((at, _)) => {
+                                    next[at] = id;
+                                    matched_origin[at] = (f, ai as i32);
+                                    matched_multi[at] = parent_ambig;
+                                    at
+                                }
+                                None => {
+                                    next.push(id);
+                                    matched_origin.push((f, ai as i32));
+                                    matched_multi.push(parent_ambig);
+                                    next.len() - 1
+                                }
+                            };
+                            matched.insert(h, (at, clean));
                             created += 1;
                         }
                     }
                     if want_hidden {
                         if self.track_dag {
-                            if let Some(&vid) = layer_hidden.get(&(h, clean)) {
+                            if let Some(&(vid, orig)) = layer_hidden.get(&(h, clean)) {
+                                if parent_ambig || orig != (f, ai as i32) {
+                                    ambig_nodes.insert(vid);
+                                }
                                 self.add_dag_parent(vid, f, ai as i32);
                             } else {
                                 let bad = self.bad_at(from, prop, Kind::Action);
                                 let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
-                                layer_hidden.insert((h, clean), id);
+                                if parent_ambig {
+                                    ambig_nodes.insert(id);
+                                }
+                                layer_hidden.insert((h, clean), (id, (f, ai as i32)));
                                 new_level.push(id);
                                 created += 1;
                             }
+                        } else if extra_hidden_ambig {
+                            if let Some((_, vid, _)) = was_visited_info {
+                                ambig_nodes.insert(vid);
+                            }
                         } else {
-                            visited.insert(h, clean);
                             let bad = self.bad_at(from, prop, Kind::Action);
                             let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
+                            if parent_ambig {
+                                ambig_nodes.insert(id);
+                            }
+                            visited.insert(h, (clean, id, (f, ai as i32)));
                             new_level.push(id);
                             created += 1;
                         }
                     }
                     if created > self.opts.limit {
-                        return Ok(Advance { next, over_limit: true });
+                        return Ok(Advance { next, over_limit: true, action_ambiguous: false });
                     }
                 }
             }
@@ -1131,7 +1187,8 @@ impl<'a, 'b> Engine<'a, 'b> {
             }
             level = new_level;
         }
-        Ok(Advance { next, over_limit: false })
+        let action_ambiguous = matched_multi.iter().any(|&b| b);
+        Ok(Advance { next, over_limit: false, action_ambiguous })
     }
 
     fn behavior_to(&self, node: u32) -> Vec<BehaviorStep> {
@@ -1540,7 +1597,7 @@ fn run(eng: &mut Engine) -> R<Report> {
         if adv.next.len() > eng.max_candidates {
             eng.max_candidates = adv.next.len();
         }
-        if adv.next.len() > 1 {
+        if adv.next.len() > 1 || adv.action_ambiguous {
             eng.ambiguous_steps += 1;
         }
         // invariants of the configuration on the matched states
@@ -2073,13 +2130,18 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             fields.push(("ambiguousSteps".into(), Json::Int(rep.ambiguous_steps as i64)));
             fields.push(("maxCandidates".into(), Json::Int(rep.max_candidates as i64)));
             if rep.ambiguous_steps > 0 {
-                fields.push((
-                    "caveat".into(),
-                    Json::Str(format!(
+                let caveat = if rep.max_candidates > 1 {
+                    format!(
                         "Trace had {} ambiguous step(s) (up to {} consistent candidate states); coverage reflects one selected witness behaviour rather than all consistent behaviours.",
                         rep.ambiguous_steps, rep.max_candidates
-                    )),
-                ));
+                    )
+                } else {
+                    format!(
+                        "Trace had {} ambiguous step(s) with multiple explaining spec transitions/actions; coverage reflects one selected witness behaviour rather than all consistent behaviours.",
+                        rep.ambiguous_steps
+                    )
+                };
+                fields.push(("caveat".into(), Json::Str(caveat)));
             }
         }
         host.make_parent(cov_path);

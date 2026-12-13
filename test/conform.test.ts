@@ -773,6 +773,38 @@ test('tuple-keyed functions round-trip cleanly through conform (RecursiveCache.t
   }
 });
 
+test('coverage-out detects distinct-action ambiguity reaching identical state (Flips Inc vs Alt)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-conform-act-ambig-'));
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'Flips.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+
+    // Both Inc and Alt map (x=0, y=0, f=[0,0]) -> (x=1, y=0, f=[0,0]).
+    const ambTrace = path.join(dir, 'amb.jsonl');
+    const ambCov = path.join(dir, 'amb.cov.json');
+    fs.writeFileSync(ambTrace, '{"state":{"x":0}}\n{"state":{"x":1,"y":0}}\n');
+    const rAmb = cli(['conform', '-json', '-config', cfgPath, '-trace', ambTrace, '-coverage-out', ambCov, flipsTla], dir);
+    assert.equal(rAmb.code, 0, rAmb.out);
+    const covAmb = JSON.parse(fs.readFileSync(ambCov, 'utf8'));
+    assert.equal(covAmb.ambiguous, true, JSON.stringify(covAmb));
+    assert.ok(covAmb.ambiguousSteps >= 1, JSON.stringify(covAmb));
+    assert.ok(typeof covAmb.caveat === 'string' && covAmb.caveat.includes('ambiguous'), JSON.stringify(covAmb));
+
+    // Naming Inc eliminates the action ambiguity.
+    const detTrace = path.join(dir, 'det.jsonl');
+    const detCov = path.join(dir, 'det.cov.json');
+    fs.writeFileSync(detTrace, '{"state":{"x":0}}\n{"action":"Inc","state":{"x":1,"y":0}}\n');
+    const rDet = cli(['conform', '-json', '-config', cfgPath, '-trace', detTrace, '-coverage-out', detCov, flipsTla], dir);
+    assert.equal(rDet.code, 0, rDet.out);
+    const covDet = JSON.parse(fs.readFileSync(detCov, 'utf8'));
+    assert.equal(covDet.ambiguous, false, JSON.stringify(covDet));
+    assert.equal(covDet.ambiguousSteps, 0, JSON.stringify(covDet));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Development aid: CONFORM_SPECS="dir/A.tla:dir/A.cfg,dir/B.tla:dir/B.cfg" runs the same property on other
 // specifications (with small state graphs), for instance from a checkout of tlaplus/Examples. Remove SYMMETRY
 // from the configuration first: with it the dumped graph is a quotient whose edges are not literal steps.
