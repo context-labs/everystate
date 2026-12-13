@@ -24,8 +24,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-/// Exit status when `-pred` matches no reachable (non-avoided) state.
+/// Exit status when `-pred` is proven unreachable on the complete state graph.
 pub const EXIT_UNREACHABLE: i32 = 20;
+/// Exit status when `-pred` was not found before `-max-states` / `-max-depth` truncated search.
+pub const EXIT_TRUNCATED: i32 = 21;
 
 const PRED_DEF_NAME: &str = "___WitnessPred";
 const AVOID_DEF_NAME: &str = "___WitnessAvoid";
@@ -50,8 +52,9 @@ pub const USAGE: &str = concat!(
     "  -noinvariants         keep searching even if the spec violates an INVARIANT\n",
     "  -json                 print a single JSON result object\n",
     "  -h, -help, --help     show this help\n\n",
-    "Exit status: 0 found, 1 usage error, 20 unreachable, 10 assumption, 12 invariant,\n",
-    "14 Assert, 75 evaluation error, 150 parse error, 151 config error.\n"
+    "Exit status: 0 found, 1 usage error, 20 unreachable (complete graph), 21 truncated\n",
+    "(not found within bounds), 10 assumption, 12 invariant, 14 Assert, 75 evaluation error,\n",
+    "150 parse error, 151 config error.\n"
 );
 
 #[derive(Clone)]
@@ -455,9 +458,9 @@ fn trace_edge_path(sp: &ShortestPaths, target_sid: u32) -> (u32, Vec<usize>) {
 
 /// Materializes a concrete `conform`-compatible trace from `(init_sid, path_eids)`.
 ///
-/// Under `VIEW` or `SYMMETRY`, uses recorded concrete successor states (`Checker::real_step`) when
-/// departing from the stored representative state, and resolves concrete successors dynamically if
-/// an earlier non-tree edge landed on an equivalent-but-distinct concrete state.
+/// Strictly fallible: under `VIEW` or `SYMMETRY`, resolves concrete successors for the exact
+/// scheduled action and returns `None` rather than substituting an unrelated successor or
+/// representative transition when concrete replay fails.
 fn materialize_trace(
     model: &Model,
     ck: &Checker<'_>,
@@ -466,7 +469,7 @@ fn materialize_trace(
     is_fault: &[bool],
     init_sid: u32,
     path_eids: &[usize],
-) -> (Vec<WitnessStep>, Vec<usize>) {
+) -> Option<(Vec<WitnessStep>, Vec<usize>)> {
     let use_real = model.view.is_some() || model.symmetry.is_some();
     let nvars = model.vars.len();
     let mut steps: Vec<WitnessStep> = Vec::with_capacity(path_eids.len() + 1);
@@ -477,22 +480,26 @@ fn materialize_trace(
 
     for &eid in path_eids {
         let (u, ai, v) = edges[eid];
-        let mut chosen_ai = ai as usize;
+        let ai_u = ai as usize;
         let next_state = if !use_real {
             ck.state_at(v as usize)
         } else if same_state(&cur_state, &ck.state_at(u as usize), nvars) {
-            ck.real_step(edge_step_idx[eid]).unwrap_or_else(|| ck.state_at(v as usize))
+            if let Some(real) = ck.real_step(edge_step_idx[eid]) {
+                real
+            } else {
+                resolve_concrete_step(model, ck, &cur_state, ai_u, v)?
+            }
         } else {
-            resolve_concrete_step(model, ck, &cur_state, ai as usize, v, edge_step_idx[eid], &mut chosen_ai)
+            resolve_concrete_step(model, ck, &cur_state, ai_u, v)?
         };
         let step_idx = steps.len();
-        if is_fault.get(chosen_ai).copied().unwrap_or(false) {
+        if is_fault.get(ai_u).copied().unwrap_or(false) {
             fault_steps.push(step_idx);
         }
-        steps.push(WitnessStep { action_idx: Some(chosen_ai), state: next_state.clone() });
+        steps.push(WitnessStep { action_idx: Some(ai_u), state: next_state.clone() });
         cur_state = next_state;
     }
-    (steps, fault_steps)
+    Some((steps, fault_steps))
 }
 
 fn resolve_concrete_step(
@@ -501,35 +508,123 @@ fn resolve_concrete_step(
     cur_state: &StateRef,
     expected_ai: usize,
     target_v: u32,
-    fallback_step_j: usize,
-    chosen_ai: &mut usize,
-) -> StateRef {
+) -> Option<StateRef> {
+    let act_slice = model.actions.get(expected_ai..expected_ai + 1)?;
     let mut succs = vec![];
     let mut acts = vec![];
-    if ck.successors_for_actions(cur_state, &model.actions, &mut succs, &mut acts).is_ok() {
-        let expected_part = model.actions.get(expected_ai).map(|a| a.part_name()).unwrap_or("");
-        let mut same_part: Option<(usize, StateRef)> = None;
-        let mut any_match: Option<(usize, StateRef)> = None;
-        for (st, ai) in succs.into_iter().zip(acts) {
-            if matches!(ck.state_id_of(&st), Ok(Some(sid)) if sid == target_v) {
-                let a_idx = ai as usize;
-                if a_idx == expected_ai {
-                    *chosen_ai = a_idx;
-                    return st;
-                }
-                if same_part.is_none() && model.actions.get(a_idx).is_some_and(|a| a.part_name() == expected_part) {
-                    same_part = Some((a_idx, st));
-                } else if any_match.is_none() {
-                    any_match = Some((a_idx, st));
+    ck.successors_for_actions(cur_state, act_slice, &mut succs, &mut acts).ok()?;
+    for st in succs {
+        let mut ok = true;
+        for c in &model.constraints {
+            if !matches!(ck.eval_pred(c, &st, None), Ok(true)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for c in &model.action_constraints {
+                if !matches!(ck.eval_pred(c, cur_state, Some(&st)), Ok(true)) {
+                    ok = false;
+                    break;
                 }
             }
         }
-        if let Some((a_idx, st)) = same_part.or(any_match) {
-            *chosen_ai = a_idx;
-            return st;
+        if ok && matches!(ck.state_id_of(&st), Ok(Some(sid)) if sid == target_v) {
+            return Some(st);
         }
     }
-    ck.real_step(fallback_step_j).unwrap_or_else(|| ck.state_at(target_v as usize))
+    None
+}
+
+fn is_legal_concrete_step(
+    model: &Model,
+    ck: &Checker<'_>,
+    from: &StateRef,
+    action_idx: usize,
+    to: &StateRef,
+) -> bool {
+    let nvars = model.vars.len();
+    let Some(act_slice) = model.actions.get(action_idx..action_idx + 1) else {
+        return false;
+    };
+    let mut succs = vec![];
+    let mut acts = vec![];
+    if ck.successors_for_actions(from, act_slice, &mut succs, &mut acts).is_err() {
+        return false;
+    }
+    for t in &succs {
+        if !same_state(t, to, nvars) {
+            continue;
+        }
+        let mut ok = true;
+        for c in &model.constraints {
+            if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for c in &model.action_constraints {
+                if !matches!(ck.eval_pred(c, from, Some(t)), Ok(true)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_concrete_trace(
+    model: &Model,
+    ck: &Checker<'_>,
+    steps: &[WitnessStep],
+    pred_expr: Option<&Pred>,
+    avoid_expr: Option<&Pred>,
+    is_fault: &[bool],
+    expected_faults: u32,
+    fault_steps: &[usize],
+) -> bool {
+    if steps.is_empty() || steps[0].action_idx.is_some() {
+        return false;
+    }
+    for c in &model.constraints {
+        if !matches!(ck.eval_pred(c, &steps[0].state, None), Ok(true)) {
+            return false;
+        }
+    }
+    if let Some(ap) = avoid_expr {
+        for st in steps {
+            if !matches!(ck.eval_pred(ap, &st.state, None), Ok(false)) {
+                return false;
+            }
+        }
+    }
+    let mut actual_fault_steps: Vec<usize> = vec![];
+    for i in 1..steps.len() {
+        let Some(ai) = steps[i].action_idx else {
+            return false;
+        };
+        if !is_legal_concrete_step(model, ck, &steps[i - 1].state, ai, &steps[i].state) {
+            return false;
+        }
+        if is_fault.get(ai).copied().unwrap_or(false) {
+            actual_fault_steps.push(i);
+        }
+    }
+    if actual_fault_steps != fault_steps || actual_fault_steps.len() as u32 != expected_faults {
+        return false;
+    }
+    if let Some(pp) = pred_expr {
+        let last = &steps[steps.len() - 1].state;
+        if !matches!(ck.eval_pred(pp, last, None), Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -717,9 +812,20 @@ pub fn run_witness(
             pred_found = false;
         } else {
             let limit = opts.k.unwrap_or(1);
-            for (faults, hops, sid) in targets.into_iter().take(limit) {
+            let mut emitted_pred = 0usize;
+            for (faults, hops, sid) in targets {
+                if emitted_pred >= limit {
+                    break;
+                }
                 let (init_sid, path_eids) = trace_edge_path(&sp, sid);
-                let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids);
+                let Some((steps, fault_steps)) =
+                    materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+                else {
+                    continue;
+                };
+                if !validate_concrete_trace(model, &ck, &steps, pred_expr, avoid_expr, &is_fault, faults, &fault_steps) {
+                    continue;
+                }
                 let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
                 let id = format!("witness_{:03}", witnesses.len() + 1);
                 witnesses.push(WitnessItem {
@@ -736,6 +842,10 @@ pub fn run_witness(
                     covers_new_states: new_s,
                     steps,
                 });
+                emitted_pred += 1;
+            }
+            if emitted_pred == 0 {
+                pred_found = false;
             }
         }
     }
@@ -815,7 +925,14 @@ pub fn run_witness(
             path_eids.push(eid);
             let faults = sp.dist[u as usize].0 + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
             let hops = path_eids.len() as u32;
-            let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids);
+            let Some((steps, fault_steps)) =
+                materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+            else {
+                continue;
+            };
+            if !validate_concrete_trace(model, &ck, &steps, None, avoid_expr, &is_fault, faults, &fault_steps) {
+                continue;
+            }
             let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
             let id = format!("witness_{:03}", witnesses.len() + 1);
             let act_label = action_names.get(ai as usize).cloned().unwrap_or_else(|| format!("action#{}", ai));
@@ -906,7 +1023,14 @@ pub fn run_witness(
             used[ci] = true;
             let c = &cands[ci];
             let v = edges[c.eid].2;
-            let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids);
+            let Some((steps, fault_steps)) =
+                materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids)
+            else {
+                continue;
+            };
+            if !validate_concrete_trace(model, &ck, &steps, None, avoid_expr, &is_fault, c.faults, &fault_steps) {
+                continue;
+            }
             let (new_a, new_e, new_s) = account_coverage(c.init_sid, &c.path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
             let id = format!("witness_{:03}", witnesses.len() + 1);
             let target = action_names.get(c.ai as usize).cloned().unwrap_or_else(|| format!("action#{}", c.ai));
@@ -941,8 +1065,13 @@ pub fn run_witness(
         }
     }
 
-    let status = if pred_found { "found" } else { "unreachable" };
-    let exit_code = if pred_found { 0 } else { EXIT_UNREACHABLE };
+    let (status, exit_code) = if pred_found {
+        ("found", 0)
+    } else if complete {
+        ("unreachable", EXIT_UNREACHABLE)
+    } else {
+        ("truncated", EXIT_TRUNCATED)
+    };
     let mode = match (opts.pred.is_some(), opts.cover_actions, opts.cover_edges) {
         (true, false, false) => "pred",
         (false, true, false) => "cover-actions",
@@ -1202,9 +1331,15 @@ fn build_text_report(
     }
     if status == "unreachable" {
         o += &format!(
-            "No reachable witness found for predicate: {}{}\n",
+            "No reachable witness found for predicate: {}\n",
             opts.pred.as_deref().unwrap_or(""),
-            if complete { "" } else { " (search was truncated by -max-states/-max-depth)" }
+        );
+        return o;
+    }
+    if status == "truncated" {
+        o += &format!(
+            "Search truncated before finding witness for predicate: {} (reachability unknown; increase -max-states or -max-depth)\n",
+            opts.pred.as_deref().unwrap_or(""),
         );
         return o;
     }
@@ -1402,7 +1537,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
         }
         let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
-        let cfg = parse_config(&text)?;
+        let mut cfg = parse_config(&text)?;
+        // Default targeted witness search (-pred / -avoid) to exact concrete states so lossy
+        // VIEW or SYMMETRY reductions cannot hide or mis-evaluate predicates on concrete states.
+        if opts.pred.is_some() || opts.avoid.is_some() {
+            cfg.view = None;
+            cfg.symmetry = None;
+        }
         let model = build_model(&root_name, resolve, &cfg, host.clone())?;
         let pred_p = match opts.pred.as_deref() {
             Some(_) => Some(resolve_injected_pred(&model, PRED_DEF_NAME, "-pred")?),

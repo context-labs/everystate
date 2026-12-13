@@ -551,12 +551,19 @@ INVARIANT Small
     assert.equal(rNoInv.code, 0, rNoInv.out);
     assert.equal(JSON.parse(rNoInv.out).witnesses[0].hops, 3);
 
-    // With -max-depth 2 and -noinvariants: x = 3 is beyond depth 2 -> exit 20 with complete=false.
+    // With -max-depth 2 and -noinvariants: x = 3 is beyond depth 2 -> exit 21 (truncated, NOT proven unreachable).
     const rDepth = cli(['witness', '-json', '-noinvariants', '-max-depth', '2', '-pred', 'x = 3', 'BrokenInv.tla'], dir);
-    assert.equal(rDepth.code, 20, `expected exit 20 when truncated before target, got ${rDepth.code}: ${rDepth.out}`);
+    assert.equal(rDepth.code, 21, `expected exit 21 when truncated before target, got ${rDepth.code}: ${rDepth.out}`);
     const jDepth = JSON.parse(rDepth.out);
     assert.equal(jDepth.graph.complete, false);
-    assert.equal(jDepth.status, 'unreachable');
+    assert.equal(jDepth.status, 'truncated');
+
+    // With -max-states 2 and -noinvariants: truncated before target -> exit 21 (truncated, NOT exit 20 unreachable).
+    const rStates = cli(['witness', '-json', '-noinvariants', '-max-states', '2', '-pred', 'x = 3', 'BrokenInv.tla'], dir);
+    assert.equal(rStates.code, 21, `expected exit 21 when truncated by -max-states, got ${rStates.code}: ${rStates.out}`);
+    const jStates = JSON.parse(rStates.out);
+    assert.equal(jStates.graph.complete, false);
+    assert.equal(jStates.status, 'truncated');
 
     // Parse error in -pred -> exit 150.
     const rParse = cli(['witness', '-json', '-noinvariants', '-pred', 'x ===', 'BrokenInv.tla'], dir);
@@ -576,6 +583,59 @@ INVARIANT Small
     assert.equal(rHelp.code, 0);
     assert.ok(rHelp.out.includes('everystate witness'));
     assert.ok(!rHelp.out.includes('\u2014'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('witness: Flips with lossy VIEW W evaluates -pred/-avoid on exact states and validates every concrete trace', () => {
+  const dir = mkTmp('flips-view-w');
+  try {
+    const flipsSrc = fs.readFileSync(path.resolve(here, 'liveness/Flips.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), flipsSrc);
+    fs.writeFileSync(path.join(dir, 'Flips.cfg'), 'INIT Init\nNEXT Next\nVIEW W\n');
+
+    // 1) VIEW W hides y, yet -pred 'y = 1' is reachable via Flip in 1 hop.
+    const out1 = path.join(dir, 'out1');
+    const r1 = cli(['witness', '-json', '-pred', 'y = 1', '-out', out1, 'Flips.tla'], dir);
+    assert.equal(r1.code, 0, `expected exit 0 for reachable y=1 under VIEW W, got ${r1.code}: ${r1.out}`);
+    const j1 = JSON.parse(r1.out);
+    assert.equal(j1.status, 'found');
+    const w1 = j1.witnesses[0];
+    assert.equal(w1.steps[w1.steps.length - 1].state.y, 1);
+    assertAllConform(dir, 'Flips.tla', out1, 1);
+
+    // 2) -pred 'x = 1 /\ y = 0' -faults Inc,Alt must end in x=1, y=0 (not y=1) with 0 faults via Flip -> Both.
+    const out2 = path.join(dir, 'out2');
+    const r2 = cli(['witness', '-json', '-pred', 'x = 1 /\\ y = 0', '-faults', 'Inc,Alt', '-out', out2, 'Flips.tla'], dir);
+    assert.equal(r2.code, 0, r2.out);
+    const j2 = JSON.parse(r2.out);
+    assert.equal(j2.status, 'found');
+    const w2 = j2.witnesses[0];
+    const last2 = w2.steps[w2.steps.length - 1].state;
+    assert.equal(last2.x, 1);
+    assert.equal(last2.y, 0, `final state must satisfy y=0, got ${JSON.stringify(w2.steps)}`);
+    assert.equal(w2.faults, 0);
+    assert.deepEqual(w2.faultSteps, []);
+    assertAllConform(dir, 'Flips.tla', out2, 1);
+
+    // 3) -pred 'x = 1' -avoid 'y = 1' -faults Inc,Alt must never traverse y=1 and must pay 1 fault.
+    const out3 = path.join(dir, 'out3');
+    const r3 = cli(
+      ['witness', '-json', '-pred', 'x = 1', '-avoid', 'y = 1', '-faults', 'Inc,Alt', '-out', out3, 'Flips.tla'],
+      dir,
+    );
+    assert.equal(r3.code, 0, r3.out);
+    const j3 = JSON.parse(r3.out);
+    assert.equal(j3.status, 'found');
+    const w3 = j3.witnesses[0];
+    for (const st of w3.steps) {
+      assert.notEqual(st.state.y, 1, `witness violated -avoid y=1: ${JSON.stringify(w3.steps)}`);
+    }
+    assert.equal(w3.steps[w3.steps.length - 1].state.x, 1);
+    assert.equal(w3.faults, 1);
+    assert.equal(w3.faultSteps.length, 1);
+    assertAllConform(dir, 'Flips.tla', out3, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

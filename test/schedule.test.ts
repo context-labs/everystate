@@ -567,3 +567,48 @@ INVARIANT Bound
   assert.deepEqual(rst0, { index: 0, step: 0, state: { x: 0 } });
   st.free();
 });
+
+test('schedule: Flips with lossy VIEW V never exports impossible schedules and all schedules conform', () => {
+  const dir = mkTmp('flips-view-v');
+  try {
+    const flipsSrc = fs.readFileSync(path.resolve(here, 'liveness/Flips.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), flipsSrc);
+    fs.writeFileSync(path.join(dir, 'FlipsV.cfg'), 'INIT Init\nNEXT Next\nVIEW V\n');
+
+    const r = cli(['schedule', '-config', 'FlipsV.cfg', '-target', 'pairs', '-max-schedules', '200', '-json', 'Flips.tla'], dir);
+    assert.equal(r.code, 0, r.out + r.err);
+    const rep = JSON.parse(r.out) as ScheduleReport;
+    assert.equal(rep.complete, true);
+    assert.ok(rep.schedules.length > 0);
+
+    // Every exported schedule must conform concretely (no impossible Bump(1)->Bump(1) or Bump(2)->Bump(2)).
+    assertAllConform(dir, 'Flips.tla', 'FlipsV.cfg', rep.schedules);
+
+    const seenPairs = new Set<string>();
+    const fmtStep = (st: ExportedStep) =>
+      st.params && st.params.length > 0 ? `${st.action}(${st.params.join(',')})` : st.action;
+    for (const s of rep.schedules) {
+      for (let i = 0; i + 1 < s.steps.length; i++) {
+        const pair = `${fmtStep(s.steps[i])}->${fmtStep(s.steps[i + 1])}`;
+        seenPairs.add(pair);
+        assert.notEqual(pair, 'Bump(1)->Bump(1)', `impossible pair exported in ${s.id}`);
+        assert.notEqual(pair, 'Bump(2)->Bump(2)', `impossible pair exported in ${s.id}`);
+      }
+    }
+    assert.equal(rep.coverage.covered, seenPairs.size);
+    assert.equal(rep.coverage.covered, rep.coverage.total);
+    assert.ok(seenPairs.has('Bump(1)->Clear'), 'exact search should discover Bump(1)->Clear');
+    assert.ok(seenPairs.has('Bump(1)->Bump(2)'), 'exact search should discover Bump(1)->Bump(2)');
+
+    // Also verify -target actions and -target boundaries conform 100%.
+    for (const tgt of ['actions', 'boundaries']) {
+      const rt = cli(['schedule', '-config', 'FlipsV.cfg', '-target', tgt, '-json', 'Flips.tla'], dir);
+      assert.equal(rt.code, 0, rt.out + rt.err);
+      const rept = JSON.parse(rt.out) as ScheduleReport;
+      assert.equal(rept.coverage.covered, rept.coverage.total);
+      assertAllConform(dir, 'Flips.tla', 'FlipsV.cfg', rept.schedules);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
