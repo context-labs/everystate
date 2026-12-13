@@ -1,5 +1,0 @@
----
-"everystate": patch
----
-
-Three messages now read as current TLC's. A violated temporal property is named: `Temporal property Live was violated.`, or `Temporal properties A, B, and C were violated.` when the counterexample violates several (the Java stand-in keeps the unnamed line of TLC 2.19, and `-json` gives the first name as before). A step by an operator of an instance is named and located as TLC does, at the INSTANCE statement (`<I!Step line 4, col 1 to line 4, col 31 of module Outer>`), and so is a step by a conjunction list with one item (`N == /\ A` is a step of `N`, from the bullet); this also changes the names in `-dump dot,actionlabels`, in the `-json` trace, in `TLCGet("spec")`, in `TLCExt!CounterExample` and in the message about a successor state that is not completely specified, while `conform` goes on matching and showing the inner action names. In `-tool` mode the message for a counterexample state that cannot be found again under a VIEW has TLC's nested message 2117. State counts and verdicts are unchanged.

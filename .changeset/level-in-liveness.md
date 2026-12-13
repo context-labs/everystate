@@ -1,5 +1,0 @@
----
-"everystate": patch
----
-
-A temporal property or fairness condition that reads `TLCGet("level")` now gets the exit status and the state counts of TLC (with one worker; without a VIEW), with any number of workers: `<>(TLCGet("level") = 4)` on a ring of four states with weak fairness holds, where it was reported violated. TLC takes the level from the state it holds while it builds its liveness graph, so such a formula is checked on that graph. The counterexample is chosen as TLC chooses it on that graph (on the test model TLC prints the same one whatever `-fp` is in 46 violated configurations, and it is the one printed here in all 46; elsewhere TLC's depends on `-fp`), and the message says "Temporal properties were violated." where the states printed do not violate the property at the levels they have there, as TLC's does. Inside `ENABLED`, `TLCGet("level")'` is 1 as in TLC. Under SYMMETRY and in simulation such a formula is read as before, and models whose temporal formulas do not read the level are checked as before.
