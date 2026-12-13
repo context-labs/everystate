@@ -179,12 +179,21 @@ export interface StepperInput {
   config: string;
   print?: (line: string) => void;
 }
+export interface StepperInitOptions {
+  index?: number;
+  filter?: Record<string, unknown>;
+  limit?: number;
+  offset?: number;
+}
 export interface StepperInitState {
   index: number;
   state: Record<string, unknown>;
 }
 export interface StepperInitResult {
   initStates: StepperInitState[];
+  initCount: number;
+  matchedCount: number;
+  truncated: boolean;
   selectedIndex: number;
   vars: string[];
   actions: string[];
@@ -233,7 +242,7 @@ export interface StepperTraceStep {
   state: Record<string, unknown>;
 }
 export class Stepper {
-  init(index?: number): StepperInitResult;
+  init(indexOrOpts?: number | StepperInitOptions): StepperInitResult;
   enabled(): StepperEnabledResult;
   step(opts: StepperStepOptions): StepperStepResult;
   checkInvariants(state?: Record<string, unknown>): StepperInvariantsResult;

@@ -872,7 +872,8 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
     let sources: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![]));
     let cfg_text: RefCell<String> = RefCell::new(String::new());
-    let resolve: SourceResolver = if workers > 1 {
+    let capture_sources = workers > 1 || save_graph.is_some();
+    let resolve: SourceResolver = if capture_sources {
         let sources = sources.clone();
         Box::new(move |name: &str| {
             let text = resolve(name);
@@ -1005,6 +1006,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         return if json { code } else { finish(code) };
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
+    let graph_digest = if save_graph.is_some() {
+        Some(crate::probe::compute_semantic_digest(&model, &cfg_text.borrow(), &sources.borrow()))
+    } else {
+        None
+    };
     let par = par_config(workers, &root_name, cfg_text.take(), sources.take());
     let store = match store_file.as_deref().map(open_store) {
         None => None,
@@ -1033,11 +1039,16 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     );
     model.ev.probe_active.set(false);
     let analysis = analyze_cfg.as_ref().map(|cfg| crate::analyze::build_report(&model, &res, Some(&checker), probe_table.as_deref(), cfg, false));
+    let mut write_errors: Vec<String> = vec![];
     if let (Some(cfg), Some(report)) = (&analyze_cfg, &analysis) {
         if let Some(path) = &cfg.out_file {
             host.make_parent(path);
             if let Err(e) = host.write_file(path, format!("{}\n", report.to_json().text()).as_bytes()) {
-                rep.msg(1000, 1, &format!("Failed to write the analysis report: {}", e));
+                let msg = format!("Failed to write the analysis report: {}", e);
+                if !json {
+                    rep.msg(1000, 1, &msg);
+                }
+                write_errors.push(msg);
             }
         }
     }
@@ -1048,8 +1059,13 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
     }
     if let Some(path) = &save_graph {
-        if let Err(e) = crate::probe::save_checker_graph(&model, &checker, res.status == "ok", path, &host) {
-            rep.msg(1000, 1, &format!("Failed to write the state graph: {}", e));
+        let digest = graph_digest.unwrap_or_default();
+        if let Err(e) = crate::probe::save_checker_graph(&model, &checker, res.status == "ok", digest, path, &host) {
+            let msg = format!("Failed to write the state graph: {}", e);
+            if !json {
+                rep.msg(1000, 1, &msg);
+            }
+            write_errors.push(msg);
         }
     }
     let mut code = exit_of(&res);
@@ -1060,6 +1076,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             }
         }
     }
+    if code == 0 && !write_errors.is_empty() {
+        code = 151;
+    }
     if json {
         // (a postcondition after a violation is evaluated for what it does; the result is the violation)
         crate::liveness::postconditions_after(&model, &res);
@@ -1069,6 +1088,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
         if let Some(report) = &analysis {
             o.insert_str(o.len() - 1, &format!(",\"analysis\":{}", report.to_json().text()));
+        }
+        if !write_errors.is_empty() {
+            let mut err_field = String::from(",\"writeError\":");
+            json_str(&write_errors.join("; "), &mut err_field);
+            o.insert_str(o.len() - 1, &err_field);
         }
         host.print(&format!("{}\n", o));
         return code;

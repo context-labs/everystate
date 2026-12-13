@@ -386,3 +386,83 @@ Inv == x < 4
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('explain: backward attractor excludes deadlocking alternatives when deadlock checking is enabled', () => {
+  const dir = mkTmp('pivot-deadlock');
+  try {
+    // Reproduces V.tla + Inv4:
+    // From (x=0, y=0):
+    //   A -> (x=1, y=0) -> B -> (x=2, y=0) violates Inv4 (x < 2)
+    //   C -> (x=4, y=0) has NO outgoing transition (deadlocks!)
+    //   Wait: also test a variant where a genuine Safe loop exists alongside C.
+    writeSpec(
+      dir,
+      'V',
+      `---- MODULE V ----
+EXTENDS Naturals
+VARIABLES x, y
+
+Init == x = 0 /\\ y = 0
+
+A == x = 0 /\\ y = 0 /\\ x' = 1 /\\ y' = 0
+B == x = 1 /\\ y = 0 /\\ x' = 2 /\\ y' = 1
+C == x = 0 /\\ y = 0 /\\ x' = 4 /\\ y' = 0
+
+Next == A \\/ B \\/ C
+Inv4 == y < 1
+====
+`,
+      'INIT Init\nNEXT Next\nINVARIANT Inv4\n',
+    );
+
+    // With deadlock checking enabled (default): C -> (x=4, y=0) deadlocks, so it is NOT a safe alternative!
+    // Every path from Init either violates Inv4 or deadlocks -> Init is doomed (pivotStep = 0), no safeAlternatives.
+    const rDead = cli(['explain', '-json', 'V.tla'], dir);
+    assert.ok(rDead.code === 11 || rDead.code === 12, rDead.out);
+    const jDead = JSON.parse(rDead.out);
+    const badAlts = jDead.pivot.safeAlternatives.map((a: any) => a.baseAction);
+    assert.ok(!badAlts.includes('C'), `deadlocking action C must not be recommended as safe: ${JSON.stringify(jDead.pivot)}`);
+    assert.equal(jDead.pivotStep, 0);
+
+    // With -deadlock (deadlock checking disabled): C is legitimate termination, so C IS a safe alternative!
+    const rNoDead = cli(['explain', '-deadlock', '-json', 'V.tla'], dir);
+    assert.equal(rNoDead.code, 12, rNoDead.out);
+    const jNoDead = JSON.parse(rNoDead.out);
+    const noDeadAlts = jNoDead.pivot.safeAlternatives.map((a: any) => a.baseAction);
+    assert.ok(noDeadAlts.includes('C'), `with -deadlock, C should be a safe alternative: ${JSON.stringify(jNoDead.pivot)}`);
+
+    // Variant with a genuine non-deadlocking Safe action alongside deadlocking C:
+    // Pivot is step 1 (A), safeAlternatives must include Safe and exclude C.
+    writeSpec(
+      dir,
+      'VWithSafe',
+      `---- MODULE VWithSafe ----
+EXTENDS Naturals
+VARIABLES x, y
+
+Init == x = 0 /\\ y = 0
+
+A == x = 0 /\\ y = 0 /\\ x' = 1 /\\ y' = 0
+B == x = 1 /\\ y = 0 /\\ x' = 2 /\\ y' = 1
+C == x = 0 /\\ y = 0 /\\ x' = 4 /\\ y' = 0
+Safe == x = 0 /\\ y = 0 /\\ x' = 3 /\\ y' = 0
+LoopSafe == x = 3 /\\ y = 0 /\\ UNCHANGED <<x, y>>
+
+Next == A \\/ B \\/ C \\/ Safe \\/ LoopSafe
+Inv4 == y < 1
+====
+`,
+      'INIT Init\nNEXT Next\nINVARIANT Inv4\n',
+    );
+    const rMixed = cli(['explain', '-json', 'VWithSafe.tla'], dir);
+    assert.ok(rMixed.code === 11 || rMixed.code === 12, rMixed.out);
+    const jMixed = JSON.parse(rMixed.out);
+    if (jMixed.status === 'invariant') {
+      const mixedAlts = jMixed.pivot.safeAlternatives.map((a: any) => a.baseAction);
+      assert.ok(mixedAlts.includes('Safe'), `expected Safe in safeAlternatives: ${JSON.stringify(mixedAlts)}`);
+      assert.ok(!mixedAlts.includes('C'), `deadlocking C must be excluded from safeAlternatives: ${JSON.stringify(mixedAlts)}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

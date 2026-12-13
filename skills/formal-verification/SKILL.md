@@ -226,6 +226,30 @@ Error: Invariant ChargedAtMostOnce is violated by the recorded behaviour at line
 - A pass covers the runs recorded, on the variables logged. It is a test, not a proof: keep it in
   CI next to the model check, fed by an integration test that exercises retries and failures.
 
+## Extended analysis, debugging, and oracle subcommands
+
+Beyond standard TLC checking and `conform`, `everystate` provides subcommands for counterexample explanation, graph probing, spec diffing, witness synthesis, DST scheduling, live stepping, test-suite auditing, and spec-to-code bridging. All subcommands support `-json` for machine-readable output.
+
+| Command | Purpose |
+|---|---|
+| `everystate explain [-shrink] [-json] Spec.tla` | Explains counterexamples with structural nested state deltas (also via `everystate -difftrace`), cone-of-influence (COI) backward slicing, deadlock-aware backward-attractor causal pivot (point of no return + safe alternatives), and greedy `CONSTANTS` bound shrinking (`-shrink`). |
+| `everystate probe --build G.db Spec.tla` / `everystate -save-graph G.db Spec.tla` | Builds a canonical SQLite state graph (requires `--features sqlite`) storing a SHA-256 semantic digest over loaded spec sources, `.cfg`, checker version, and active reduction flags. Refuses to overwrite unrelated SQLite databases. |
+| `everystate probe [-stats] [-inv "E"] [-inductive "E"] G.db [Spec.tla]` | Queries a saved graph offline: variable bounds and dead actions (`-stats`, tracking expanded vs unexpanded frontier vs terminal states), batch candidate invariant screening with vacuity checks and shortest BFS traces (`-inv`), and 1-step graph inductiveness (`-inductive`). Rejects stale/mismatched graphs unless `--ignore-digest` / `--force` is passed. |
+| `everystate diff Old.tla New.tla` | Semantic spec diff across isolated checks: reachable state delta, refinement modulo stuttering, action liveness delta, and safety/deadlock regressions. |
+| `everystate witness [-pred "E"] [-avoid "E"] [-faults A,B] [-cover-actions] [-cover-edges] Spec.tla` | Synthesizes shortest witness traces reaching a state predicate, avoiding states, minimizing fault actions before hop count, or generating minimal covering trace suites. |
+| `everystate schedule [-target actions\|pairs\|boundaries] [-faults A,B] Spec.tla` | Exports deterministic interleaving and fault schedules for deterministic simulation testing (DST) harnesses. |
+| `everystate stepper Spec.tla` (and WASM `createStepper`) | Runs a live stateful TLA+ oracle over newline-delimited stdin/stdout JSON-RPC (`init` with `filter`/`limit`/`offset` paging, `enabled`, `step`, `checkInvariants`, `state`, `reset`, `trace`, `quit`). `Print`/`PrintT` output is isolated from stdout framing and `step` is atomic on invariant evaluation errors. |
+| `everystate audit -traces DIR Spec.tla` | Audits a test-trace suite against the spec: dead/vacuous tests, dead actions, behavioral subsumption set cover, coverage-gap witnesses, and spec mutation testing. |
+| `everystate -analyze[=MODE] [-analyze-strict] [-analyze-out F.json] Spec.tla` / `everystate analyze-sweep -configs c1.cfg,c2.cfg Spec.tla` | Runs static and dynamic spec quality and dead-code analysis (`-analyze-strict` exits 15 on non-caveated findings); `analyze-sweep` runs across multiple `.cfg` bounds and upgrades persistent findings to `sweep_confirmed`. |
+| `everystate bridge -analysis A.json [options]` | 3-way join of spec analysis, code anchors (`@code` / `-map`), trace coverage, and LCOV to classify dead-code candidates, defensive code, untested branches, and spec/code divergence. |
+
+### Fail-closed evidence caveats
+
+- **Bounded and truncated graphs**: When `-max-states` or `-max-depth` stops BFS early, reports mark `graphComplete: false` / `complete: false` and emit caveats. Non-doomed states and safe alternatives in `explain` are relative to the explored graph, and `probe -stats` counts unexpanded frontier states separately from terminal states.
+- **Graph inductiveness vs universal inductiveness**: `everystate probe -inductive` checks 1-step inductiveness over the stored reachable graph (`inductiveOnGraph`: `Init => Inv` and `Inv /\ Next => Inv'` on saved and frontier states). Passing `inductiveOnGraph` does NOT prove universal inductiveness over arbitrary unreachable states.
+- **Stale graphs and reductions**: `probe` fails closed on semantic digest mismatches (spec, `.cfg`, version, or reduction changes) unless `--ignore-digest` / `--force` is explicitly supplied. `VIEW` and `SYMMETRY` abstractions represent quotient states/orbits and only cover safety properties.
+- **Finite trace limits**: `conform` and `audit` check finite recorded runs; they do not prove temporal/liveness properties (`<>`, `~>`, fairness), which require exhaustive model checking.
+
 ## A `.cfg` in brief
 
 ```

@@ -17,14 +17,16 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-      - run: cargo build --release
-      - run: sh wasm/build.sh
-      - run: npm test
-      - name: The SQLite state store (an optional cargo feature)
+      - name: Verify default (no-sqlite) build compiles
+        run: cargo check --release
+      - name: Build native binary and run Rust unit tests with sqlite feature
         run: |
-          cargo test --release --features sqlite
           cargo build --release --features sqlite
-          node --experimental-strip-types --no-warnings --test test/store.test.ts
+          cargo test --release --features sqlite
+      - name: Build WebAssembly library
+        run: sh wasm/build.sh
+      - name: Run full Node test suite (including probe, stepper, store, and WASM tests)
+        run: npm test
       - name: Example spec reports the invariant violation
         run: |
           set +e

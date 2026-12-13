@@ -8,12 +8,63 @@ use crate::checker::{CheckOptions, Checker, LnCheck};
 use crate::cli::{basename, dirname, file_resolver, path_join, path_resolve, setup_error_json};
 use crate::conform::{matches as json_matches_val, parse_json, to_json, Json};
 use crate::eval::{StateData, StateRef};
-use crate::host::HostRef;
+use crate::host::{Host, HostRef};
 use crate::intern::{err, is_model_value, name_str, str_id, Fail, R};
 use crate::model::{build_model, Action, Model};
-use crate::value::{make_fcn_from_pairs, make_record, mk_set, val_eq, TupleV, Value};
+use crate::value::{make_fcn_from_pairs, make_record, mk_set, val_eq, value_word, TupleV, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+
+const DEFAULT_INIT_LIMIT: usize = 256;
+
+struct CaptureHost {
+    inner: HostRef,
+    prints: Rc<RefCell<Vec<String>>>,
+}
+
+impl Host for CaptureHost {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn remove_file(&self, path: &str) -> Result<(), String> {
+        self.inner.remove_file(path)
+    }
+    fn make_parent(&self, path: &str) {
+        self.inner.make_parent(path)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.inner.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        let line = s.strip_suffix('\n').unwrap_or(s);
+        self.prints.borrow_mut().push(line.to_string());
+    }
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, String> {
+        self.inner.list_dir(path)
+    }
+    fn cwd(&self) -> String {
+        self.inner.cwd()
+    }
+    fn install(&self) -> String {
+        self.inner.install()
+    }
+}
 
 pub const USAGE: &str = concat!(
     "everystate stepper - live stateful TLA+ oracle over stdin/stdout JSON-RPC\n\n",
@@ -33,6 +84,7 @@ pub struct Stepper {
     current: Option<StateRef>,
     history: Vec<(Option<usize>, StateRef)>,
     cached_enabled: Option<Vec<(usize, StateRef)>>,
+    prints: Option<Rc<RefCell<Vec<String>>>>,
 }
 
 fn state_to_json(model: &Model, s: &StateRef) -> Json {
@@ -48,6 +100,52 @@ fn state_to_json(model: &Model, s: &StateRef) -> Json {
 
 fn states_equal(nvars: usize, a: &StateRef, b: &StateRef) -> bool {
     (0..nvars).all(|i| matches!(val_eq(&a.get(i), &b.get(i)), Ok(true)))
+}
+
+fn state_hash(nvars: usize, s: &StateRef) -> u64 {
+    let mut h = 0x243F_6A88_85A3_08D3u64;
+    for i in 0..nvars {
+        let w = value_word(&s.get(i)).unwrap_or(0);
+        let mut x = w ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = h.wrapping_add(x ^ (x >> 31));
+    }
+    h
+}
+
+fn parse_nonneg_u64(j: &Json, field: &str) -> Result<u64, String> {
+    match j {
+        Json::Int(n) if *n >= 0 => Ok(*n as u64),
+        Json::Int(_) => Err(format!("\"{}\" must be a nonnegative integer", field)),
+        _ => Err(format!("\"{}\" must be a nonnegative integer", field)),
+    }
+}
+
+fn parse_bounded_index(j: &Json, field: &str, max_len: usize, empty_err: Option<&str>, kind: &str) -> Result<usize, String> {
+    let raw = parse_nonneg_u64(j, field)?;
+    if max_len == 0 {
+        if let Some(msg) = empty_err {
+            return Err(msg.to_string());
+        }
+        return Err(format!("{} index {} out of range (empty)", kind, raw));
+    }
+    if raw >= max_len as u64 {
+        return Err(format!("{} index {} out of range (0..{})", kind, raw, max_len));
+    }
+    usize::try_from(raw).map_err(|_| format!("{} index {} out of range (0..{})", kind, raw, max_len))
+}
+
+fn parse_nonneg_usize_opt(params: Option<&Json>, field: &str, default: usize) -> Result<usize, String> {
+    match params.and_then(|p| p.get(field)) {
+        None | Some(Json::Null) => Ok(default),
+        Some(j) => {
+            let raw = parse_nonneg_u64(j, field)?;
+            usize::try_from(raw).map_err(|_| format!("\"{}\" value {} exceeds maximum supported integer", field, raw))
+        }
+    }
 }
 
 fn fail_msg(e: &Fail) -> String {
@@ -181,6 +279,14 @@ fn json_to_state(model: &Model, j: &Json, hint: Option<&StateRef>) -> Result<Sta
 impl Stepper {
     /// Creates a new stepper owning one `Model` and one `Checker` for the entire session.
     pub fn new(model: Model) -> Result<Stepper, String> {
+        Self::new_internal(model, None)
+    }
+
+    fn new_with_prints(model: Model, prints: Rc<RefCell<Vec<String>>>) -> Result<Stepper, String> {
+        Self::new_internal(model, Some(prints))
+    }
+
+    fn new_internal(model: Model, prints: Option<Rc<RefCell<Vec<String>>>>) -> Result<Stepper, String> {
         // Leak Model to obtain &'static Model so Checker<'static> can live inside Stepper
         // with zero unsafe code (matching ARCHITECTURE.md's "One check per process" design).
         let model: &'static Model = Box::leak(Box::new(model));
@@ -206,6 +312,7 @@ impl Stepper {
         };
         let nvars = model.vars.len();
         let mut init_states: Vec<StateRef> = vec![];
+        let mut init_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
         for s in raw_inits {
             let mut ok = true;
             for c in &model.constraints {
@@ -217,8 +324,12 @@ impl Stepper {
             if !ok {
                 continue;
             }
-            if !init_states.iter().any(|prev| states_equal(nvars, prev, &s)) {
+            let h = state_hash(nvars, &s);
+            let bucket = init_buckets.entry(h).or_default();
+            if !bucket.iter().any(|&idx| states_equal(nvars, &init_states[idx], &s)) {
+                let idx = init_states.len();
                 init_states.push(s);
+                bucket.push(idx);
             }
         }
         Ok(Stepper {
@@ -228,22 +339,26 @@ impl Stepper {
             current: None,
             history: vec![],
             cached_enabled: None,
+            prints,
         })
     }
 
     fn parse_index(params: Option<&Json>, max_len: usize) -> Result<usize, String> {
-        let idx = match params.and_then(|p| p.get("index")) {
-            None | Some(Json::Null) => 0usize,
-            Some(Json::Int(n)) if *n >= 0 => *n as usize,
-            Some(_) => return Err("\"index\" must be a nonnegative integer".into()),
-        };
-        if max_len == 0 {
-            return Err("specification has no initial states".into());
+        match params.and_then(|p| p.get("index")) {
+            None | Some(Json::Null) => {
+                if max_len == 0 {
+                    return Err("specification has no initial states".into());
+                }
+                Ok(0)
+            }
+            Some(j) => parse_bounded_index(
+                j,
+                "index",
+                max_len,
+                Some("specification has no initial states"),
+                "initial state",
+            ),
         }
-        if idx >= max_len {
-            return Err(format!("initial state index {} out of range (0..{})", idx, max_len));
-        }
-        Ok(idx)
     }
 
     fn compute_enabled(&mut self) -> Result<&[(usize, StateRef)], String> {
@@ -258,6 +373,7 @@ impl Stepper {
                 .map_err(|e| fail_msg(&e))?;
             let nvars = self.model.vars.len();
             let mut transitions: Vec<(usize, StateRef)> = vec![];
+            let mut buckets: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
             'next: for (t, ai) in succs.into_iter().zip(acts) {
                 for c in &self.model.constraints {
                     if !self.checker.eval_pred(c, &t, None).map_err(|e| fail_msg(&e))? {
@@ -274,11 +390,15 @@ impl Stepper {
                     }
                 }
                 let ai_u = ai as usize;
-                if !transitions
+                let h = state_hash(nvars, &t);
+                let bucket = buckets.entry((ai_u, h)).or_default();
+                if !bucket
                     .iter()
-                    .any(|(prev_ai, prev_st)| *prev_ai == ai_u && states_equal(nvars, prev_st, &t))
+                    .any(|&idx| states_equal(nvars, &transitions[idx].1, &t))
                 {
+                    let idx = transitions.len();
                     transitions.push((ai_u, t));
+                    bucket.push(idx);
                 }
             }
             self.cached_enabled = Some(transitions);
@@ -302,24 +422,92 @@ impl Stepper {
     }
 
     pub fn op_init(&mut self, params: Option<&Json>) -> Result<Json, String> {
-        let idx = Self::parse_index(params, self.init_states.len())?;
+        let filter_fields: Option<Vec<(usize, &Json)>> = match params.and_then(|p| p.get("filter")) {
+            None | Some(Json::Null) => None,
+            Some(Json::Obj(entries)) => {
+                let mut fields = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let Some(vi) = self.model.vars.iter().position(|d| &*name_str(d.name) == k.as_str()) else {
+                        return Err(format!("unknown variable \"{}\" in filter", k));
+                    };
+                    fields.push((vi, v));
+                }
+                Some(fields)
+            }
+            Some(_) => return Err("\"filter\" must be a JSON object".into()),
+        };
+
+        let limit = parse_nonneg_usize_opt(params, "limit", DEFAULT_INIT_LIMIT)?;
+        let offset = parse_nonneg_usize_opt(params, "offset", 0)?;
+
+        let explicit_idx = match params.and_then(|p| p.get("index")) {
+            None | Some(Json::Null) => None,
+            Some(j) => Some(parse_bounded_index(
+                j,
+                "index",
+                self.init_states.len(),
+                Some("specification has no initial states"),
+                "initial state",
+            )?),
+        };
+
+        if self.init_states.is_empty() {
+            return Err("specification has no initial states".into());
+        }
+
+        let state_matches = |st: &StateRef| -> bool {
+            match &filter_fields {
+                None => true,
+                Some(fs) => fs.iter().all(|(vi, jv)| json_matches_val(jv, &st.get(*vi))),
+            }
+        };
+
+        let matching_indices: Vec<usize> = match &filter_fields {
+            None => (0..self.init_states.len()).collect(),
+            Some(_) => self
+                .init_states
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| if state_matches(s) { Some(i) } else { None })
+                .collect(),
+        };
+
+        let idx = match explicit_idx {
+            Some(i) => {
+                if !state_matches(&self.init_states[i]) {
+                    return Err(format!("initial state index {} does not match \"filter\"", i));
+                }
+                i
+            }
+            None => {
+                if matching_indices.is_empty() {
+                    return Err("no initial state matches \"filter\"".into());
+                }
+                matching_indices[0]
+            }
+        };
+
         let chosen = self.init_states[idx].clone();
         self.current = Some(chosen.clone());
         self.history.clear();
         self.history.push((None, chosen));
         self.cached_enabled = None;
 
-        let init_arr: Vec<Json> = self
-            .init_states
+        let init_count = self.init_states.len();
+        let matched_count = matching_indices.len();
+        let init_arr: Vec<Json> = matching_indices
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
+            .skip(offset)
+            .take(limit)
+            .map(|&i| {
                 Json::Obj(vec![
                     ("index".into(), Json::Int(i as i64)),
-                    ("state".into(), state_to_json(self.model, s)),
+                    ("state".into(), state_to_json(self.model, &self.init_states[i])),
                 ])
             })
             .collect();
+        let truncated = offset.saturating_add(init_arr.len()) < matched_count;
+
         let vars: Vec<Json> = self
             .model
             .vars
@@ -341,6 +529,9 @@ impl Stepper {
 
         Ok(Json::Obj(vec![
             ("initStates".into(), Json::Arr(init_arr)),
+            ("initCount".into(), Json::Int(init_count as i64)),
+            ("matchedCount".into(), Json::Int(matched_count as i64)),
+            ("truncated".into(), Json::Bool(truncated)),
             ("selectedIndex".into(), Json::Int(idx as i64)),
             ("vars".into(), Json::Arr(vars)),
             ("actions".into(), Json::Arr(actions)),
@@ -389,17 +580,8 @@ impl Stepper {
         let transitions = self.compute_enabled()?.to_vec();
 
         let chosen = if let Some(idx_j) = p.get("index").filter(|v| !matches!(v, Json::Null)) {
-            let Json::Int(idx) = idx_j else {
-                return Err("\"index\" must be an integer".into());
-            };
-            if *idx < 0 || (*idx as usize) >= transitions.len() {
-                return Err(format!(
-                    "transition index {} out of range (enabled count: {})",
-                    idx,
-                    transitions.len()
-                ));
-            }
-            transitions[*idx as usize].clone()
+            let idx = parse_bounded_index(idx_j, "index", transitions.len(), None, "transition")?;
+            transitions[idx].clone()
         } else if let Some(act_j) = p.get("action").filter(|v| !matches!(v, Json::Null)) {
             let Json::Str(act_name) = act_j else {
                 return Err("\"action\" must be a string".into());
@@ -451,11 +633,10 @@ impl Stepper {
         };
 
         let (chosen_ai, chosen_state) = chosen;
+        let violated = self.eval_invariants(&chosen_state)?;
         self.current = Some(chosen_state.clone());
         self.history.push((Some(chosen_ai), chosen_state.clone()));
         self.cached_enabled = None;
-
-        let violated = self.eval_invariants(&chosen_state)?;
         let invariants_ok = violated.is_empty();
         let step_num = self.history.len() - 1;
         let a = &model.actions[chosen_ai];
@@ -579,8 +760,9 @@ impl Stepper {
         let params = req.get("params");
 
         if method == "quit" {
+            let captured = self.drain_prints();
             return (
-                ok_resp(id, Json::Obj(vec![("quit".into(), Json::Bool(true))])),
+                ok_resp(id, Json::Obj(vec![("quit".into(), Json::Bool(true))]), captured),
                 true,
             );
         }
@@ -596,29 +778,47 @@ impl Stepper {
             other => Err(format!("unknown method \"{}\"", other)),
         };
 
+        let captured = self.drain_prints();
         match res {
-            Ok(val) => (ok_resp(id, val), false),
-            Err(msg) => (err_resp(id, &msg), false),
+            Ok(val) => (ok_resp(id, val, captured), false),
+            Err(msg) => (err_resp_with_prints(id, &msg, captured), false),
+        }
+    }
+
+    fn drain_prints(&self) -> Vec<String> {
+        match &self.prints {
+            Some(buf) => std::mem::take(&mut *buf.borrow_mut()),
+            None => vec![],
         }
     }
 }
 
-fn ok_resp(id: Json, result: Json) -> String {
-    Json::Obj(vec![
+fn ok_resp(id: Json, result: Json, prints: Vec<String>) -> String {
+    let mut fields = vec![
         ("id".into(), id),
         ("ok".into(), Json::Bool(true)),
         ("result".into(), result),
-    ])
-    .text()
+    ];
+    if !prints.is_empty() {
+        fields.push(("prints".into(), Json::Arr(prints.into_iter().map(Json::Str).collect())));
+    }
+    Json::Obj(fields).text()
 }
 
-fn err_resp(id: Json, message: &str) -> String {
-    Json::Obj(vec![
+fn err_resp_with_prints(id: Json, message: &str, prints: Vec<String>) -> String {
+    let mut fields = vec![
         ("id".into(), id),
         ("ok".into(), Json::Bool(false)),
         ("error".into(), Json::Str(message.to_string())),
-    ])
-    .text()
+    ];
+    if !prints.is_empty() {
+        fields.push(("prints".into(), Json::Arr(prints.into_iter().map(Json::Str).collect())));
+    }
+    Json::Obj(fields).text()
+}
+
+fn err_resp(id: Json, message: &str) -> String {
+    err_resp_with_prints(id, message, vec![])
 }
 
 pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 {
@@ -679,9 +879,14 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             cfg_path = in_dir;
         }
     }
+    let prints_buf: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
+    let isolated_host: HostRef = Rc::new(CaptureHost {
+        inner: host.clone(),
+        prints: prints_buf.clone(),
+    });
     let mut libs = vec![dir];
     libs.extend(library_paths.iter().cloned());
-    let resolve = file_resolver(host.clone(), libs, Rc::new(RefCell::new(vec![])));
+    let resolve = file_resolver(isolated_host.clone(), libs, Rc::new(RefCell::new(vec![])));
     let setup: R<Model> = (|| {
         if !host.exists(&cfg_path) {
             return err(
@@ -691,7 +896,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
         let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
         let cfg = parse_config(&text)?;
-        build_model(&root_name, resolve, &cfg, host.clone())
+        build_model(&root_name, resolve, &cfg, isolated_host.clone())
     })();
 
     let model = match setup {
@@ -703,7 +908,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         }
     };
 
-    let mut stepper = match Stepper::new(model) {
+    let mut stepper = match Stepper::new_with_prints(model, prints_buf) {
         Ok(s) => s,
         Err(msg) => {
             host.print(&format!("{}\n", err_resp(Json::Null, &msg)));
