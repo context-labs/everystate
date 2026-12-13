@@ -1506,15 +1506,26 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// Returns true if this finding has zero caveats (strictly excludes bounded_model and all other caveats).
+    pub fn is_non_caveated(&self) -> bool {
+        self.kind != "unexercised_in_partial_run" && self.caveats.is_empty()
+    }
+
     /// Returns true if this finding is actionable under `-analyze-strict` (no disqualifying caveats).
     pub fn is_strict_actionable(&self) -> bool {
-        if self.kind == "unexercised_in_partial_run" {
+        if self.kind == "unexercised_in_partial_run" || self.kind == "init_parameter_variable" {
             return false;
         }
         !self.caveats.iter().any(|c| {
             matches!(
                 c.as_str(),
-                "symmetry_reduction" | "view_lossy" | "constraint_truncated" | "pcal_generated" | "partial_run" | "simulated"
+                "symmetry_reduction"
+                    | "view_lossy"
+                    | "constraint_truncated"
+                    | "pcal_generated"
+                    | "partial_run"
+                    | "simulated"
+                    | "non_distinct_configs"
             )
         })
     }
@@ -1598,10 +1609,12 @@ impl AnalysisReport {
 
     pub fn to_json(&self) -> Json {
         let count_kind = |k: &str| self.findings.iter().filter(|f| f.kind == k).count() as i64;
-        let non_caveated = self.findings.iter().filter(|f| f.is_strict_actionable()).count() as i64;
+        let non_caveated = self.findings.iter().filter(|f| f.is_non_caveated()).count() as i64;
+        let strict_eligible = self.findings.iter().filter(|f| f.is_strict_actionable()).count() as i64;
         let summary = Json::Obj(vec![
             ("totalFindings".into(), Json::Int(self.findings.len() as i64)),
             ("nonCaveatedFindings".into(), Json::Int(non_caveated)),
+            ("strictEligibleFindings".into(), Json::Int(strict_eligible)),
             ("probes".into(), Json::Int(self.total_probes as i64)),
             ("coveredProbes".into(), Json::Int(self.covered_probes as i64)),
             ("deadActions".into(), Json::Int(count_kind("dead_action"))),
@@ -1624,6 +1637,7 @@ impl AnalysisReport {
                     count_kind("dead_variable_unread")
                         + count_kind("ghost_only_variable")
                         + count_kind("static_constant_variable")
+                        + count_kind("init_parameter_variable")
                         + count_kind("dynamically_constant_variable")
                         + count_kind("init_only_variable"),
                 ),
@@ -2300,28 +2314,59 @@ pub fn build_report(
                     });
                 }
                 if static_constant {
-                    var_static_findings.push(Finding {
-                        id: finding_id("static_constant_variable", &vmod, &vloc, &vname),
-                        kind: "static_constant_variable".to_string(),
-                        original_kind: None,
-                        category: "vars".to_string(),
-                        severity: "info".to_string(),
-                        confidence: "exact".to_string(),
-                        caveats: static_caveats,
-                        module: vmod.clone(),
-                        loc: vloc,
-                        head_loc: vloc,
-                        owner: vname.clone(),
-                        probe_id: None,
-                        probe_anchor: None,
-                        probe_kind: None,
-                        message: format!(
-                            "Variable '{}' is never mutated in any Next action (only UNCHANGED or self-copy)",
-                            vname
-                        ),
-                        counters: None,
-                        is_static: true,
-                    });
+                    let is_init_param = states_observed > 0 && (distinct_values > 1 || distinct_overflow);
+                    if is_init_param {
+                        let count_label = if distinct_overflow {
+                            format!(">{}", MAX_DISTINCT_SAMPLE)
+                        } else {
+                            distinct_values.to_string()
+                        };
+                        var_static_findings.push(Finding {
+                            id: finding_id("init_parameter_variable", &vmod, &vloc, &vname),
+                            kind: "init_parameter_variable".to_string(),
+                            original_kind: None,
+                            category: "vars".to_string(),
+                            severity: "info".to_string(),
+                            confidence: "exact".to_string(),
+                            caveats: static_caveats,
+                            module: vmod.clone(),
+                            loc: vloc,
+                            head_loc: vloc,
+                            owner: vname.clone(),
+                            probe_id: None,
+                            probe_anchor: None,
+                            probe_kind: None,
+                            message: format!(
+                                "Variable '{}' takes {} distinct value(s) across Init and is never mutated in Next (input parameter)",
+                                vname, count_label
+                            ),
+                            counters: None,
+                            is_static: true,
+                        });
+                    } else {
+                        var_static_findings.push(Finding {
+                            id: finding_id("static_constant_variable", &vmod, &vloc, &vname),
+                            kind: "static_constant_variable".to_string(),
+                            original_kind: None,
+                            category: "vars".to_string(),
+                            severity: "info".to_string(),
+                            confidence: "exact".to_string(),
+                            caveats: static_caveats,
+                            module: vmod.clone(),
+                            loc: vloc,
+                            head_loc: vloc,
+                            owner: vname.clone(),
+                            probe_id: None,
+                            probe_anchor: None,
+                            probe_kind: None,
+                            message: format!(
+                                "Variable '{}' is never mutated in any Next action (only UNCHANGED or self-copy)",
+                                vname
+                            ),
+                            counters: None,
+                            is_static: true,
+                        });
+                    }
                 }
             }
         }
@@ -2607,6 +2652,7 @@ pub fn trace_coverage_json(model: &Model, trace_path: &str, status: &str, steps:
         ("spec".into(), Json::Str(model.root_name.clone())),
         ("trace".into(), Json::Str(trace_path.to_string())),
         ("status".into(), Json::Str(status.to_string())),
+        ("ok".into(), Json::Bool(status == "conforms")),
         ("steps".into(), Json::Int(transition_steps)),
         ("probes".into(), Json::Arr(table.probes_json())),
     ])
@@ -2667,8 +2713,21 @@ fn set_obj_field(obj: &mut Vec<(String, Json)>, key: &str, val: Json) {
     }
 }
 
-fn finding_is_strict_json(f: &Json) -> bool {
+fn finding_is_non_caveated_json(f: &Json) -> bool {
     if json_str_field(f, "kind") == Some("unexercised_in_partial_run") {
+        return false;
+    }
+    match json_arr_field(f, "caveats") {
+        Some(cavs) => cavs.is_empty(),
+        None => true,
+    }
+}
+
+fn finding_is_strict_json(f: &Json) -> bool {
+    if matches!(
+        json_str_field(f, "kind"),
+        Some("unexercised_in_partial_run" | "init_parameter_variable")
+    ) {
         return false;
     }
     if let Some(cavs) = json_arr_field(f, "caveats") {
@@ -2676,7 +2735,13 @@ fn finding_is_strict_json(f: &Json) -> bool {
             if let Json::Str(s) = c {
                 if matches!(
                     s.as_str(),
-                    "symmetry_reduction" | "view_lossy" | "constraint_truncated" | "pcal_generated" | "partial_run" | "simulated"
+                    "symmetry_reduction"
+                        | "view_lossy"
+                        | "constraint_truncated"
+                        | "pcal_generated"
+                        | "partial_run"
+                        | "simulated"
+                        | "non_distinct_configs"
                 ) {
                     return false;
                 }
@@ -2684,6 +2749,158 @@ fn finding_is_strict_json(f: &Json) -> bool {
         }
     }
     true
+}
+
+/// Strips TLA+ `.cfg` comments (`\* ...` and nested `(* ... *)`) and produces a canonical
+/// state-space signature over state-space-defining directives so identical or comment/whitespace
+/// duplicate configs are detected reliably in `analyze-sweep`.
+fn canonical_cfg_state_space_sig(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut cleaned = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut block_depth = 0u32;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b')' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            cleaned.push(' ');
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'*' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            cleaned.push('\n');
+            continue;
+        }
+        cleaned.push(bytes[i] as char);
+        i += 1;
+    }
+
+    // Separate punctuation tokens so `N=2` and `N = 2` (or `{a,b}` and `{ a , b }`) normalize identically.
+    let mut spaced = String::with_capacity(cleaned.len() + 32);
+    let cbytes = cleaned.as_bytes();
+    let mut j = 0usize;
+    while j < cbytes.len() {
+        if j + 1 < cbytes.len() && cbytes[j] == b'<' && cbytes[j + 1] == b'-' {
+            spaced.push_str(" <- ");
+            j += 2;
+            continue;
+        }
+        let ch = cbytes[j] as char;
+        if matches!(ch, '=' | '{' | '}' | ',') {
+            spaced.push(' ');
+            spaced.push(ch);
+            spaced.push(' ');
+        } else {
+            spaced.push(ch);
+        }
+        j += 1;
+    }
+
+    let mut sections: HashMap<&'static str, Vec<String>> = HashMap::new();
+    let mut cur_sec: Option<&'static str> = None;
+    let mut ignore_sec = false;
+
+    for tok in spaced.split_whitespace() {
+        match tok {
+            "SPECIFICATION" => {
+                cur_sec = Some("SPECIFICATION");
+                ignore_sec = false;
+            }
+            "INIT" => {
+                cur_sec = Some("INIT");
+                ignore_sec = false;
+            }
+            "NEXT" => {
+                cur_sec = Some("NEXT");
+                ignore_sec = false;
+            }
+            "CONSTANT" | "CONSTANTS" => {
+                cur_sec = Some("CONSTANT");
+                ignore_sec = false;
+            }
+            "CONSTRAINT" | "CONSTRAINTS" => {
+                cur_sec = Some("CONSTRAINT");
+                ignore_sec = false;
+            }
+            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
+                cur_sec = Some("ACTION_CONSTRAINT");
+                ignore_sec = false;
+            }
+            "VIEW" => {
+                cur_sec = Some("VIEW");
+                ignore_sec = false;
+            }
+            "SYMMETRY" => {
+                cur_sec = Some("SYMMETRY");
+                ignore_sec = false;
+            }
+            "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES" | "CHECK_DEADLOCK" | "ALIAS" | "POSTCONDITION"
+            | "TERMINAL" => {
+                cur_sec = None;
+                ignore_sec = true;
+            }
+            _ => {
+                if !ignore_sec {
+                    if let Some(sec) = cur_sec {
+                        sections.entry(sec).or_default().push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut keys: Vec<&'static str> = sections.keys().copied().collect();
+    keys.sort_unstable();
+    let mut out = String::new();
+    for k in keys {
+        out.push_str(k);
+        out.push(':');
+        for tok in &sections[k] {
+            out.push(' ');
+            out.push_str(tok);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn probe_footprint_sig(probes: &[Json]) -> String {
+    let mut parts: Vec<String> = probes
+        .iter()
+        .filter_map(|p| {
+            let a = json_str_field(p, "anchor")?;
+            let r = json_int_field(p, "reached").unwrap_or(0);
+            let t = json_int_field(p, "taken").unwrap_or(0);
+            let y = json_int_field(p, "yielded").unwrap_or(0);
+            Some(format!("{}={}/{}/{}", a, r, t, y))
+        })
+        .collect();
+    parts.sort();
+    parts.join(";")
+}
+
+fn push_caveat_json(fields: &mut Vec<(String, Json)>, tag: &str) {
+    if let Some((_, Json::Arr(cavs))) = fields.iter_mut().find(|(k, _)| k == "caveats") {
+        if !cavs.iter().any(|x| matches!(x, Json::Str(s) if s == tag)) {
+            cavs.push(Json::Str(tag.to_string()));
+        }
+    } else {
+        fields.push(("caveats".to_string(), Json::Arr(vec![Json::Str(tag.to_string())])));
+    }
 }
 
 /// `everystate analyze-sweep ...` (arguments after `analyze-sweep`).
@@ -2777,6 +2994,8 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
 
     struct RunData {
         config: String,
+        cfg_sig: String,
+        probe_sig: String,
         exit_code: i32,
         status: String,
         exhaustive: bool,
@@ -2798,6 +3017,10 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
                 cfg_path = in_dir;
             }
         }
+        let cfg_sig = match host.read_file(&cfg_path) {
+            Ok(bytes) => canonical_cfg_state_space_sig(&String::from_utf8_lossy(&bytes)),
+            Err(_) => cfg_path.clone(),
+        };
         let mut cmd = vec![exe.clone()];
         if !library_paths.is_empty() {
             cmd.push(format!("-DTLA-Library={}", library_paths.join(":")));
@@ -2856,6 +3079,7 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         let exhaustive = json_bool_field(analysis, "exhaustive").unwrap_or(false);
         let findings = json_arr_field(analysis, "findings").map(|a| a.to_vec()).unwrap_or_default();
         let probes = json_arr_field(analysis, "probes").map(|a| a.to_vec()).unwrap_or_default();
+        let probe_sig = probe_footprint_sig(&probes);
         let variables = json_arr_field(analysis, "variables").map(|a| a.to_vec()).unwrap_or_default();
         let caveats = json_arr_field(analysis, "caveats")
             .map(|a| {
@@ -2870,6 +3094,8 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
 
         runs.push(RunData {
             config: cfg.clone(),
+            cfg_sig,
+            probe_sig,
             exit_code: code,
             status,
             exhaustive,
@@ -2882,8 +3108,50 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         });
     }
 
+    let is_lossy_caveat = |c: &str| matches!(c, "symmetry_reduction" | "view_lossy" | "constraint_truncated");
     let all_exhaustive = runs.iter().all(|r| r.exhaustive);
-    let can_confirm = runs.len() >= 2 && all_exhaustive;
+    let any_lossy = runs.iter().any(|r| r.caveats.iter().any(|c| is_lossy_caveat(c)));
+
+    let distinct_cfg_sigs: HashSet<&str> = runs.iter().map(|r| r.cfg_sig.as_str()).collect();
+    let distinct_footprints: HashSet<(i64, i64, &str)> = runs
+        .iter()
+        .map(|r| (r.distinct, r.generated, r.probe_sig.as_str()))
+        .collect();
+    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_footprints.len() >= 2;
+
+    let clean_cfg_sigs: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
+        .map(|r| r.cfg_sig.as_str())
+        .collect();
+    let clean_footprints: HashSet<(i64, i64, &str)> = runs
+        .iter()
+        .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
+        .map(|r| (r.distinct, r.generated, r.probe_sig.as_str()))
+        .collect();
+    let can_confirm = all_exhaustive
+        && !any_lossy
+        && clean_cfg_sigs.len() >= 2
+        && clean_footprints.len() >= 2;
+
+    let sweep_caveats: Vec<String> = {
+        let mut c: Vec<String> = Vec::new();
+        if !can_confirm {
+            c.push("bounded_model".to_string());
+        }
+        if !all_exhaustive {
+            c.push("partial_run".to_string());
+        }
+        if runs.len() >= 2 && !has_distinct_configs {
+            c.push("non_distinct_configs".to_string());
+        }
+        for tag in ["symmetry_reduction", "view_lossy", "constraint_truncated"] {
+            if runs.iter().any(|r| r.caveats.iter().any(|x| x == tag)) {
+                c.push(tag.to_string());
+            }
+        }
+        c
+    };
 
     // Build per-run finding ID sets and track all finding IDs seen in any earlier run.
     let run_id_sets: Vec<HashSet<String>> = runs
@@ -2906,14 +3174,21 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
             let Some(fid) = json_str_field(f, "id") else { continue };
             if run_id_sets.iter().all(|s| s.contains(fid)) {
                 let mut f_clone = f.clone();
+                let is_static = json_bool_field(f, "static").unwrap_or(false);
                 if can_confirm {
                     if let Json::Obj(fields) = &mut f_clone {
                         if json_str_field(f, "confidence") == Some("bounded") {
                             set_obj_field(fields, "confidence", Json::Str("sweep_confirmed".to_string()));
-                            // Remove "bounded_model" caveat since multiple increasing bounds confirmed it.
+                            // Remove "bounded_model" caveat since multiple distinct bounds confirmed it.
                             if let Some((_, Json::Arr(cavs))) = fields.iter_mut().find(|(k, _)| k == "caveats") {
                                 cavs.retain(|x| !matches!(x, Json::Str(s) if s == "bounded_model"));
                             }
+                        }
+                    }
+                } else if !is_static {
+                    if let Json::Obj(fields) = &mut f_clone {
+                        for tag in &sweep_caveats {
+                            push_caveat_json(fields, tag);
                         }
                     }
                 }
@@ -2965,22 +3240,6 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         }
     }
 
-    let sweep_caveats: Vec<String> = {
-        let mut c: Vec<String> = Vec::new();
-        if !can_confirm {
-            c.push("bounded_model".to_string());
-        }
-        if !all_exhaustive {
-            c.push("partial_run".to_string());
-        }
-        for tag in ["symmetry_reduction", "view_lossy", "constraint_truncated"] {
-            if runs.iter().all(|r| r.caveats.iter().any(|x| x == tag)) {
-                c.push(tag.to_string());
-            }
-        }
-        c
-    };
-
     let runs_json: Vec<Json> = runs
         .iter()
         .map(|r| {
@@ -2996,6 +3255,7 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         })
         .collect();
 
+    let non_caveated_count = surviving.iter().filter(|f| finding_is_non_caveated_json(f)).count();
     let strict_count = surviving.iter().filter(|f| finding_is_strict_json(f)).count();
     let confirmed_count = surviving
         .iter()
@@ -3020,7 +3280,8 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
                 ("survivingFindings".into(), Json::Int(surviving.len() as i64)),
                 ("sweepConfirmedFindings".into(), Json::Int(confirmed_count as i64)),
                 ("droppedByLargerBound".into(), Json::Int(dropped.len() as i64)),
-                ("nonCaveatedFindings".into(), Json::Int(strict_count as i64)),
+                ("nonCaveatedFindings".into(), Json::Int(non_caveated_count as i64)),
+                ("strictEligibleFindings".into(), Json::Int(strict_count as i64)),
             ]),
         ),
         ("findings".into(), Json::Arr(surviving.clone())),

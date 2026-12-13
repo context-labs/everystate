@@ -562,3 +562,605 @@ CONSTANT N = 4
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('bridge: reads probeAnchor from -analyze -json and preserves finding metadata and caveats', () => {
+  const dir = mkTmp('probe-anchor');
+  try {
+    const spec = `---- MODULE AnchorSpec ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+
+\\* @code src/app.ts:10-15 role=transition symbol=doStep
+Step == x' = (x + 1) % 3
+
+\\* @code src/app.ts:20-25 role=transition symbol=doDead
+Dead == x = 99 /\\ x' = 0
+
+Next == Step \\/ Dead
+====
+`;
+    const cfg = `INIT Init
+NEXT Next
+`;
+    writeSpec(dir, 'AnchorSpec', spec, cfg);
+
+    const analysisFile = path.join(dir, 'analysis.json');
+    const r = cli(['-json', '-analyze', '-analyze-out', analysisFile, 'AnchorSpec.tla'], dir);
+    assert.equal(r.code, 0, r.out);
+    const parsed = JSON.parse(fs.readFileSync(analysisFile, 'utf8'));
+    const deadFinding = parsed.findings.find((f: any) => f.kind === 'dead_action' && f.owner === 'Dead');
+    assert.ok(deadFinding && deadFinding.probeAnchor, 'expected probeAnchor on dead_action finding');
+
+    const rBridge = cli(['bridge', '-analysis', analysisFile, '-spec', 'AnchorSpec.tla', '-json'], dir);
+    assert.equal(rBridge.code, 0, rBridge.out);
+    const b = JSON.parse(rBridge.out);
+    const deadItem = b.items.find((it: any) => it.symbol === 'doDead');
+    assert.ok(deadItem, 'expected doDead bridge item');
+    assert.equal(deadItem.findingKind, 'dead_action', 'findingKind must flow from probeAnchor');
+    assert.ok(deadItem.caveats.includes('bounded_model'), `expected bounded_model caveat, got ${deadItem.caveats}`);
+
+    // Backward compatibility: legacy findings using "anchor" still work.
+    const legacy = JSON.parse(JSON.stringify(parsed));
+    for (const f of legacy.findings) {
+      if (f.probeAnchor) {
+        f.anchor = f.probeAnchor;
+        delete f.probeAnchor;
+      }
+    }
+    const legacyFile = path.join(dir, 'legacy-analysis.json');
+    fs.writeFileSync(legacyFile, JSON.stringify(legacy));
+    const rLegacy = cli(['bridge', '-analysis', legacyFile, '-spec', 'AnchorSpec.tla', '-json'], dir);
+    assert.equal(rLegacy.code, 0, rLegacy.out);
+    const bLegacy = JSON.parse(rLegacy.out);
+    assert.equal(bLegacy.items.find((it: any) => it.symbol === 'doDead').findingKind, 'dead_action');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('analyze-sweep + bridge: identical configs, VIEW, unmatched coverage, and missing probes fail closed (no dead_code_candidate exit 24)', () => {
+  const dir = mkTmp('view-sweep');
+  try {
+    const spec = `---- MODULE Flips ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLES a, b
+
+V == a
+
+Init == a = 0 /\\ b = 0
+
+\\* @code src/flips.ts:10-15 role=transition symbol=doFlip
+Flip == a' = (a + 1) % 2 /\\ b' = (b + 1) % N
+
+\\* @code src/flips.ts:20-25 role=transition symbol=doClear
+Clear == b = 2 /\\ a' = 0 /\\ b' = 0
+
+Next == Flip \\/ Clear
+====
+`;
+    const cfgNoView = `INIT Init
+NEXT Next
+CONSTANT N = 3
+`;
+    const cfgViewA = `INIT Init
+NEXT Next
+CONSTANT N = 3
+VIEW V
+`;
+    const cfgViewB = `INIT Init
+NEXT Next
+CONSTANT N = 3
+VIEW V
+`;
+    const cfgViewLarger = `INIT Init
+NEXT Next
+CONSTANT N = 5
+VIEW V
+`;
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), spec);
+    fs.writeFileSync(path.join(dir, 'noview.cfg'), cfgNoView);
+    fs.writeFileSync(path.join(dir, 'viewA.cfg'), cfgViewA);
+    fs.writeFileSync(path.join(dir, 'viewB.cfg'), cfgViewB);
+    fs.writeFileSync(path.join(dir, 'viewLarger.cfg'), cfgViewLarger);
+
+    // Without VIEW V, Clear yields successors (live).
+    const rNoView = cli(['-json', '-config', 'noview.cfg', '-analyze', 'Flips.tla'], dir);
+    assert.equal(rNoView.code, 0, rNoView.out);
+    const noViewA = JSON.parse(rNoView.out).analysis;
+    const clearNoView = noViewA.probes.find((p: any) => p.owner === 'Clear' && p.kind === 'action');
+    assert.ok(clearNoView && clearNoView.yielded > 0, 'Clear must yield successors without VIEW');
+
+    // 1. Two identical configs with VIEW V must NOT become sweepConfirmed=true and must carry caveats.
+    const dupViewSweep = path.join(dir, 'dup-view-sweep.json');
+    const rDupView = cli(
+      ['analyze-sweep', '-configs', 'viewA.cfg,viewB.cfg', '-out', dupViewSweep, '-json', 'Flips.tla'],
+      dir,
+    );
+    assert.equal(rDupView.code, 0, rDupView.out);
+    const swDupView = JSON.parse(rDupView.out);
+    assert.equal(swDupView.sweepConfirmed, false, 'identical VIEW configs must not be sweepConfirmed');
+    assert.ok(swDupView.caveats.includes('view_lossy'), `expected view_lossy in ${swDupView.caveats}`);
+    assert.ok(swDupView.caveats.includes('non_distinct_configs'), `expected non_distinct_configs in ${swDupView.caveats}`);
+    const clearFinding = swDupView.findings.find((f: any) => f.owner === 'Clear');
+    assert.ok(clearFinding, 'expected Clear finding under VIEW');
+    assert.notEqual(clearFinding.confidence, 'sweep_confirmed');
+    assert.ok(clearFinding.caveats.includes('view_lossy'));
+
+    // Bridge with -fail-on dead MUST fail closed (exit 0, not 24, verdict inconclusive, caveats populated).
+    const rBridgeDupView = cli(
+      ['bridge', '-analysis', dupViewSweep, '-spec', 'Flips.tla', '-fail-on', 'dead', '-json'],
+      dir,
+    );
+    assert.equal(rBridgeDupView.code, 0, `expected exit 0 under VIEW, got ${rBridgeDupView.code}: ${rBridgeDupView.out}`);
+    const bDupView = JSON.parse(rBridgeDupView.out);
+    const clearItem = bDupView.items.find((it: any) => it.symbol === 'doClear');
+    assert.equal(clearItem.verdict, 'inconclusive');
+    assert.ok(clearItem.caveats.includes('view_lossy'), `expected view_lossy caveat on bridge item, got ${clearItem.caveats}`);
+
+    // 2. Two distinct configs that BOTH use VIEW V must also refuse sweepConfirmed and fail closed in bridge.
+    const distViewSweep = path.join(dir, 'dist-view-sweep.json');
+    const rDistView = cli(
+      ['analyze-sweep', '-configs', 'viewA.cfg,viewLarger.cfg', '-out', distViewSweep, '-json', 'Flips.tla'],
+      dir,
+    );
+    assert.equal(rDistView.code, 0, rDistView.out);
+    const swDistView = JSON.parse(rDistView.out);
+    assert.equal(swDistView.sweepConfirmed, false, 'lossy VIEW sweep must not set sweepConfirmed=true');
+    assert.ok(swDistView.caveats.includes('view_lossy'));
+    const rBridgeDistView = cli(
+      ['bridge', '-analysis', distViewSweep, '-spec', 'Flips.tla', '-fail-on', 'dead', '-json'],
+      dir,
+    );
+    assert.equal(rBridgeDistView.code, 0, `expected exit 0 for distinct VIEW sweep, got ${rBridgeDistView.code}`);
+    assert.equal(JSON.parse(rBridgeDistView.out).items.find((it: any) => it.symbol === 'doClear').verdict, 'inconclusive');
+
+    // 3. Two identical CLEAN configs (no VIEW) must still refuse sweepConfirmed.
+    const specDead = `---- MODULE IdentClean ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+\\* @code src/clean.ts:10-12 role=transition symbol=incFn
+Inc == x' = (x + 1) % 3
+\\* @code src/clean.ts:20-22 role=transition symbol=deadFn
+Dead == x = 99 /\\ x' = 0
+Next == Inc \\/ Dead
+====
+`;
+    const cfgClean = `INIT Init\nNEXT Next\n`;
+    fs.writeFileSync(path.join(dir, 'IdentClean.tla'), specDead);
+    fs.writeFileSync(path.join(dir, 'clean1.cfg'), cfgClean);
+    fs.writeFileSync(path.join(dir, 'clean2.cfg'), cfgClean);
+    const identSweep = path.join(dir, 'ident-clean-sweep.json');
+    const rIdent = cli(['analyze-sweep', '-configs', 'clean1.cfg,clean2.cfg', '-out', identSweep, '-json', 'IdentClean.tla'], dir);
+    assert.equal(rIdent.code, 0, rIdent.out);
+    const swIdent = JSON.parse(rIdent.out);
+    assert.equal(swIdent.sweepConfirmed, false, 'identical clean configs must not be sweepConfirmed');
+    assert.ok(swIdent.caveats.includes('non_distinct_configs'));
+    const rBridgeIdent = cli(['bridge', '-analysis', identSweep, '-spec', 'IdentClean.tla', '-fail-on', 'dead', '-json'], dir);
+    assert.equal(rBridgeIdent.code, 0, `expected exit 0 on non-distinct sweep, got ${rBridgeIdent.code}`);
+
+    // 4. Bridge fail-closed checks on forged/incomplete analysis inputs:
+    //    (a) sweepConfirmed=true + view_lossy caveat -> exit 0, inconclusive
+    //    (b) missing probe instrumentation (reached=0) -> exit 0, inconclusive
+    //    (c) -lcov provided but file unmatched (lcovMatched=false) -> exit 0, inconclusive
+    const forgedView = path.join(dir, 'forged-view.json');
+    fs.writeFileSync(
+      forgedView,
+      JSON.stringify({
+        exhaustive: true,
+        sweepConfirmed: true,
+        caveats: ['view_lossy'],
+        probes: [{ anchor: 'IdentClean:7:1-7:25:action', kind: 'action', owner: 'Dead', module: 'IdentClean', loc: [7, 1, 7, 25], headLoc: [7, 1, 7, 5], reached: 3, taken: 0, yielded: 0 }],
+        findings: [{ kind: 'dead_action', probeAnchor: 'IdentClean:7:1-7:25:action', confidence: 'sweep_confirmed', caveats: ['view_lossy'] }],
+      }),
+    );
+    const mapOne = path.join(dir, 'map-one.json');
+    fs.writeFileSync(mapOne, JSON.stringify([{ anchor: 'Dead', file: 'src/clean.ts', lines: [20, 22], symbol: 'deadFn', role: 'transition' }]));
+    const rForgedView = cli(['bridge', '-analysis', forgedView, '-map', mapOne, '-fail-on', 'dead', '-json'], dir);
+    assert.equal(rForgedView.code, 0, `forged view_lossy must exit 0, got ${rForgedView.code}`);
+    assert.equal(JSON.parse(rForgedView.out).items[0].verdict, 'inconclusive');
+
+    const missingProbes = path.join(dir, 'missing-probes.json');
+    fs.writeFileSync(
+      missingProbes,
+      JSON.stringify({
+        exhaustive: true,
+        sweepConfirmed: true,
+        caveats: [],
+        probes: [{ anchor: 'IdentClean:7:1-7:25:action', kind: 'action', owner: 'Dead', module: 'IdentClean', loc: [7, 1, 7, 25], headLoc: [7, 1, 7, 5], reached: 0, taken: 0, yielded: 0 }],
+        findings: [{ kind: 'dead_action', probeAnchor: 'IdentClean:7:1-7:25:action', confidence: 'sweep_confirmed', caveats: [] }],
+      }),
+    );
+    const rMissingProbes = cli(['bridge', '-analysis', missingProbes, '-map', mapOne, '-fail-on', 'dead', '-json'], dir);
+    assert.equal(rMissingProbes.code, 0, `missing probe instrumentation must exit 0, got ${rMissingProbes.code}`);
+    assert.equal(JSON.parse(rMissingProbes.out).items[0].verdict, 'inconclusive');
+    assert.ok(JSON.parse(rMissingProbes.out).items[0].caveats.includes('missing_probe_instrumentation'));
+
+    const cleanConfirmed = path.join(dir, 'clean-confirmed.json');
+    fs.writeFileSync(
+      cleanConfirmed,
+      JSON.stringify({
+        exhaustive: true,
+        sweepConfirmed: true,
+        caveats: [],
+        probes: [{ anchor: 'IdentClean:7:1-7:25:action', kind: 'action', owner: 'Dead', module: 'IdentClean', loc: [7, 1, 7, 25], headLoc: [7, 1, 7, 5], reached: 5, taken: 0, yielded: 0 }],
+        findings: [{ kind: 'dead_action', probeAnchor: 'IdentClean:7:1-7:25:action', confidence: 'sweep_confirmed', caveats: [] }],
+      }),
+    );
+    const unrelatedLcov = path.join(dir, 'unrelated.lcov');
+    fs.writeFileSync(unrelatedLcov, 'TN:\nSF:src/other.ts\nDA:1,1\nend_of_record\n');
+    const rUnmatchedLcov = cli(
+      ['bridge', '-analysis', cleanConfirmed, '-map', mapOne, '-lcov', unrelatedLcov, '-fail-on', 'dead', '-json'],
+      dir,
+    );
+    assert.equal(rUnmatchedLcov.code, 0, `unmatched LCOV file must exit 0, got ${rUnmatchedLcov.code}`);
+    const bUnmatched = JSON.parse(rUnmatchedLcov.out);
+    assert.equal(bUnmatched.items[0].lcovMatched, false);
+    assert.equal(bUnmatched.items[0].verdict, 'inconclusive');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('simulate -analyze: records action probe counts and avoids false bridge divergence', () => {
+  const dir = mkTmp('sim-probes');
+  try {
+    const spec = `---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+
+\\* @code src/counter.ts:5-10 role=transition symbol=inc
+Inc == x < 10 /\\ x' = x + 1
+
+Next == Inc
+====
+`;
+    const cfg = `INIT Init
+NEXT Next
+`;
+    writeSpec(dir, 'Counter', spec, cfg);
+
+    // 5 3-step simulations must record 15 action attempts / taken / yielded (not 0!).
+    const simAnalysis = path.join(dir, 'sim-analysis.json');
+    const rSim = cli(
+      ['-json', '-simulate', 'num=5', '-depth', '3', '-seed', '1', '-analyze', '-analyze-out', simAnalysis, 'Counter.tla'],
+      dir,
+    );
+    assert.equal(rSim.code, 0, `simulate failed: ${rSim.out}`);
+    const simA = JSON.parse(rSim.out).analysis;
+    const incProbe = simA.probes.find((p: any) => p.owner === 'Inc' && p.kind === 'action');
+    assert.ok(incProbe, 'expected Inc action probe');
+    assert.equal(incProbe.reached, 15, `expected 15 action attempts, got ${incProbe.reached}`);
+    assert.equal(incProbe.taken, 15, `expected 15 action taken, got ${incProbe.taken}`);
+    assert.equal(incProbe.yielded, 15, `expected 15 action yielded, got ${incProbe.yielded}`);
+
+    // -generate mode must also record action probe counts.
+    const rGen = cli(
+      ['-json', '-generate', 'num=5', '-depth', '3', '-seed', '1', '-analyze', 'Counter.tla'],
+      dir,
+    );
+    assert.equal(rGen.code, 0, `generate failed: ${rGen.out}`);
+    const genA = JSON.parse(rGen.out).analysis;
+    const incGen = genA.probes.find((p: any) => p.owner === 'Inc' && p.kind === 'action');
+    assert.ok(incGen && incGen.reached === 15 && incGen.taken === 15 && incGen.yielded === 15);
+
+    // Conformance trace + bridge against simAnalysis must NOT emit divergence (exit 23)!
+    const traceFile = path.join(dir, 'trace.jsonl');
+    fs.writeFileSync(
+      traceFile,
+      [
+        JSON.stringify({ state: { x: 0 } }),
+        JSON.stringify({ action: 'Inc', state: { x: 1 } }),
+      ].join('\n') + '\n',
+    );
+    const traceCov = path.join(dir, 'trace-cov.json');
+    const rConf = cli(['conform', '-trace', traceFile, '-coverage-out', traceCov, '-json', 'Counter.tla'], dir);
+    assert.equal(rConf.code, 0, rConf.out);
+
+    const rBridge = cli(
+      ['bridge', '-analysis', simAnalysis, '-spec', 'Counter.tla', '-trace-cov', traceCov, '-json'],
+      dir,
+    );
+    assert.equal(rBridge.code, 0, `expected exit 0 (not divergence 23), got ${rBridge.code}: ${rBridge.out}`);
+    const b = JSON.parse(rBridge.out);
+    assert.equal(b.items.find((it: any) => it.symbol === 'inc').verdict, 'covered');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bridge: rejects failed/ambiguous trace coverage and disambiguates multi-package LCOV paths', () => {
+  const dir = mkTmp('trace-lcov');
+  try {
+    const spec = `---- MODULE MultiPkg ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+
+Inc == x' = (x + 1) % 3
+DeadA == x = 90 /\\ x' = 0
+DeadB == x = 91 /\\ x' = 0
+DeadAmbig == x = 92 /\\ x' = 0
+
+Next == Inc \\/ DeadA \\/ DeadB \\/ DeadAmbig
+====
+`;
+    const cfg = `INIT Init
+NEXT Next
+`;
+    writeSpec(dir, 'MultiPkg', spec, cfg);
+
+    const analysisFile = path.join(dir, 'analysis.json');
+    const rAn = cli(['-json', '-analyze', '-analyze-out', analysisFile, 'MultiPkg.tla'], dir);
+    assert.equal(rAn.code, 0, rAn.out);
+
+    // 1. Failed conformance trace must be rejected by bridge (never certifies coverage).
+    const badTrace = path.join(dir, 'bad-trace.jsonl');
+    fs.writeFileSync(
+      badTrace,
+      [
+        JSON.stringify({ state: { x: 0 } }),
+        JSON.stringify({ action: 'Inc', state: { x: 1 } }),
+        JSON.stringify({ action: 'Inc', state: { x: 99 } }),
+      ].join('\n') + '\n',
+    );
+    const badCov = path.join(dir, 'bad-cov.json');
+    const rBadConf = cli(['conform', '-trace', badTrace, '-coverage-out', badCov, '-json', 'MultiPkg.tla'], dir);
+    assert.equal(rBadConf.code, 20, `expected mismatch exit 20, got ${rBadConf.code}`);
+    const mapInc = path.join(dir, 'map-inc.json');
+    fs.writeFileSync(mapInc, JSON.stringify([{ anchor: 'Inc', file: 'packages/a/src/index.ts', lines: [10, 10], symbol: 'inc', role: 'transition' }]));
+
+    const rBridgeBad = cli(['bridge', '-analysis', analysisFile, '-map', mapInc, '-trace-cov', badCov, '-json'], dir);
+    assert.equal(rBridgeBad.code, 1, `expected bridge to reject failed trace-cov with exit 1, got ${rBridgeBad.code}: ${rBridgeBad.out}`);
+
+    // Ambiguous trace-cov must also be rejected.
+    const ambigCov = path.join(dir, 'ambig-cov.json');
+    fs.writeFileSync(
+      ambigCov,
+      JSON.stringify({
+        schemaVersion: 1,
+        trace: 'ambig.jsonl',
+        status: 'conforms',
+        ambiguousSteps: 2,
+        probes: [],
+      }),
+    );
+    const rBridgeAmbigTrace = cli(['bridge', '-analysis', analysisFile, '-map', mapInc, '-trace-cov', ambigCov, '-json'], dir);
+    assert.equal(rBridgeAmbigTrace.code, 1, `expected bridge to reject ambiguous trace-cov with exit 1, got ${rBridgeAmbigTrace.code}`);
+
+    // 2. Multi-package LCOV disambiguation:
+    //    - packages/a/src/index.ts:10 has 0 hits, packages/b/src/index.ts:10 has 7 hits
+    //    - src/exact.ts:5 has 0 hits, packages/other/src/exact.ts:5 has 9 hits
+    const lcovFile = path.join(dir, 'multi.lcov');
+    fs.writeFileSync(
+      lcovFile,
+      [
+        'TN:',
+        'SF:packages/a/src/index.ts',
+        'DA:10,0',
+        'end_of_record',
+        'SF:packages/b/src/index.ts',
+        'DA:10,7',
+        'end_of_record',
+        'SF:src/exact.ts',
+        'DA:5,0',
+        'end_of_record',
+        'SF:packages/other/src/exact.ts',
+        'DA:5,9',
+        'end_of_record',
+        '',
+      ].join('\n'),
+    );
+    const mapMulti = path.join(dir, 'map-multi.json');
+    fs.writeFileSync(
+      mapMulti,
+      JSON.stringify([
+        { anchor: 'DeadA', file: 'packages/a/src/index.ts', lines: [10, 10], symbol: 'deadA', role: 'transition' },
+        { anchor: 'DeadB', file: 'src/exact.ts', lines: [5, 5], symbol: 'deadB', role: 'transition' },
+        { anchor: 'DeadAmbig', file: 'src/index.ts', lines: [10, 10], symbol: 'deadAmbig', role: 'transition' },
+      ]),
+    );
+
+    const rMulti = cli(['bridge', '-analysis', analysisFile, '-map', mapMulti, '-lcov', lcovFile, '-json'], dir);
+    assert.equal(rMulti.code, 0, `expected exit 0 (no cross-package contamination), got ${rMulti.code}: ${rMulti.out}`);
+    const bMulti = JSON.parse(rMulti.out);
+    const bySym = new Map(bMulti.items.map((it: any) => [it.symbol, it]));
+
+    const itemA: any = bySym.get('deadA');
+    assert.equal(itemA.lcovMatched, true);
+    assert.equal(itemA.codeHits, 0, 'packages/a/src/index.ts must not be contaminated by packages/b');
+
+    const itemB: any = bySym.get('deadB');
+    assert.equal(itemB.lcovMatched, true);
+    assert.equal(itemB.codeHits, 0, 'exact match src/exact.ts must win over packages/other/src/exact.ts');
+
+    const itemAmbig: any = bySym.get('deadAmbig');
+    assert.equal(itemAmbig.lcovMatched, false, 'ambiguous src/index.ts must not silently match');
+    assert.equal(itemAmbig.codeHits, 0, 'ambiguous src/index.ts must not sum unrelated packages');
+    assert.equal(itemAmbig.verdict, 'inconclusive');
+    assert.ok(
+      itemAmbig.caveats.includes('ambiguous_coverage_path'),
+      `expected ambiguous_coverage_path caveat, got ${itemAmbig.caveats}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('analyze & bridge ergonomics: init_parameter_variable, nonCaveatedFindings, -go-cover, and untested_in_conformance', () => {
+  const dir = mkTmp('ergonomics');
+  try {
+    // 1. init_parameter_variable + accurate summary.nonCaveatedFindings & strictEligibleFindings
+    const paramSpec = `---- MODULE InitParam ----
+EXTENDS Naturals
+VARIABLES param, fixed, x
+
+Init ==
+  /\\ param \\in {1, 2}
+  /\\ fixed = 7
+  /\\ x = 0
+
+Step ==
+  /\\ x' = (x + 1) % 3
+  /\\ UNCHANGED <<param, fixed>>
+
+Dead ==
+  /\\ x = 99
+  /\\ x' = 0
+  /\\ UNCHANGED <<param, fixed>>
+
+Next == Step \\/ Dead
+Inv == param > 0 /\\ fixed = 7 /\\ x <= 2
+====
+`;
+    const paramCfg = `INIT Init
+NEXT Next
+INVARIANT Inv
+`;
+    writeSpec(dir, 'InitParam', paramSpec, paramCfg);
+
+    const rParam = cli(['-json', '-analyze', 'InitParam.tla'], dir);
+    assert.equal(rParam.code, 0, rParam.out);
+    const pa = JSON.parse(rParam.out).analysis;
+
+    const paramFinding = pa.findings.find((f: any) => f.owner === 'param');
+    assert.ok(paramFinding, 'expected finding for param');
+    assert.equal(paramFinding.kind, 'init_parameter_variable');
+    assert.equal(paramFinding.severity, 'info');
+    assert.ok(
+      !pa.findings.some((f: any) => f.kind === 'static_constant_variable' && f.owner === 'param'),
+      'param must not be reported as static_constant_variable',
+    );
+    assert.ok(
+      pa.findings.some((f: any) => f.kind === 'static_constant_variable' && f.owner === 'fixed'),
+      'fixed must still be reported as static_constant_variable',
+    );
+
+    const trueNonCaveated = pa.findings.filter((f: any) => f.caveats.length === 0).length;
+    assert.equal(
+      pa.summary.nonCaveatedFindings,
+      trueNonCaveated,
+      `nonCaveatedFindings (${pa.summary.nonCaveatedFindings}) must exclude bounded_model findings (expected ${trueNonCaveated})`,
+    );
+    assert.equal(typeof pa.summary.strictEligibleFindings, 'number');
+
+    // Pure bounded-only spec: nonCaveatedFindings must be 0!
+    const boundedSpec = `---- MODULE BoundedOnly ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+Step == x' = (x + 1) % 3
+Dead == x = 99 /\\ x' = 0
+Next == Step \\/ Dead
+====
+`;
+    writeSpec(dir, 'BoundedOnly', boundedSpec, 'INIT Init\nNEXT Next\n');
+    const rBounded = cli(['-json', '-analyze', 'BoundedOnly.tla'], dir);
+    assert.equal(rBounded.code, 0, rBounded.out);
+    const ba = JSON.parse(rBounded.out).analysis;
+    assert.equal(ba.summary.totalFindings, 1);
+    assert.equal(ba.summary.nonCaveatedFindings, 0, 'bounded_model finding must not be counted in nonCaveatedFindings');
+    assert.equal(ba.summary.strictEligibleFindings, 1);
+
+    // 2. -go-cover + untested_in_conformance in bridge
+    const goSpec = `---- MODULE GoBridge ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x
+
+Init == x = 0
+
+\\* @code pkg/engine.go:10-20 role=transition symbol=Inc
+Inc == x < N /\\ x' = x + 1
+
+\\* @code pkg/engine.go:22-30 role=transition symbol=Reset
+Reset == x = N /\\ x' = 0
+
+\\* @code pkg/engine.go:32-40 role=transition symbol=Dead
+Dead == x = 99 /\\ x' = 0
+
+Next == Inc \\/ Reset \\/ Dead
+====
+`;
+    fs.writeFileSync(path.join(dir, 'GoBridge.tla'), goSpec);
+    fs.writeFileSync(path.join(dir, 'small.cfg'), 'INIT Init\nNEXT Next\nCONSTANT N = 2\n');
+    fs.writeFileSync(path.join(dir, 'large.cfg'), 'INIT Init\nNEXT Next\nCONSTANT N = 4\n');
+
+    const goSweep = path.join(dir, 'go-sweep.json');
+    const rGoSweep = cli(['analyze-sweep', '-configs', 'small.cfg,large.cfg', '-out', goSweep, '-json', 'GoBridge.tla'], dir);
+    assert.equal(rGoSweep.code, 0, rGoSweep.out);
+
+    const traceFile = path.join(dir, 'go-trace.jsonl');
+    fs.writeFileSync(
+      traceFile,
+      [
+        JSON.stringify({ state: { x: 0 } }),
+        JSON.stringify({ action: 'Inc', state: { x: 1 } }),
+      ].join('\n') + '\n',
+    );
+    const goTraceCov = path.join(dir, 'go-trace-cov.json');
+    const rGoConf = cli(['conform', '-config', 'small.cfg', '-trace', traceFile, '-coverage-out', goTraceCov, '-json', 'GoBridge.tla'], dir);
+    assert.equal(rGoConf.code, 0, rGoConf.out);
+
+    const goCover = path.join(dir, 'cover.out');
+    fs.writeFileSync(
+      goCover,
+      [
+        'mode: count',
+        'github.com/example/repo/pkg/engine.go:10.1,20.2 3 5',
+        'github.com/example/repo/pkg/engine.go:22.1,30.2 2 4',
+        'github.com/example/repo/pkg/engine.go:32.1,40.2 1 0',
+        '',
+      ].join('\n'),
+    );
+
+    const rGoBridge = cli(
+      ['bridge', '-analysis', goSweep, '-spec', 'GoBridge.tla', '-trace-cov', goTraceCov, '-go-cover', goCover, '-json'],
+      dir,
+    );
+    assert.equal(rGoBridge.code, 0, `expected exit 0 for GoBridge, got ${rGoBridge.code}: ${rGoBridge.out}`);
+    const gb = JSON.parse(rGoBridge.out);
+    const gBySym = new Map(gb.items.map((it: any) => [it.symbol, it]));
+
+    const gInc: any = gBySym.get('Inc');
+    assert.equal(gInc.verdict, 'covered');
+    assert.equal(gInc.lcovMatched, true);
+    assert.ok(gInc.traceHits > 0 && gInc.codeHits > 0);
+
+    const gReset: any = gBySym.get('Reset');
+    assert.equal(gReset.verdict, 'untested_in_conformance', 'traceHits=0 && codeHits>0 must be untested_in_conformance');
+    assert.equal(gReset.lcovMatched, true);
+    assert.equal(gReset.traceHits, 0);
+    assert.ok(gReset.codeHits > 0);
+
+    const gDead: any = gBySym.get('Dead');
+    assert.equal(gDead.verdict, 'dead_code_candidate');
+    assert.equal(gDead.lcovMatched, true);
+    assert.equal(gDead.codeHits, 0);
+    assert.equal(gb.summary.untestedInConformance, 1);
+
+    // Go cover hitting Dead must trigger spec_code_divergence (exit 23).
+    const goCoverDiv = path.join(dir, 'cover-div.out');
+    fs.writeFileSync(
+      goCoverDiv,
+      [
+        'mode: set',
+        'github.com/example/repo/pkg/engine.go:32.1,40.2 1 1',
+        '',
+      ].join('\n'),
+    );
+    const rGoDiv = cli(
+      ['bridge', '-analysis', goSweep, '-spec', 'GoBridge.tla', '-go-cover', goCoverDiv, '-json'],
+      dir,
+    );
+    assert.equal(rGoDiv.code, 23, `expected exit 23 from -go-cover divergence, got ${rGoDiv.code}: ${rGoDiv.out}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

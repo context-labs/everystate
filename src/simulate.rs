@@ -286,9 +286,18 @@ impl<'a, 'o> Sim<'a, 'o> {
         ev.call_depth.set(0);
         ev.n_assigned.set(0);
         ev.deferred.take();
-        ev.enumerate(a.e, &a.ctx, &mut || {
+        let act_pid = if ev.probing() {
+            ev.probes.borrow().as_ref().and_then(|t| t.action_probe(ai))
+        } else {
+            None
+        };
+        let before_emitted = if act_pid.is_some() { ev.probe_emitted.get() } else { 0 };
+        let enum_res = ev.enumerate(a.e, &a.ctx, &mut || {
             if (0..n).any(|k| nxt.is_undef(k)) {
                 return Err(self.incomplete(nxt, ai));
+            }
+            if ev.probe_active.get() {
+                ev.probe_emitted.set(ev.probe_emitted.get() + 1);
             }
             out.push(StateData::new(nxt.snapshot(n)));
             // (the next successor of the same enumeration has none unless TLCDefer is evaluated again)
@@ -296,7 +305,20 @@ impl<'a, 'o> Sim<'a, 'o> {
                 defers.push((out.len() - 1, d));
             }
             Ok(())
-        })
+        });
+        if let Some(pid) = act_pid {
+            let produced = ev.probe_emitted.get().saturating_sub(before_emitted);
+            ev.with_probes(|t| {
+                t.bump_reached(pid);
+                if produced > 0 {
+                    t.bump_taken(pid);
+                    t.bump_yielded(pid, produced);
+                } else {
+                    t.bump_not_taken(pid);
+                }
+            });
+        }
+        enum_res
     }
 
     /// The result for an error of the next-state relation at the last state of `trace`.
@@ -422,11 +444,20 @@ impl<'a, 'o> Sim<'a, 'o> {
         ev.deferred.take();
         ev.gen.set(true);
         ev.gen_found.set(false);
+        let act_pid = if ev.probing() {
+            ev.probes.borrow().as_ref().and_then(|t| t.action_probe(ai))
+        } else {
+            None
+        };
+        let before_emitted = if act_pid.is_some() { ev.probe_emitted.get() } else { 0 };
         let mut any = false;
         let mut failed: Option<SimOutcome> = None;
         let r = ev.enumerate(a.e, &a.ctx, &mut || {
             if (0..n).any(|k| nxt.is_undef(k)) {
                 return Err(self.incomplete(nxt, ai));
+            }
+            if ev.probe_active.get() {
+                ev.probe_emitted.set(ev.probe_emitted.get() + 1);
             }
             let t = StateData::new(nxt.snapshot(n));
             any = true;
@@ -457,6 +488,18 @@ impl<'a, 'o> Sim<'a, 'o> {
             Ok(())
         });
         ev.gen.set(false);
+        if let Some(pid) = act_pid {
+            let produced = ev.probe_emitted.get().saturating_sub(before_emitted);
+            ev.with_probes(|t| {
+                t.bump_reached(pid);
+                if produced > 0 {
+                    t.bump_taken(pid);
+                    t.bump_yielded(pid, produced);
+                } else {
+                    t.bump_not_taken(pid);
+                }
+            });
+        }
         self.stats.generated += ev.extra_generated.replace(0);
         match (failed, r) {
             (Some(out), _) => Err(out),
@@ -550,6 +593,7 @@ impl<'a, 'o> Sim<'a, 'o> {
     /// took and stuttering at every state, exactly as TLC does for a simulated behaviour.
     fn check_liveness(&mut self, trace: &[TraceStep]) -> Option<CheckResult> {
         self.live.as_ref()?;
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let tr = self.compress(trace, None);
         let n = self.nvars;
         self.ck.states.clear();
@@ -609,6 +653,7 @@ impl<'a, 'o> Sim<'a, 'o> {
     /// one of its initial states and every step (the step back to the start of a liveness loop
     /// included) one of the successors it computes, by the action the trace names.
     fn replay(&self, r: &CheckResult) -> Result<(), String> {
+        let _pause = crate::analyze::ProbePause::pause(self.ev);
         let tr = match &r.trace {
             Some(t) if !t.is_empty() => t,
             _ => return Ok(()),
@@ -692,8 +737,11 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
     if let Some(l) = &sim.live {
         events.branches(l.branches);
     }
-    if let Some(r) = sim.ck.check_assumptions() {
-        return sim.outcome(sim.fix(r), false, false);
+    {
+        let _pause = crate::analyze::ProbePause::pause(ev);
+        if let Some(r) = sim.ck.check_assumptions() {
+            return sim.outcome(sim.fix(r), false, false);
+        }
     }
     // ---- initial states ----
     let inits = match sim.ck.init_states() {
@@ -814,8 +862,11 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
             events.progress(&sim.stats);
         }
     }
-    if let Some(r) = check_postconditions(model, &sim.ck) {
-        return sim.outcome(sim.fix(r), false, true);
+    {
+        let _pause = crate::analyze::ProbePause::pause(ev);
+        if let Some(r) = check_postconditions(model, &sim.ck) {
+            return sim.outcome(sim.fix(r), false, true);
+        }
     }
     sim.outcome(sim.result("ok"), true, true)
 }
