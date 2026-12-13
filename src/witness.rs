@@ -957,6 +957,7 @@ pub fn run_witness(
     // Mode 1: Targeted reachability (`-pred`).
     let mut matching_reachable = 0usize;
     let mut pred_found = true;
+    let mut level_reachable_edges: Option<BTreeSet<usize>> = None;
     if let Some(pred_str) = &opts.pred {
         let limit = opts.k.unwrap_or(1);
         let mut emitted_pred = 0usize;
@@ -974,6 +975,7 @@ pub fn run_witness(
             let mut best_faults: HashMap<(u32, u32), u32> = HashMap::new();
             let mut settled: HashSet<(u32, u32)> = HashSet::new();
             let mut avoid_cache: HashMap<(u32, u32), bool> = HashMap::new();
+            let mut explored_edges: BTreeSet<usize> = BTreeSet::new();
             let mut heap: BinaryHeap<Reverse<(u32, u32, u32, u32, usize)>> = BinaryHeap::new();
             let mut level_truncated = false;
 
@@ -1072,6 +1074,7 @@ pub fn run_witness(
                     if is_avoided_at(&mut ck, v, next_lvl)? {
                         continue;
                     }
+                    explored_edges.insert(eid);
                     let next_faults = faults + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
                     if best_faults.get(&(v, next_lvl)).copied().unwrap_or(INF) <= next_faults {
                         continue;
@@ -1086,12 +1089,13 @@ pub fn run_witness(
                     heap.push(Reverse((next_faults, hops + 1, v, next_lvl, child_nid)));
                 }
             }
+            if level_truncated {
+                complete = false;
+            }
             if emitted_pred == 0 {
                 pred_found = false;
-                if level_truncated {
-                    complete = false;
-                }
             }
+            level_reachable_edges = Some(explored_edges);
         } else {
             let mut targets: Vec<(u32, u32, u32)> = vec![]; // (faults, hops, sid)
             for sid in 0..states {
@@ -1144,18 +1148,13 @@ pub fn run_witness(
         }
     }
 
-    // Reachable universe (respecting `-avoid`).
+    // Reachable universe (respecting `-avoid`) for `-cover-edges` / `-cover-actions` over `sp`.
     let reachable_edge_ids: Vec<usize> = (0..edges.len())
         .filter(|&eid| {
             let (u, _, v) = edges[eid];
             sp.dist[u as usize].0 != INF && !avoided[v as usize]
         })
         .collect();
-    let mut reachable_action_ids: BTreeSet<u32> = BTreeSet::new();
-    for &eid in &reachable_edge_ids {
-        let ai = edges[eid].1;
-        reachable_action_ids.insert(obs_act.get(ai as usize).copied().unwrap_or(ai));
-    }
 
     // Mode 2: Minimal covering suite over reachable edges (`-cover-edges`).
     if opts.cover_edges && pred_found {
@@ -1390,6 +1389,26 @@ pub fn run_witness(
         (false, false, false) => "none",
     };
 
+    // Compute final reachable coverage denominator from the actual explored universe,
+    // unioning emitted witness edges/actions so covered <= total always holds (including
+    // level-dependent `-pred`/`-avoid` searches).
+    let mut report_reachable_edges: BTreeSet<usize> = if let Some(lvl_edges) = level_reachable_edges {
+        let mut s = lvl_edges;
+        if opts.cover_edges || opts.cover_actions {
+            s.extend(reachable_edge_ids.iter().copied());
+        }
+        s
+    } else {
+        reachable_edge_ids.iter().copied().collect()
+    };
+    report_reachable_edges.extend(cov_edges.iter().copied());
+    let mut report_reachable_actions: BTreeSet<u32> = BTreeSet::new();
+    for &eid in &report_reachable_edges {
+        let ai = edges[eid].1;
+        report_reachable_actions.insert(obs_act.get(ai as usize).copied().unwrap_or(ai));
+    }
+    report_reachable_actions.extend(cov_actions.iter().copied());
+
     let graph_actions_reachable = graph_reachable_actions.iter().filter(|&&b| b).count();
     let json = build_json_report(
         model,
@@ -1408,9 +1427,9 @@ pub fn run_witness(
         matching_reachable,
         avoided_count,
         cov_actions.len(),
-        reachable_action_ids.len(),
+        report_reachable_actions.len(),
         cov_edges.len(),
-        reachable_edge_ids.len(),
+        report_reachable_edges.len(),
         &witnesses,
     );
     let text = build_text_report(
@@ -1425,9 +1444,9 @@ pub fn run_witness(
         matching_reachable,
         avoided_count,
         cov_actions.len(),
-        reachable_action_ids.len(),
+        report_reachable_actions.len(),
         cov_edges.len(),
-        reachable_edge_ids.len(),
+        report_reachable_edges.len(),
         &witnesses,
     );
 

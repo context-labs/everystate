@@ -688,6 +688,28 @@ test('witness: tracks TLCGet("level") in -pred evaluation and trace validation (
     assert.equal(rUnk.code, 21, `expected exit 21 (truncated) on bounded level search, got ${rUnk.code}: ${rUnk.out}`);
     const jUnk = JSON.parse(rUnk.out);
     assert.equal(jUnk.status, 'truncated');
+    assert.equal(jUnk.graph.complete, false);
+
+    // Level-aware coverage denominator must never be smaller than covered transitions/actions (no 4/3).
+    const rCov = cli(['witness', '-json', '-pred', 'L = 5 /\\ x = 3', '-avoid', 'L = 2 /\\ x # 4', 'Levels.tla'], dir);
+    assert.equal(rCov.code, 0, rCov.out);
+    const jCov = JSON.parse(rCov.out);
+    assert.equal(jCov.status, 'found');
+    assert.ok(
+      jCov.coverage.transitions.covered <= jCov.coverage.transitions.total,
+      `covered transitions ${jCov.coverage.transitions.covered} exceeded total ${jCov.coverage.transitions.total}`,
+    );
+    assert.ok(
+      jCov.coverage.actions.covered <= jCov.coverage.actions.total,
+      `covered actions ${jCov.coverage.actions.covered} exceeded total ${jCov.coverage.actions.total}`,
+    );
+
+    // Partial -k success that hits the level bound must report graph.complete = false (never silent truncation).
+    const rPartial = cli(['witness', '-json', '-pred', 'L = 1 \\/ L = 33', '-k', '3', 'Levels.tla'], dir);
+    assert.equal(rPartial.code, 0, rPartial.out);
+    const jPartial = JSON.parse(rPartial.out);
+    assert.equal(jPartial.witnessCount, 2);
+    assert.equal(jPartial.graph.complete, false, 'hitting level bound with partial -k witnesses must set graph.complete=false');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
