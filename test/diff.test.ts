@@ -812,3 +812,77 @@ test('diff: tracks TLCGet("level") during temporal PROPERTY checking (Levels PRO
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('diff: truncated Old reports unknown (not spurious violated) while complete Old + truncated New reports genuine violated', () => {
+  const dir = mkTmp('trunc-old-ring');
+  try {
+    const ringSrc = fs.readFileSync(path.resolve(here, 'liveness/Ring.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Ring.tla'), ringSrc);
+    fs.writeFileSync(path.join(dir, 'n4.cfg'), 'CONSTANT N = 4\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'n1.cfg'), 'CONSTANT N = 1\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    // Unbounded: New (N=1) refines Old (N=4) under -project y.
+    const rFull = cli(
+      ['diff', '-json', '-project', 'y', '-fail-on-regression', '-old-config', 'n4.cfg', '-new-config', 'n1.cfg', 'Ring.tla', 'Ring.tla'],
+      dir,
+    );
+    assert.equal(rFull.code, 0, rFull.out);
+    const jFull = JSON.parse(rFull.out);
+    assert.equal(jFull.refinement.status, 'holds');
+    assert.equal(jFull.refinement.refinesOld, true);
+
+    // Truncated Old (-max-states 3): Old is incomplete, so missing Flip in Old must report status='unknown'
+    // (NOT spurious 'violated') and still fail closed (exit 1) under -fail-on-regression.
+    const rTruncOld = cli(
+      ['diff', '-json', '-project', 'y', '-max-states', '3', '-fail-on-regression', '-old-config', 'n4.cfg', '-new-config', 'n1.cfg', 'Ring.tla', 'Ring.tla'],
+      dir,
+    );
+    assert.equal(rTruncOld.code, 1, `expected exit 1 fail-closed on truncated Old, got ${rTruncOld.code}: ${rTruncOld.out}`);
+    const jTruncOld = JSON.parse(rTruncOld.out);
+    assert.equal(jTruncOld.caveats.oldComplete, false);
+    assert.equal(jTruncOld.refinement.refinesOld, false);
+    assert.equal(jTruncOld.refinement.status, 'unknown', `truncated Old must not report violated: ${rTruncOld.out}`);
+    assert.equal(jTruncOld.refinement.refinementViolations.count, 0);
+
+    // Complete Old (2 states) + truncated New (genuine violation within first 3 states) must report 'violated'.
+    writeSpec(
+      dir,
+      'OldSmall',
+      `---- MODULE OldSmall ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+Inc == x < 1 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n',
+    );
+    writeSpec(
+      dir,
+      'NewBig',
+      `---- MODULE NewBig ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+Inc == x < 10 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n',
+    );
+    const rTruncNew = cli(
+      ['diff', '-json', '-max-states', '3', '-fail-on-regression', 'OldSmall.tla', 'NewBig.tla'],
+      dir,
+    );
+    assert.equal(rTruncNew.code, 1, rTruncNew.out);
+    const jTruncNew = JSON.parse(rTruncNew.out);
+    assert.equal(jTruncNew.caveats.oldComplete, true);
+    assert.equal(jTruncNew.caveats.newComplete, false);
+    assert.equal(jTruncNew.refinement.status, 'violated');
+    assert.equal(jTruncNew.refinement.refinesOld, false);
+    assert.ok(jTruncNew.refinement.refinementViolations.count >= 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

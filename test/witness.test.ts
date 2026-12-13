@@ -666,6 +666,28 @@ test('witness: tracks TLCGet("level") in -pred evaluation and trace validation (
     assert.equal(j4.status, 'found');
     assert.equal(j4.witnesses[0].hops, 3, `expected 3 hops for L=4, got ${JSON.stringify(j4.witnesses[0])}`);
     assert.equal(j4.witnesses[0].steps.length, 4);
+
+    // Level-dependent -avoid: (1,0) -> (4,1) -> (1,1) avoids (x=1 /\ L=2) by reaching (1,1) at level 3.
+    const outAvoid = path.join(dir, 'out_avoid_lvl');
+    const rAvoid = cli(
+      ['witness', '-json', '-pred', 'x = 1 /\\ y = 1', '-avoid', 'x = 1 /\\ L = 2', '-out', outAvoid, 'Levels.tla'],
+      dir,
+    );
+    assert.equal(rAvoid.code, 0, `expected exit 0 for level-dependent -avoid, got ${rAvoid.code}: ${rAvoid.out}`);
+    const jAvoid = JSON.parse(rAvoid.out);
+    assert.equal(jAvoid.status, 'found');
+    const wAvoid = jAvoid.witnesses[0];
+    assert.equal(wAvoid.hops, 2);
+    assert.equal(wAvoid.steps.length, 3);
+    assert.notEqual(wAvoid.steps[1].state.x, 1, 'step at L=2 must not have x=1');
+    assert.deepEqual(wAvoid.steps[2].state, { x: 1, y: 1 });
+    assertAllConform(dir, 'Levels.tla', outAvoid, 1);
+
+    // Unsatisfiable level-dependent predicate on cyclic graph hits depth bound and returns truncated (exit 21), never false exit 20.
+    const rUnk = cli(['witness', '-json', '-pred', 'x = 99 /\\ L >= 1', 'Levels.tla'], dir);
+    assert.equal(rUnk.code, 21, `expected exit 21 (truncated) on bounded level search, got ${rUnk.code}: ${rUnk.out}`);
+    const jUnk = JSON.parse(rUnk.out);
+    assert.equal(jUnk.status, 'truncated');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -733,6 +755,27 @@ test('witness: disables VIEW/SYMMETRY in -cover-actions, fails closed on truncat
       assert.equal(w.faults, expectedCount, `expected faults=${expectedCount} for Send(1,2): ${JSON.stringify(w)}`);
       assert.equal(w.faultSteps.length, expectedCount);
     }
+
+    // 5) Turns.tla has duplicate Exit definitions; -cover-actions must deduplicate observable (action, params) -> 9/9.
+    const turnsSrc = fs.readFileSync(path.resolve(here, 'liveness/Turns.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Turns.tla'), turnsSrc);
+    fs.writeFileSync(path.join(dir, 'Turns.cfg'), 'CONSTANT Procs = {p1, p2}\nSPECIFICATION Base\nVIEW V\nCHECK_DEADLOCK FALSE\n');
+    const outTurns = path.join(dir, 'out_turns');
+    const rTurns = cli(['witness', '-json', '-cover-actions', '-out', outTurns, 'Turns.tla'], dir);
+    assert.equal(rTurns.code, 0, rTurns.out);
+    const jTurns = JSON.parse(rTurns.out);
+    assert.equal(jTurns.coverage.actions.total, 9, `expected 9 observable actions on Turns, got ${JSON.stringify(jTurns.coverage.actions)}`);
+    assert.equal(jTurns.coverage.actions.covered, 9);
+    const obsTurns = new Set<string>();
+    for (const w of jTurns.witnesses) {
+      for (const st of w.steps) {
+        if (st.action) {
+          obsTurns.add(st.params ? `${st.action}(${JSON.stringify(st.params)})` : st.action);
+        }
+      }
+    }
+    assert.equal(obsTurns.size, 9);
+    assertAllConform(dir, 'Turns.tla', outTurns, jTurns.witnessCount, 'Turns.cfg');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

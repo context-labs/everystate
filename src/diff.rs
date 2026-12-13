@@ -2010,12 +2010,18 @@ pub fn diff_snapshots(
         lost_states_witnesses.push(StateWitness { state, depth, trace });
     }
 
+    let old_exact_and_complete = old.complete && !old.has_view && !old.has_symmetry;
+    let new_exact_and_complete = new.complete && !new.has_view && !new.has_symmetry;
+
     // Behavioral refinement check modulo stuttering:
-    // 1. Initial states: Init_New(projected) <= Init_Old(projected).
+    // Only prove refinement violations when Old's graph is complete and exact; when Old is
+    // truncated or lossy, missing Old transitions cannot certify a violation (report unknown).
     let mut init_viol_cands: Vec<(String, usize)> = vec![];
-    for (k, &nid) in &new_proj.init_keys {
-        if !old_proj.init_keys.contains_key(k) {
-            init_viol_cands.push((k.clone(), nid));
+    if old_exact_and_complete {
+        for (k, &nid) in &new_proj.init_keys {
+            if !old_proj.init_keys.contains_key(k) {
+                init_viol_cands.push((k.clone(), nid));
+            }
         }
     }
     init_viol_cands.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2105,97 +2111,99 @@ pub fn diff_snapshots(
     let mut prod_queue: VecDeque<usize> = VecDeque::new();
     let mut refinement_truncated = false;
 
-    for &init_nid in &new.inits {
-        let Some(node) = new.nodes.get(init_nid) else {
-            continue;
-        };
-        let t0 = node.state_idx;
-        if t0 >= new.states.len() {
-            continue;
-        }
-        let p0 = new_proj.state_proj_key[t0].as_str();
-        let Some(os) = old_inits_closed.get(p0) else {
-            continue;
-        };
-        if os.is_empty() {
-            continue;
-        }
-        if visited_prod.insert((t0, Rc::clone(os))) {
-            if prod_nodes.len() >= max_prod {
-                refinement_truncated = true;
-                break;
-            }
-            let pid = prod_nodes.len();
-            prod_nodes.push(ProdNode {
-                new_state: t0,
-                old_set: Rc::clone(os),
-                parent: None,
-                action_idx: None,
-                depth: 1,
-            });
-            prod_queue.push_back(pid);
-        }
-    }
-
     // Map (from_key, to_key, action_name) -> (min_depth, prod_pid, to_state_idx).
     let mut ref_viol_map: HashMap<(String, String, String), (usize, usize, usize)> = HashMap::new();
     let mut raw_next: Vec<usize> = vec![];
 
-    while !refinement_truncated {
-        let Some(pid) = prod_queue.pop_front() else {
-            break;
-        };
-        let u_new = prod_nodes[pid].new_state;
-        let u_proj = new_proj.state_proj_key[u_new].as_str();
-        let u_depth = prod_nodes[pid].depth;
-        let u_old_set = Rc::clone(&prod_nodes[pid].old_set);
-
-        for &(act_idx, v_new) in &new_adj[u_new] {
-            let v_proj = new_proj.state_proj_key[v_new].as_str();
-            let next_old_rc: Rc<Vec<usize>> = if v_proj == u_proj {
-                Rc::clone(&u_old_set)
-            } else {
-                raw_next.clear();
-                for &os in u_old_set.iter() {
-                    if let Some(targets) = old_vis_adj[os].get(v_proj) {
-                        raw_next.extend_from_slice(targets);
-                    }
-                }
-                if raw_next.is_empty() {
-                    let act_name = new
-                        .actions
-                        .get(act_idx)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| "?".into());
-                    let d = u_depth + 1;
-                    let key = (u_proj.to_string(), v_proj.to_string(), act_name);
-                    ref_viol_map
-                        .entry(key)
-                        .and_modify(|best| {
-                            if d < best.0 || (d == best.0 && pid < best.1) {
-                                *best = (d, pid, v_new);
-                            }
-                        })
-                        .or_insert((d, pid, v_new));
-                    continue;
-                }
-                Rc::new(stutter_close_old(&raw_next, &old_stutter_adj, &mut stamp, &mut cur_stamp))
+    if old_exact_and_complete {
+        for &init_nid in &new.inits {
+            let Some(node) = new.nodes.get(init_nid) else {
+                continue;
             };
-
-            if visited_prod.insert((v_new, Rc::clone(&next_old_rc))) {
+            let t0 = node.state_idx;
+            if t0 >= new.states.len() {
+                continue;
+            }
+            let p0 = new_proj.state_proj_key[t0].as_str();
+            let Some(os) = old_inits_closed.get(p0) else {
+                continue;
+            };
+            if os.is_empty() {
+                continue;
+            }
+            if visited_prod.insert((t0, Rc::clone(os))) {
                 if prod_nodes.len() >= max_prod {
                     refinement_truncated = true;
                     break;
                 }
-                let child_pid = prod_nodes.len();
+                let pid = prod_nodes.len();
                 prod_nodes.push(ProdNode {
-                    new_state: v_new,
-                    old_set: next_old_rc,
-                    parent: Some(pid),
-                    action_idx: Some(act_idx),
-                    depth: u_depth + 1,
+                    new_state: t0,
+                    old_set: Rc::clone(os),
+                    parent: None,
+                    action_idx: None,
+                    depth: 1,
                 });
-                prod_queue.push_back(child_pid);
+                prod_queue.push_back(pid);
+            }
+        }
+
+        while !refinement_truncated {
+            let Some(pid) = prod_queue.pop_front() else {
+                break;
+            };
+            let u_new = prod_nodes[pid].new_state;
+            let u_proj = new_proj.state_proj_key[u_new].as_str();
+            let u_depth = prod_nodes[pid].depth;
+            let u_old_set = Rc::clone(&prod_nodes[pid].old_set);
+
+            for &(act_idx, v_new) in &new_adj[u_new] {
+                let v_proj = new_proj.state_proj_key[v_new].as_str();
+                let next_old_rc: Rc<Vec<usize>> = if v_proj == u_proj {
+                    Rc::clone(&u_old_set)
+                } else {
+                    raw_next.clear();
+                    for &os in u_old_set.iter() {
+                        if let Some(targets) = old_vis_adj[os].get(v_proj) {
+                            raw_next.extend_from_slice(targets);
+                        }
+                    }
+                    if raw_next.is_empty() {
+                        let act_name = new
+                            .actions
+                            .get(act_idx)
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| "?".into());
+                        let d = u_depth + 1;
+                        let key = (u_proj.to_string(), v_proj.to_string(), act_name);
+                        ref_viol_map
+                            .entry(key)
+                            .and_modify(|best| {
+                                if d < best.0 || (d == best.0 && pid < best.1) {
+                                    *best = (d, pid, v_new);
+                                }
+                            })
+                            .or_insert((d, pid, v_new));
+                        continue;
+                    }
+                    Rc::new(stutter_close_old(&raw_next, &old_stutter_adj, &mut stamp, &mut cur_stamp))
+                };
+
+                if visited_prod.insert((v_new, Rc::clone(&next_old_rc))) {
+                    if prod_nodes.len() >= max_prod {
+                        refinement_truncated = true;
+                        break;
+                    }
+                    let child_pid = prod_nodes.len();
+                    prod_nodes.push(ProdNode {
+                        new_state: v_new,
+                        old_set: next_old_rc,
+                        parent: Some(pid),
+                        action_idx: Some(act_idx),
+                        depth: u_depth + 1,
+                    });
+                    prod_queue.push_back(child_pid);
+                }
             }
         }
     }
@@ -2232,21 +2240,15 @@ pub fn diff_snapshots(
         });
     }
 
-    let (refinement_status, refines_old) =
-        if init_violations_count > 0 || refinement_violations_count > 0 {
-            ("violated", false)
-        } else if refinement_truncated
-            || !old.complete
-            || !new.complete
-            || old.has_view
-            || new.has_view
-            || old.has_symmetry
-            || new.has_symmetry
-        {
-            ("unknown", false)
-        } else {
-            ("holds", true)
-        };
+    let (refinement_status, refines_old) = if !old_exact_and_complete {
+        ("unknown", false)
+    } else if init_violations_count > 0 || refinement_violations_count > 0 {
+        ("violated", false)
+    } else if refinement_truncated || !new_exact_and_complete {
+        ("unknown", false)
+    } else {
+        ("holds", true)
+    };
 
     // Action diff.
     let old_act_map: BTreeMap<String, u64> = old.actions.iter().map(|a| (a.name.clone(), a.count)).collect();
