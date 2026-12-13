@@ -567,3 +567,107 @@ INVARIANT Bound
   assert.deepEqual(rst0, { index: 0, step: 0, state: { x: 0 } });
   st.free();
 });
+
+test('schedule: Flips with lossy VIEW V never exports impossible schedules and all schedules conform', () => {
+  const dir = mkTmp('flips-view-v');
+  try {
+    const flipsSrc = fs.readFileSync(path.resolve(here, 'liveness/Flips.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), flipsSrc);
+    fs.writeFileSync(path.join(dir, 'FlipsV.cfg'), 'INIT Init\nNEXT Next\nVIEW V\n');
+
+    const r = cli(['schedule', '-config', 'FlipsV.cfg', '-target', 'pairs', '-max-schedules', '200', '-json', 'Flips.tla'], dir);
+    assert.equal(r.code, 0, r.out + r.err);
+    const rep = JSON.parse(r.out) as ScheduleReport;
+    assert.equal(rep.complete, true);
+    assert.ok(rep.schedules.length > 0);
+
+    // Every exported schedule must conform concretely (no impossible Bump(1)->Bump(1) or Bump(2)->Bump(2)).
+    assertAllConform(dir, 'Flips.tla', 'FlipsV.cfg', rep.schedules);
+
+    const seenPairs = new Set<string>();
+    const fmtStep = (st: ExportedStep) =>
+      st.params && st.params.length > 0 ? `${st.action}(${st.params.join(',')})` : st.action;
+    for (const s of rep.schedules) {
+      for (let i = 0; i + 1 < s.steps.length; i++) {
+        const pair = `${fmtStep(s.steps[i])}->${fmtStep(s.steps[i + 1])}`;
+        seenPairs.add(pair);
+        assert.notEqual(pair, 'Bump(1)->Bump(1)', `impossible pair exported in ${s.id}`);
+        assert.notEqual(pair, 'Bump(2)->Bump(2)', `impossible pair exported in ${s.id}`);
+      }
+    }
+    assert.equal(rep.coverage.covered, seenPairs.size);
+    assert.equal(rep.coverage.covered, rep.coverage.total);
+    assert.ok(seenPairs.has('Bump(1)->Clear'), 'exact search should discover Bump(1)->Clear');
+    assert.ok(seenPairs.has('Bump(1)->Bump(2)'), 'exact search should discover Bump(1)->Bump(2)');
+
+    // Also verify -target actions and -target boundaries conform 100%.
+    for (const tgt of ['actions', 'boundaries']) {
+      const rt = cli(['schedule', '-config', 'FlipsV.cfg', '-target', tgt, '-json', 'Flips.tla'], dir);
+      assert.equal(rt.code, 0, rt.out + rt.err);
+      const rept = JSON.parse(rt.out) as ScheduleReport;
+      assert.equal(rept.coverage.covered, rept.coverage.total);
+      assertAllConform(dir, 'Flips.tla', 'FlipsV.cfg', rept.schedules);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('schedule: parses parameterized -faults (Gossip Send(1,2)) and deduplicates observable action pairs (Turns.tla)', () => {
+  const dir = mkTmp('faults-and-obs-pairs');
+  try {
+    // 1) Gossip.tla with -faults 'Send(1,2)' must tag Send(1,2) as isFault=true and count faults accurately.
+    const gossipSrc = fs.readFileSync(path.resolve(here, 'liveness/Gossip.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Gossip.tla'), gossipSrc);
+    fs.writeFileSync(path.join(dir, 'Gossip.cfg'), 'CONSTANTS N = 2 K = 1 Cap = 1\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    const rGossip = cli(['schedule', '-target', 'actions', '-faults', 'Send(1,2)', '-json', 'Gossip.tla'], dir);
+    assert.equal(rGossip.code, 0, rGossip.out + rGossip.err);
+    const repGossip = JSON.parse(rGossip.out) as ScheduleReport;
+    assert.equal(repGossip.complete, true);
+    let sawSend12Fault = false;
+    for (const s of repGossip.schedules) {
+      let counted = 0;
+      for (const st of s.steps) {
+        const isSend12 =
+          st.action === 'Send' && Array.isArray(st.params) && st.params.length === 2 && st.params[0] === 1 && st.params[1] === 2;
+        assert.equal(st.isFault, isSend12, `unexpected isFault=${st.isFault} on ${st.action}(${JSON.stringify(st.params)})`);
+        if (st.isFault) {
+          counted += 1;
+          sawSend12Fault = true;
+        }
+      }
+      assert.equal(s.faultCount, counted);
+    }
+    assert.ok(sawSend12Fault, 'expected Send(1,2) step tagged isFault=true');
+    assertAllConform(dir, 'Gossip.tla', 'Gossip.cfg', repGossip.schedules);
+
+    // 2) Turns.tla has duplicate Exit definitions; -target pairs coverage must match unique exported (action, params) pairs.
+    const turnsSrc = fs.readFileSync(path.resolve(here, 'liveness/Turns.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Turns.tla'), turnsSrc);
+    fs.writeFileSync(path.join(dir, 'Turns.cfg'), 'CONSTANT Procs = {p1, p2}\nSPECIFICATION Base\nVIEW V\nCHECK_DEADLOCK FALSE\n');
+
+    const rTurns = cli(['schedule', '-target', 'pairs', '-max-schedules', '200', '-json', 'Turns.tla'], dir);
+    assert.equal(rTurns.code, 0, rTurns.out + rTurns.err);
+    const repTurns = JSON.parse(rTurns.out) as ScheduleReport;
+    assert.equal(repTurns.complete, true);
+
+    const fmtStep = (st: ExportedStep) =>
+      st.params && st.params.length > 0 ? `${st.action}(${JSON.stringify(st.params)})` : st.action;
+    const uniqueExportedPairs = new Set<string>();
+    for (const s of repTurns.schedules) {
+      for (let i = 0; i + 1 < s.steps.length; i++) {
+        uniqueExportedPairs.add(`${fmtStep(s.steps[i])}->${fmtStep(s.steps[i + 1])}`);
+      }
+    }
+    assert.equal(repTurns.coverage.covered, repTurns.coverage.total);
+    assert.equal(
+      repTurns.coverage.covered,
+      uniqueExportedPairs.size,
+      `reported pair coverage (${repTurns.coverage.covered}/${repTurns.coverage.total}) must match unique exported pairs (${uniqueExportedPairs.size})`,
+    );
+    assertAllConform(dir, 'Turns.tla', 'Turns.cfg', repTurns.schedules);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

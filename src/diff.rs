@@ -23,10 +23,11 @@ use crate::conform::{parse_json, Json};
 use crate::eval::StateRef;
 use crate::host::{HostRef, Quiet};
 use crate::intern::{err, name_str, str_of, Fail, R};
+use crate::liveness::PreparedLiveness;
 use crate::model::{build_model, Action, Model};
 use crate::value::{fmt, Inf, SetK, SetV, Value};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------------------------
@@ -43,18 +44,21 @@ pub const USAGE: &str = concat!(
     "  -max-states N          cap BFS graph states for both specs (0 = unbounded)\n",
     "  -max-depth N           cap BFS graph depth for both specs\n",
     "  -max-witnesses N       max shortest witnesses per category (default: 5)\n",
-    "  -fail-on-regression    exit 1 on safetyRegression, deadlockRegression, or !refinesOld\n",
+    "  -fail-on-regression    exit 1 on safetyRegression, deadlockRegression, temporalRegression, or !refinesOld\n",
     "  -json                  print a single JSON diff report\n",
     "  -h, -help, --help      show this help message\n\n",
     "Exit status: 0 on success (or 1 with -fail-on-regression when a regression is detected),\n",
     "1 on CLI/diff error, 10 assumption, 75 evaluation error, 150 parse error, 151 config error.\n"
 );
 
+pub const DEFAULT_MAX_PRODUCT_STATES: usize = 200_000;
+
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
     pub project: Option<Vec<String>>,
     pub max_witnesses: usize,
     pub fail_on_regression: bool,
+    pub max_product_states: usize,
 }
 
 impl Default for DiffOptions {
@@ -63,6 +67,7 @@ impl Default for DiffOptions {
             project: None,
             max_witnesses: 5,
             fail_on_regression: false,
+            max_product_states: DEFAULT_MAX_PRODUCT_STATES,
         }
     }
 }
@@ -392,6 +397,9 @@ pub struct SnapshotViolations {
     pub safety_violation: Option<SafetyViolation>,
     pub deadlock_ok: bool,
     pub deadlock_witness: Option<Vec<WitnessStep>>,
+    pub temporal_ok: bool,
+    pub temporal_checked: bool,
+    pub temporal_violation: Option<SafetyViolation>,
 }
 
 impl Default for SnapshotViolations {
@@ -401,6 +409,9 @@ impl Default for SnapshotViolations {
             safety_violation: None,
             deadlock_ok: true,
             deadlock_witness: None,
+            temporal_ok: true,
+            temporal_checked: true,
+            temporal_violation: None,
         }
     }
 }
@@ -430,6 +441,7 @@ pub struct CanonicalSnapshot {
     pub has_view: bool,
     pub has_symmetry: bool,
     pub has_constraints: bool,
+    pub has_temporal_props: bool,
 }
 
 impl CanonicalSnapshot {
@@ -485,6 +497,12 @@ impl CanonicalSnapshot {
                     .map(|tr| Json::Arr(tr.iter().map(|s| s.to_json()).collect()))
                     .unwrap_or(Json::Null),
             ),
+            ("temporalOk".into(), Json::Bool(self.violations.temporal_ok)),
+            ("temporalChecked".into(), Json::Bool(self.violations.temporal_checked)),
+            (
+                "temporalViolation".into(),
+                self.violations.temporal_violation.as_ref().map(|v| v.to_json()).unwrap_or(Json::Null),
+            ),
         ]);
 
         Json::Obj(vec![
@@ -505,6 +523,7 @@ impl CanonicalSnapshot {
             ("hasView".into(), Json::Bool(self.has_view)),
             ("hasSymmetry".into(), Json::Bool(self.has_symmetry)),
             ("hasConstraints".into(), Json::Bool(self.has_constraints)),
+            ("hasTemporalProps".into(), Json::Bool(self.has_temporal_props)),
         ])
     }
 
@@ -594,6 +613,13 @@ impl CanonicalSnapshot {
             _ => return Err("snapshot 'deadlockWitness' must be array or null".into()),
         };
 
+        let temporal_ok = opt_bool(vobj, "temporalOk").unwrap_or(true);
+        let temporal_checked = opt_bool(vobj, "temporalChecked").unwrap_or(true);
+        let temporal_violation = match vobj.get("temporalViolation") {
+            None | Some(Json::Null) => None,
+            Some(tv) => Some(SafetyViolation::from_json(tv)?),
+        };
+
         let complete = req_bool(j, "complete")?;
         let total_states = req_usize(j, "totalStates")?;
         let expanded_states = req_usize(j, "expandedStates")?;
@@ -601,6 +627,7 @@ impl CanonicalSnapshot {
         let has_view = opt_bool(j, "hasView").unwrap_or(false);
         let has_symmetry = opt_bool(j, "hasSymmetry").unwrap_or(false);
         let has_constraints = opt_bool(j, "hasConstraints").unwrap_or(false);
+        let has_temporal_props = opt_bool(j, "hasTemporalProps").unwrap_or(false);
 
         Ok(CanonicalSnapshot {
             spec,
@@ -616,6 +643,9 @@ impl CanonicalSnapshot {
                 safety_violation,
                 deadlock_ok,
                 deadlock_witness,
+                temporal_ok,
+                temporal_checked,
+                temporal_violation,
             },
             complete,
             total_states,
@@ -624,6 +654,7 @@ impl CanonicalSnapshot {
             has_view,
             has_symmetry,
             has_constraints,
+            has_temporal_props,
         })
     }
 }
@@ -790,6 +821,7 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
     }
 
     // Run bounded BFS with full graph recording and invariants deferred so full graph is captured.
+    let has_temporal_props = !model.live_props.is_empty();
     let mut ck = Checker::new(
         model,
         CheckOptions {
@@ -804,7 +836,29 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
     );
     ck.set_limits(opts.max_states, opts.max_depth);
     ck.skip_invariants();
-    if model.view.is_some() || model.symmetry.is_some() {
+    let mut prepared_live: Option<PreparedLiveness> = if has_temporal_props {
+        match PreparedLiveness::new(model, &ck) {
+            Ok(p) => p,
+            Err(r) => {
+                return Err(Box::new(Fail::Check {
+                    status: r.status,
+                    message: r.message.unwrap_or_else(|| "Temporal property preparation failed.".into()),
+                }));
+            }
+        }
+    } else {
+        None
+    };
+    let temporal_reads_level = has_temporal_props
+        && model
+            .live_props
+            .iter()
+            .chain(model.fairness.iter())
+            .any(|p| crate::compile::reads_level(p.e, &p.ctx));
+    if prepared_live.is_some() {
+        ck.live_levels = model.symmetry.is_none() && temporal_reads_level;
+    }
+    if model.view.is_some() || model.symmetry.is_some() || has_temporal_props || ck.live_levels {
         ck.keep_real_steps();
     }
 
@@ -850,42 +904,214 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
     let total_states = ck.states.len();
     let expanded_states = ck.head;
     let complete = !stopped_on_property && !ck.truncated();
+    let has_constraints = !model.constraints.is_empty() || !model.action_constraints.is_empty();
 
     // Check invariants in BFS order so the first violation has a shortest witness.
+    // Under CONSTRAINT / ACTION_CONSTRAINT, match checker.rs:2351-2375 and 3435-3469 by also
+    // checking invariants on generated initial/successor states pruned by constraints.
     if violations.safety_ok && !model.invariants.is_empty() {
-        for sid in 0..total_states {
-            let st = ck.state_at(sid);
-            if let Some((ii, res)) = ck.check_invariants(&st) {
-                let inv_name = model.invariants[ii].name.clone();
-                let kind = if ck.parent[sid] == NO_PARENT {
-                    "invariant-init"
-                } else {
-                    "invariant"
-                };
-                let message = match res {
-                    Ok(_) => None,
-                    Err(e) => Some(format!(
-                        "Evaluating invariant {} failed: {}",
-                        inv_name,
-                        ck.describe_err(&e, false)
-                    )),
-                };
-                let tr = ck.trace_to(sid);
-                violations.safety_ok = false;
-                violations.safety_violation = Some(SafetyViolation {
-                    kind: kind.to_string(),
-                    name: Some(inv_name),
-                    message,
-                    trace: trace_steps_from_checker(&tr, &dumped_vars, &var_indices, &raw_action_names),
-                });
-                break;
+        if !has_constraints {
+            for sid in 0..total_states {
+                ck.set_level(ck.level_of(sid));
+                let st = ck.state_at(sid);
+                if let Some((ii, res)) = ck.check_invariants(&st) {
+                    let inv_name = model.invariants[ii].name.clone();
+                    let kind = if ck.parent[sid] == NO_PARENT {
+                        "invariant-init"
+                    } else {
+                        "invariant"
+                    };
+                    let message = match res {
+                        Ok(_) => None,
+                        Err(e) => Some(format!(
+                            "Evaluating invariant {} failed: {}",
+                            inv_name,
+                            ck.describe_err(&e, false)
+                        )),
+                    };
+                    let tr = ck.trace_to(sid);
+                    violations.safety_ok = false;
+                    violations.safety_violation = Some(SafetyViolation {
+                        kind: kind.to_string(),
+                        name: Some(inv_name),
+                        message,
+                        trace: trace_steps_from_checker(&tr, &dumped_vars, &var_indices, &raw_action_names),
+                    });
+                    break;
+                }
             }
+        } else {
+            let mut checked_in_model = vec![false; total_states];
+            ck.set_level(1);
+            let raw_inits = ck.enumerate_init()?;
+            for st in &raw_inits {
+                ck.set_level(1);
+                let mut in_model = true;
+                for c in &model.constraints {
+                    if !ck.eval_pred(c, st, None)? {
+                        in_model = false;
+                        break;
+                    }
+                }
+                let mut should_check = true;
+                let mut sid_opt: Option<usize> = None;
+                if in_model {
+                    if let Ok(Some(id)) = ck.state_id_of(st) {
+                        let id_u = id as usize;
+                        if id_u < total_states {
+                            sid_opt = Some(id_u);
+                            if checked_in_model[id_u] {
+                                should_check = false;
+                            } else {
+                                checked_in_model[id_u] = true;
+                            }
+                        }
+                    }
+                }
+                if should_check {
+                    if let Some((ii, res)) = ck.check_invariants(st) {
+                        let inv_name = model.invariants[ii].name.clone();
+                        let message = match res {
+                            Ok(_) => None,
+                            Err(e) => Some(format!(
+                                "Evaluating invariant {} failed: {}",
+                                inv_name,
+                                ck.describe_err(&e, false)
+                            )),
+                        };
+                        let tr = match sid_opt {
+                            Some(sid) => ck.trace_to(sid),
+                            None => vec![TraceStep { state: st.clone(), action: None, id: -1 }],
+                        };
+                        violations.safety_ok = false;
+                        violations.safety_violation = Some(SafetyViolation {
+                            kind: "invariant-init".to_string(),
+                            name: Some(inv_name),
+                            message,
+                            trace: trace_steps_from_checker(&tr, &dumped_vars, &var_indices, &raw_action_names),
+                        });
+                        break;
+                    }
+                }
+            }
+            if violations.safety_ok {
+                let mut succs_buf = vec![];
+                let mut acts_buf = vec![];
+                'bfs_inv: for sid in 0..expanded_states {
+                    let lvl = ck.level_of(sid);
+                    ck.set_level(lvl);
+                    let s = ck.state_at(sid);
+                    succs_buf.clear();
+                    acts_buf.clear();
+                    ck.successors(&s, &mut succs_buf, &mut acts_buf)?;
+                    for (t, ai) in succs_buf.iter().zip(acts_buf.iter()) {
+                        let mut in_model = true;
+                        ck.set_level(lvl + 1);
+                        for c in &model.constraints {
+                            if !ck.eval_pred(c, t, None)? {
+                                in_model = false;
+                                break;
+                            }
+                        }
+                        if in_model {
+                            ck.set_level(lvl);
+                            for c in &model.action_constraints {
+                                if !ck.eval_pred(c, &s, Some(t))? {
+                                    in_model = false;
+                                    break;
+                                }
+                            }
+                        }
+                        ck.set_level(lvl + 1);
+                        let mut should_check = true;
+                        if in_model {
+                            if let Ok(Some(id)) = ck.state_id_of(t) {
+                                let id_u = id as usize;
+                                if id_u < total_states {
+                                    if checked_in_model[id_u] {
+                                        should_check = false;
+                                    } else {
+                                        checked_in_model[id_u] = true;
+                                    }
+                                }
+                            }
+                        }
+                        if should_check {
+                            if let Some((ii, res)) = ck.check_invariants(t) {
+                                let inv_name = model.invariants[ii].name.clone();
+                                let message = match res {
+                                    Ok(_) => None,
+                                    Err(e) => Some(format!(
+                                        "Evaluating invariant {} failed: {}",
+                                        inv_name,
+                                        ck.describe_err(&e, false)
+                                    )),
+                                };
+                                let mut tr = ck.trace_to(sid);
+                                tr.push(TraceStep {
+                                    state: t.clone(),
+                                    action: Some(*ai as usize),
+                                    id: -1,
+                                });
+                                violations.safety_ok = false;
+                                violations.safety_violation = Some(SafetyViolation {
+                                    kind: "invariant".to_string(),
+                                    name: Some(inv_name),
+                                    message,
+                                    trace: trace_steps_from_checker(
+                                        &tr,
+                                        &dumped_vars,
+                                        &var_indices,
+                                        &raw_action_names,
+                                    ),
+                                });
+                                break 'bfs_inv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check temporal properties (PROPERTY) when present and graph exploration completed.
+    if has_temporal_props {
+        if complete {
+            if let Some(mut plive) = prepared_live.take() {
+                if plive.branches > 0 {
+                    let live_res = plive.check_upto(model, &ck, total_states);
+                    model.ev.trace_at.take();
+                    match live_res {
+                        Ok(None) => {
+                            violations.temporal_ok = true;
+                            violations.temporal_checked = true;
+                        }
+                        Ok(Some(r)) => {
+                            violations.temporal_ok = false;
+                            violations.temporal_checked = true;
+                            let trace = r
+                                .trace
+                                .as_deref()
+                                .map(|tr| trace_steps_from_checker(tr, &dumped_vars, &var_indices, &raw_action_names))
+                                .unwrap_or_default();
+                            violations.temporal_violation = Some(SafetyViolation {
+                                kind: r.status.to_string(),
+                                name: r.name.clone(),
+                                message: r.message.clone(),
+                                trace,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        } else {
+            violations.temporal_checked = false;
         }
     }
 
     // Check deadlock in BFS order across expanded states (respecting CHECK_DEADLOCK FALSE).
     if model.check_deadlock {
-        let has_constraints = !model.constraints.is_empty() || !model.action_constraints.is_empty();
         let mut succs_buf = vec![];
         let mut acts_buf = vec![];
         for sid in 0..expanded_states {
@@ -992,7 +1218,8 @@ pub fn build_canonical_snapshot(model: &Model, opts: &DumpOptions) -> Result<Can
         depth: ck.depth,
         has_view: model.view.is_some(),
         has_symmetry: model.symmetry.is_some(),
-        has_constraints: !model.constraints.is_empty() || !model.action_constraints.is_empty(),
+        has_constraints,
+        has_temporal_props,
     })
 }
 
@@ -1057,6 +1284,9 @@ pub struct DiffReport {
 
     // Refinement check (New refines Old modulo stuttering)
     pub refines_old: bool,
+    pub refinement_status: &'static str,
+    pub refinement_product_states: usize,
+    pub refinement_truncated: bool,
     pub init_violations_count: usize,
     pub init_violations_witnesses: Vec<InitViolationWitness>,
     pub refinement_violations_count: usize,
@@ -1072,7 +1302,7 @@ pub struct DiffReport {
     pub new_reachable_actions: Vec<String>,
     pub new_dead_actions: Vec<String>,
 
-    // Safety and deadlock diff
+    // Safety, deadlock, and temporal diff
     pub old_safety_ok: bool,
     pub new_safety_ok: bool,
     pub safety_regression: bool,
@@ -1081,15 +1311,22 @@ pub struct DiffReport {
     pub new_deadlock_ok: bool,
     pub deadlock_regression: bool,
     pub deadlock_fixed: bool,
+    pub old_temporal_ok: bool,
+    pub new_temporal_ok: bool,
+    pub temporal_regression: bool,
+    pub temporal_fixed: bool,
     pub old_violation: Option<SafetyViolation>,
     pub new_violation: Option<SafetyViolation>,
     pub old_deadlock_witness: Option<Vec<WitnessStep>>,
     pub new_deadlock_witness: Option<Vec<WitnessStep>>,
+    pub old_temporal_violation: Option<SafetyViolation>,
+    pub new_temporal_violation: Option<SafetyViolation>,
 
     // Caveats
     pub incomplete_graph: bool,
     pub old_complete: bool,
     pub new_complete: bool,
+    pub temporal_checked: bool,
     pub projected: bool,
     pub empty_projection: bool,
     pub view_or_symmetry: bool,
@@ -1099,7 +1336,10 @@ pub struct DiffReport {
 
 impl DiffReport {
     pub fn has_regression(&self) -> bool {
-        self.safety_regression || self.deadlock_regression || !self.refines_old
+        self.safety_regression
+            || self.deadlock_regression
+            || self.temporal_regression
+            || !self.refines_old
     }
 
     pub fn to_json(&self) -> String {
@@ -1195,6 +1435,9 @@ impl DiffReport {
                 "refinement".into(),
                 Json::Obj(vec![
                     ("refinesOld".into(), Json::Bool(self.refines_old)),
+                    ("status".into(), js(self.refinement_status)),
+                    ("productStates".into(), ju(self.refinement_product_states)),
+                    ("truncated".into(), Json::Bool(self.refinement_truncated)),
                     (
                         "initViolations".into(),
                         Json::Obj(vec![
@@ -1235,6 +1478,10 @@ impl DiffReport {
                     ("newDeadlockOk".into(), Json::Bool(self.new_deadlock_ok)),
                     ("deadlockRegression".into(), Json::Bool(self.deadlock_regression)),
                     ("deadlockFixed".into(), Json::Bool(self.deadlock_fixed)),
+                    ("oldTemporalOk".into(), Json::Bool(self.old_temporal_ok)),
+                    ("newTemporalOk".into(), Json::Bool(self.new_temporal_ok)),
+                    ("temporalRegression".into(), Json::Bool(self.temporal_regression)),
+                    ("temporalFixed".into(), Json::Bool(self.temporal_fixed)),
                     (
                         "oldViolation".into(),
                         self.old_violation.as_ref().map(|v| v.to_json()).unwrap_or(Json::Null),
@@ -1257,6 +1504,14 @@ impl DiffReport {
                             .map(|tr| Json::Obj(vec![("trace".into(), Json::Arr(tr.iter().map(|s| s.to_json()).collect()))]))
                             .unwrap_or(Json::Null),
                     ),
+                    (
+                        "oldTemporalViolation".into(),
+                        self.old_temporal_violation.as_ref().map(|v| v.to_json()).unwrap_or(Json::Null),
+                    ),
+                    (
+                        "newTemporalViolation".into(),
+                        self.new_temporal_violation.as_ref().map(|v| v.to_json()).unwrap_or(Json::Null),
+                    ),
                 ]),
             ),
             (
@@ -1265,6 +1520,8 @@ impl DiffReport {
                     ("incompleteGraph".into(), Json::Bool(self.incomplete_graph)),
                     ("oldComplete".into(), Json::Bool(self.old_complete)),
                     ("newComplete".into(), Json::Bool(self.new_complete)),
+                    ("refinementTruncated".into(), Json::Bool(self.refinement_truncated)),
+                    ("temporalChecked".into(), Json::Bool(self.temporal_checked)),
                     ("projected".into(), Json::Bool(self.projected)),
                     ("emptyProjection".into(), Json::Bool(self.empty_projection)),
                     ("viewOrSymmetry".into(), Json::Bool(self.view_or_symmetry)),
@@ -1343,7 +1600,11 @@ impl DiffReport {
 
         o += &format!(
             "\nRefinement (New refines Old modulo stuttering): {} ({} init violations, {} step violations)\n",
-            if self.refines_old { "YES" } else { "NO" },
+            match self.refinement_status {
+                "holds" => "YES",
+                "unknown" => "UNKNOWN",
+                _ => "NO",
+            },
             self.init_violations_count,
             self.refinement_violations_count
         );
@@ -1410,6 +1671,21 @@ impl DiffReport {
                 v.kind,
                 v.name.as_deref().unwrap_or(""),
                 v.trace.len()
+            );
+        }
+        if !self.old_temporal_ok || !self.new_temporal_ok || !self.temporal_checked {
+            o += &format!(
+                "  Temporal: {} -> {}{}{}\n",
+                if self.old_temporal_ok { "OK" } else { "VIOLATED" },
+                if self.new_temporal_ok { "OK" } else { "VIOLATED" },
+                if self.temporal_regression {
+                    " [REGRESSION]"
+                } else if self.temporal_fixed {
+                    " [FIXED]"
+                } else {
+                    ""
+                },
+                if self.temporal_checked { "" } else { " [INCOMPLETE]" }
             );
         }
 
@@ -1537,17 +1813,117 @@ fn reconstruct_node_trace(
     out
 }
 
-fn node_depth(snap: &CanonicalSnapshot, target_node: usize) -> usize {
-    let mut d = 0usize;
-    let mut cur = Some(target_node);
-    while let Some(nid) = cur {
-        d += 1;
-        if d > snap.nodes.len() {
+fn compute_node_depths(snap: &CanonicalSnapshot) -> Vec<usize> {
+    let n = snap.nodes.len();
+    let mut depths = vec![0usize; n];
+    let mut stack: Vec<usize> = vec![];
+    for start in 0..n {
+        if depths[start] != 0 {
+            continue;
+        }
+        stack.clear();
+        let mut cur = Some(start);
+        let mut base_depth = 0usize;
+        while let Some(nid) = cur {
+            if nid >= n {
+                break;
+            }
+            if depths[nid] != 0 {
+                base_depth = depths[nid];
+                break;
+            }
+            depths[nid] = usize::MAX;
+            stack.push(nid);
+            cur = snap.nodes[nid].parent;
+        }
+        if base_depth == usize::MAX {
+            base_depth = 0;
+        }
+        let mut d = base_depth;
+        for &nid in stack.iter().rev() {
+            d = (d + 1).min(n);
+            depths[nid] = d;
+        }
+    }
+    depths
+}
+
+struct ProdNode {
+    new_state: usize,
+    old_set: Rc<Vec<usize>>,
+    parent: Option<usize>,
+    action_idx: Option<usize>,
+    depth: usize,
+}
+
+fn reconstruct_prod_trace(
+    new: &CanonicalSnapshot,
+    new_proj: &ProjectedView,
+    prod_nodes: &[ProdNode],
+    target_pid: usize,
+) -> Vec<WitnessStep> {
+    let mut chain: Vec<usize> = vec![];
+    let mut cur = Some(target_pid);
+    let mut guard = 0usize;
+    while let Some(pid) = cur {
+        chain.push(pid);
+        guard += 1;
+        if guard > prod_nodes.len() {
             break;
         }
-        cur = snap.nodes.get(nid).and_then(|n| n.parent);
+        cur = prod_nodes.get(pid).and_then(|n| n.parent);
     }
-    d
+    chain.reverse();
+
+    let mut out = Vec::with_capacity(chain.len());
+    for (pos, &pid) in chain.iter().enumerate() {
+        let pnode = &prod_nodes[pid];
+        let action = if pos == 0 {
+            None
+        } else {
+            pnode
+                .action_idx
+                .and_then(|ai| new.actions.get(ai))
+                .map(|a| a.name.clone())
+        };
+        let state = new_proj.state_proj_display[pnode.new_state].clone();
+        out.push(WitnessStep { action, state });
+    }
+    out
+}
+
+fn stutter_close_old(
+    seeds: &[usize],
+    old_stutter_adj: &[Vec<usize>],
+    stamp: &mut [u32],
+    cur_stamp: &mut u32,
+) -> Vec<usize> {
+    *cur_stamp = cur_stamp.wrapping_add(1);
+    if *cur_stamp == 0 {
+        stamp.fill(0);
+        *cur_stamp = 1;
+    }
+    let st = *cur_stamp;
+    let mut q: VecDeque<usize> = VecDeque::new();
+    let mut out: Vec<usize> = Vec::new();
+    for &s in seeds {
+        if s < stamp.len() && stamp[s] != st {
+            stamp[s] = st;
+            out.push(s);
+            q.push_back(s);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &v in &old_stutter_adj[u] {
+            if v < stamp.len() && stamp[v] != st {
+                stamp[v] = st;
+                out.push(v);
+                q.push_back(v);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Pure, wasm32-compatible semantic diff between two isolated canonical snapshots.
@@ -1592,6 +1968,8 @@ pub fn diff_snapshots(
 
     let old_proj = project_snapshot(old, &projected_vars)?;
     let new_proj = project_snapshot(new, &projected_vars)?;
+    let old_depths = compute_node_depths(old);
+    let new_depths = compute_node_depths(new);
 
     // Reachable projected state diff.
     let old_reachable_count = old_proj.key_to_first_node.len();
@@ -1605,7 +1983,7 @@ pub fn diff_snapshots(
     let mut newly_candidates: Vec<(usize, String, usize)> = vec![];
     for (k, &nid) in &new_proj.key_to_first_node {
         if !old_proj.key_to_first_node.contains_key(k) {
-            newly_candidates.push((node_depth(new, nid), k.clone(), nid));
+            newly_candidates.push((new_depths[nid], k.clone(), nid));
         }
     }
     newly_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1620,7 +1998,7 @@ pub fn diff_snapshots(
     let mut lost_candidates: Vec<(usize, String, usize)> = vec![];
     for (k, &nid) in &old_proj.key_to_first_node {
         if !new_proj.key_to_first_node.contains_key(k) {
-            lost_candidates.push((node_depth(old, nid), k.clone(), nid));
+            lost_candidates.push((old_depths[nid], k.clone(), nid));
         }
     }
     lost_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1632,12 +2010,18 @@ pub fn diff_snapshots(
         lost_states_witnesses.push(StateWitness { state, depth, trace });
     }
 
-    // Refinement check modulo stuttering:
-    // 1. Initial states: Init_New(projected) <= Init_Old(projected).
+    let old_exact_and_complete = old.complete && !old.has_view && !old.has_symmetry;
+    let new_exact_and_complete = new.complete && !new.has_view && !new.has_symmetry;
+
+    // Behavioral refinement check modulo stuttering:
+    // Only prove refinement violations when Old's graph is complete and exact; when Old is
+    // truncated or lossy, missing Old transitions cannot certify a violation (report unknown).
     let mut init_viol_cands: Vec<(String, usize)> = vec![];
-    for (k, &nid) in &new_proj.init_keys {
-        if !old_proj.init_keys.contains_key(k) {
-            init_viol_cands.push((k.clone(), nid));
+    if old_exact_and_complete {
+        for (k, &nid) in &new_proj.init_keys {
+            if !old_proj.init_keys.contains_key(k) {
+                init_viol_cands.push((k.clone(), nid));
+            }
         }
     }
     init_viol_cands.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1649,52 +2033,185 @@ pub fn diff_snapshots(
         init_violations_witnesses.push(InitViolationWitness { state, trace });
     }
 
-    // 2. Non-stuttering projected transitions of New must exist in Old's projected transitions.
-    let mut old_transitions: HashSet<(&str, &str)> = HashSet::new();
+    // 2. Exact projected behavioral refinement via product exploration of
+    //    (new_concrete_state, stutter_closed_compatible_old_concrete_states).
+    let mut old_stutter_adj: Vec<Vec<usize>> = vec![vec![]; old.states.len()];
+    let mut old_vis_adj: Vec<HashMap<&str, Vec<usize>>> = vec![HashMap::new(); old.states.len()];
     for e in &old.edges {
-        if let Some(from_node) = old.nodes.get(e.from_node) {
-            let fk = old_proj.state_proj_key[from_node.state_idx].as_str();
-            let tk = old_proj.state_proj_key[e.to_state_idx].as_str();
-            if fk != tk {
-                old_transitions.insert((fk, tk));
+        let Some(from_node) = old.nodes.get(e.from_node) else {
+            continue;
+        };
+        let u = from_node.state_idx;
+        let v = e.to_state_idx;
+        if u >= old.states.len() || v >= old.states.len() {
+            continue;
+        }
+        let fk = old_proj.state_proj_key[u].as_str();
+        let tk = old_proj.state_proj_key[v].as_str();
+        if fk == tk {
+            if u != v {
+                old_stutter_adj[u].push(v);
+            }
+        } else {
+            old_vis_adj[u].entry(tk).or_default().push(v);
+        }
+    }
+    for adj in &mut old_stutter_adj {
+        adj.sort_unstable();
+        adj.dedup();
+    }
+    for map in &mut old_vis_adj {
+        for targets in map.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+    }
+
+    let mut new_adj: Vec<Vec<(usize, usize)>> = vec![vec![]; new.states.len()];
+    for e in &new.edges {
+        let Some(from_node) = new.nodes.get(e.from_node) else {
+            continue;
+        };
+        let u = from_node.state_idx;
+        let v = e.to_state_idx;
+        if u >= new.states.len() || v >= new.states.len() {
+            continue;
+        }
+        new_adj[u].push((e.action_idx, v));
+    }
+
+    let mut stamp = vec![0u32; old.states.len()];
+    let mut cur_stamp = 0u32;
+
+    let mut old_inits_raw: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &nid in &old.inits {
+        if let Some(node) = old.nodes.get(nid) {
+            let s = node.state_idx;
+            if s < old.states.len() {
+                old_inits_raw
+                    .entry(old_proj.state_proj_key[s].as_str())
+                    .or_default()
+                    .push(s);
+            }
+        }
+    }
+    let mut old_inits_closed: HashMap<&str, Rc<Vec<usize>>> = HashMap::new();
+    for (k, seeds) in old_inits_raw {
+        let closed = stutter_close_old(&seeds, &old_stutter_adj, &mut stamp, &mut cur_stamp);
+        old_inits_closed.insert(k, Rc::new(closed));
+    }
+
+    let max_prod = if opts.max_product_states == 0 {
+        usize::MAX
+    } else {
+        opts.max_product_states
+    };
+    let mut prod_nodes: Vec<ProdNode> = vec![];
+    let mut visited_prod: HashSet<(usize, Rc<Vec<usize>>)> = HashSet::new();
+    let mut prod_queue: VecDeque<usize> = VecDeque::new();
+    let mut refinement_truncated = false;
+
+    // Map (from_key, to_key, action_name) -> (min_depth, prod_pid, to_state_idx).
+    let mut ref_viol_map: HashMap<(String, String, String), (usize, usize, usize)> = HashMap::new();
+    let mut raw_next: Vec<usize> = vec![];
+
+    if old_exact_and_complete {
+        for &init_nid in &new.inits {
+            let Some(node) = new.nodes.get(init_nid) else {
+                continue;
+            };
+            let t0 = node.state_idx;
+            if t0 >= new.states.len() {
+                continue;
+            }
+            let p0 = new_proj.state_proj_key[t0].as_str();
+            let Some(os) = old_inits_closed.get(p0) else {
+                continue;
+            };
+            if os.is_empty() {
+                continue;
+            }
+            if visited_prod.insert((t0, Rc::clone(os))) {
+                if prod_nodes.len() >= max_prod {
+                    refinement_truncated = true;
+                    break;
+                }
+                let pid = prod_nodes.len();
+                prod_nodes.push(ProdNode {
+                    new_state: t0,
+                    old_set: Rc::clone(os),
+                    parent: None,
+                    action_idx: None,
+                    depth: 1,
+                });
+                prod_queue.push_back(pid);
+            }
+        }
+
+        while !refinement_truncated {
+            let Some(pid) = prod_queue.pop_front() else {
+                break;
+            };
+            let u_new = prod_nodes[pid].new_state;
+            let u_proj = new_proj.state_proj_key[u_new].as_str();
+            let u_depth = prod_nodes[pid].depth;
+            let u_old_set = Rc::clone(&prod_nodes[pid].old_set);
+
+            for &(act_idx, v_new) in &new_adj[u_new] {
+                let v_proj = new_proj.state_proj_key[v_new].as_str();
+                let next_old_rc: Rc<Vec<usize>> = if v_proj == u_proj {
+                    Rc::clone(&u_old_set)
+                } else {
+                    raw_next.clear();
+                    for &os in u_old_set.iter() {
+                        if let Some(targets) = old_vis_adj[os].get(v_proj) {
+                            raw_next.extend_from_slice(targets);
+                        }
+                    }
+                    if raw_next.is_empty() {
+                        let act_name = new
+                            .actions
+                            .get(act_idx)
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| "?".into());
+                        let d = u_depth + 1;
+                        let key = (u_proj.to_string(), v_proj.to_string(), act_name);
+                        ref_viol_map
+                            .entry(key)
+                            .and_modify(|best| {
+                                if d < best.0 || (d == best.0 && pid < best.1) {
+                                    *best = (d, pid, v_new);
+                                }
+                            })
+                            .or_insert((d, pid, v_new));
+                        continue;
+                    }
+                    Rc::new(stutter_close_old(&raw_next, &old_stutter_adj, &mut stamp, &mut cur_stamp))
+                };
+
+                if visited_prod.insert((v_new, Rc::clone(&next_old_rc))) {
+                    if prod_nodes.len() >= max_prod {
+                        refinement_truncated = true;
+                        break;
+                    }
+                    let child_pid = prod_nodes.len();
+                    prod_nodes.push(ProdNode {
+                        new_state: v_new,
+                        old_set: next_old_rc,
+                        parent: Some(pid),
+                        action_idx: Some(act_idx),
+                        depth: u_depth + 1,
+                    });
+                    prod_queue.push_back(child_pid);
+                }
             }
         }
     }
 
-    // Map (from_key, to_key, action_name) -> (min_depth, from_node, to_state_idx).
-    let mut ref_viol_map: HashMap<(String, String, String), (usize, usize, usize)> = HashMap::new();
-    for e in &new.edges {
-        let Some(from_node_obj) = new.nodes.get(e.from_node) else {
-            continue;
-        };
-        let fk = &new_proj.state_proj_key[from_node_obj.state_idx];
-        let tk = &new_proj.state_proj_key[e.to_state_idx];
-        if fk == tk {
-            // Stuttering step under projection is always allowed by TLA+ refinement [Next]_v.
-            continue;
-        }
-        if !old_transitions.contains(&(fk.as_str(), tk.as_str())) {
-            let act_name = new
-                .actions
-                .get(e.action_idx)
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| "?".into());
-            let d = node_depth(new, e.from_node) + 1;
-            let key = (fk.clone(), tk.clone(), act_name);
-            ref_viol_map
-                .entry(key)
-                .and_modify(|best| {
-                    if d < best.0 || (d == best.0 && e.from_node < best.1) {
-                        *best = (d, e.from_node, e.to_state_idx);
-                    }
-                })
-                .or_insert((d, e.from_node, e.to_state_idx));
-        }
-    }
-
+    let refinement_product_states = prod_nodes.len();
     let mut ref_viol_list: Vec<(usize, String, String, String, usize, usize)> = ref_viol_map
         .into_iter()
-        .map(|((fk, tk, act), (d, from_node, to_si))| (d, fk, tk, act, from_node, to_si))
+        .map(|((fk, tk, act), (d, pid, to_si))| (d, fk, tk, act, pid, to_si))
         .collect();
     ref_viol_list.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -1704,11 +2221,11 @@ pub fn diff_snapshots(
     });
     let refinement_violations_count = ref_viol_list.len();
     let mut refinement_violations_witnesses = Vec::new();
-    for (depth, _fk, _tk, action, from_node, to_si) in
+    for (depth, _fk, _tk, action, pid, to_si) in
         ref_viol_list.into_iter().take(opts.max_witnesses)
     {
-        let mut trace = reconstruct_node_trace(new, &new_proj, from_node);
-        let from = new_proj.state_proj_display[new.nodes[from_node].state_idx].clone();
+        let mut trace = reconstruct_prod_trace(new, &new_proj, &prod_nodes, pid);
+        let from = new_proj.state_proj_display[prod_nodes[pid].new_state].clone();
         let to = new_proj.state_proj_display[to_si].clone();
         trace.push(WitnessStep {
             action: Some(action.clone()),
@@ -1723,7 +2240,15 @@ pub fn diff_snapshots(
         });
     }
 
-    let refines_old = init_violations_count == 0 && refinement_violations_count == 0;
+    let (refinement_status, refines_old) = if !old_exact_and_complete {
+        ("unknown", false)
+    } else if init_violations_count > 0 || refinement_violations_count > 0 {
+        ("violated", false)
+    } else if refinement_truncated || !new_exact_and_complete {
+        ("unknown", false)
+    } else {
+        ("holds", true)
+    };
 
     // Action diff.
     let old_act_map: BTreeMap<String, u64> = old.actions.iter().map(|a| (a.name.clone(), a.count)).collect();
@@ -1754,7 +2279,7 @@ pub fn diff_snapshots(
     let new_reachable_actions: Vec<String> = new_act_map.iter().filter(|(_, &c)| c > 0).map(|(k, _)| k.clone()).collect();
     let new_dead_actions: Vec<String> = new_act_map.iter().filter(|(_, &c)| c == 0).map(|(k, _)| k.clone()).collect();
 
-    // Safety and deadlock diff.
+    // Safety, deadlock, and temporal diff.
     let old_safety_ok = old.violations.safety_ok;
     let new_safety_ok = new.violations.safety_ok;
     let safety_regression = old_safety_ok && !new_safety_ok;
@@ -1764,6 +2289,13 @@ pub fn diff_snapshots(
     let new_deadlock_ok = new.violations.deadlock_ok;
     let deadlock_regression = old_deadlock_ok && !new_deadlock_ok;
     let deadlock_fixed = !old_deadlock_ok && new_deadlock_ok;
+
+    let old_temporal_ok = old.violations.temporal_ok;
+    let new_temporal_ok = new.violations.temporal_ok;
+    let temporal_checked = (!old.has_temporal_props || old.violations.temporal_checked)
+        && (!new.has_temporal_props || new.violations.temporal_checked);
+    let temporal_regression = old_temporal_ok && !new_temporal_ok;
+    let temporal_fixed = !old_temporal_ok && new_temporal_ok;
 
     // Caveats.
     let incomplete_graph = !old.complete || !new.complete;
@@ -1781,6 +2313,15 @@ pub fn diff_snapshots(
             "State graph exploration was truncated (old complete: {}, new complete: {}); state, refinement, and dead-action results are bounded.",
             old.complete, new.complete
         ));
+    }
+    if refinement_truncated {
+        notes.push(format!(
+            "Refinement product exploration exceeded the state budget ({} product states); refinement status is unknown (failing closed).",
+            refinement_product_states
+        ));
+    }
+    if !temporal_checked {
+        notes.push("At least one spec defines temporal PROPERTY formulas, but temporal checking was skipped because graph exploration was incomplete.".into());
     }
     if projected {
         notes.push(format!(
@@ -1833,6 +2374,9 @@ pub fn diff_snapshots(
         lost_states_count,
         lost_states_witnesses,
         refines_old,
+        refinement_status,
+        refinement_product_states,
+        refinement_truncated,
         init_violations_count,
         init_violations_witnesses,
         refinement_violations_count,
@@ -1853,13 +2397,20 @@ pub fn diff_snapshots(
         new_deadlock_ok,
         deadlock_regression,
         deadlock_fixed,
+        old_temporal_ok,
+        new_temporal_ok,
+        temporal_regression,
+        temporal_fixed,
         old_violation: old.violations.safety_violation.clone(),
         new_violation: new.violations.safety_violation.clone(),
         old_deadlock_witness: old.violations.deadlock_witness.clone(),
         new_deadlock_witness: new.violations.deadlock_witness.clone(),
+        old_temporal_violation: old.violations.temporal_violation.clone(),
+        new_temporal_violation: new.violations.temporal_violation.clone(),
         incomplete_graph,
         old_complete: old.complete,
         new_complete: new.complete,
+        temporal_checked,
         projected,
         empty_projection,
         view_or_symmetry,
@@ -1894,7 +2445,7 @@ fn load_spec_for_dump(
     let dir = dirname(&path_resolve(&host.cwd(), &spec_path));
     let root_name = basename(&spec_path, ".tla").to_string();
 
-    let cfg: Config = match config {
+    let mut cfg: Config = match config {
         Some(explicit) => {
             let mut cfg_path = explicit.to_string();
             if !cfg_path.ends_with(".cfg")
@@ -1944,6 +2495,11 @@ fn load_spec_for_dump(
             }
         }
     };
+
+    // Explore exact concrete state spaces for semantic diff so lossy VIEW or SYMMETRY
+    // reductions cannot hide violations or introduce spurious quotient transitions.
+    cfg.view = None;
+    cfg.symmetry = None;
 
     let mut libs = vec![dir];
     libs.extend(library_paths.iter().cloned());
@@ -2234,13 +2790,15 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
 
     // Spawn two strictly isolated child processes (one check per process).
+    // Always dump full concrete state variables so projected behavioral refinement retains
+    // hidden-variable correlations across multi-step traces.
     let old_snap = match spawn_canonical_dump(
         &host,
         &exe,
         "old",
         &specs[0],
         old_config.as_deref(),
-        project.as_deref(),
+        None,
         max_states,
         max_depth,
         library_paths,
@@ -2265,7 +2823,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         "new",
         &specs[1],
         new_config.as_deref(),
-        project.as_deref(),
+        None,
         max_states,
         max_depth,
         library_paths,
@@ -2288,6 +2846,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         project,
         max_witnesses,
         fail_on_regression,
+        ..DiffOptions::default()
     };
 
     let report = match diff_snapshots(&old_snap, &new_snap, &diff_opts) {
@@ -2386,6 +2945,7 @@ mod tests {
             has_view: false,
             has_symmetry: false,
             has_constraints: false,
+            has_temporal_props: false,
         }
     }
 
@@ -2476,6 +3036,7 @@ mod tests {
             has_view: false,
             has_symmetry: false,
             has_constraints: false,
+            has_temporal_props: false,
         };
 
         let rep = diff_snapshots(&old, &new, &DiffOptions::default()).unwrap();
@@ -2484,9 +3045,25 @@ mod tests {
         assert_eq!(rep.projected_vars, vec!["x"]);
         assert!(rep.projected);
         assert!(rep.refines_old);
+        assert_eq!(rep.refinement_status, "holds");
         assert_eq!(rep.newly_reachable_count, 0);
         assert_eq!(rep.lost_states_count, 0);
         assert_eq!(rep.refinement_violations_count, 0);
+    }
+
+    #[test]
+    fn product_budget_exhaustion_fails_closed_as_unknown() {
+        let old = simple_counter_snapshot("Old", 5, false);
+        let new = simple_counter_snapshot("New", 5, false);
+        let opts = DiffOptions {
+            max_product_states: 2,
+            ..DiffOptions::default()
+        };
+        let rep = diff_snapshots(&old, &new, &opts).unwrap();
+        assert!(rep.refinement_truncated);
+        assert_eq!(rep.refinement_status, "unknown");
+        assert!(!rep.refines_old);
+        assert!(rep.has_regression());
     }
 
     #[test]

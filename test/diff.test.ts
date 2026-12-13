@@ -562,3 +562,327 @@ Next == Inc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('diff: catches multi-step hidden-variable refinement violation under -project (Unkept Gone vs Back)', () => {
+  const dir = mkTmp('unkept-refinement');
+  try {
+    const unkeptSrc = fs.readFileSync(path.resolve(here, 'liveness/Unkept.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Unkept.tla'), unkeptSrc);
+    fs.writeFileSync(path.join(dir, 'gone.cfg'), 'SPECIFICATION Gone\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'back.cfg'), 'SPECIFICATION Back\nCHECK_DEADLOCK FALSE\n');
+
+    // Old (Gone) allows 0 -> 1 (h=0) and 0 -> 2 -> 1 (h=1) -> 3, but forbids 0 -> 1 -> 3.
+    // New (Back) allows 0 -> 1 -> 3 (via B3 -> B2). Edge-wise projection misses this; product refinement must catch it.
+    const r = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-old-config', 'gone.cfg', '-new-config', 'back.cfg', 'Unkept.tla', 'Unkept.tla'],
+      dir,
+    );
+    assert.equal(r.code, 1, `expected exit 1 on hidden-variable refinement violation, got ${r.code}: ${r.out}\n${r.err}`);
+    const j = JSON.parse(r.out);
+
+    assert.equal(j.refinement.refinesOld, false);
+    assert.equal(j.refinement.status, 'violated');
+    assert.ok(j.refinement.refinementViolations.count >= 1);
+    const w = j.refinement.refinementViolations.witnesses[0];
+    assert.equal(w.action, 'B2');
+    assert.deepEqual(w.from, { x: 1 });
+    assert.deepEqual(w.to, { x: 3 });
+    assert.equal(w.depth, 3);
+    assert.deepEqual(
+      w.trace.map((s: any) => s.state.x),
+      [0, 1, 3],
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: product refinement allows stuttering closure in Old on hidden variables', () => {
+  const dir = mkTmp('old-stutter-closure');
+  try {
+    writeSpec(
+      dir,
+      'Old',
+      `---- MODULE Old ----
+EXTENDS Naturals
+VARIABLES x, h
+
+Init == x = 0 /\\ h = 0
+Prep == x = 0 /\\ h = 0 /\\ h' = 1 /\\ UNCHANGED x
+Fire == x = 0 /\\ h = 1 /\\ x' = 1 /\\ h' = 1
+Next == Prep \\/ Fire
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    writeSpec(
+      dir,
+      'New',
+      `---- MODULE New ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Fire == x = 0 /\\ x' = 1
+Next == Fire
+====
+`,
+      `INIT Init
+NEXT Next
+CHECK_DEADLOCK FALSE
+`,
+    );
+
+    const r = cli(['diff', '-json', '-fail-on-regression', 'Old.tla', 'New.tla'], dir);
+    assert.equal(r.code, 0, `expected exit 0 when Old matches via internal stuttering, got ${r.code}: ${r.out}`);
+    const j = JSON.parse(r.out);
+    assert.equal(j.refinement.refinesOld, true);
+    assert.equal(j.refinement.status, 'holds');
+    assert.equal(j.refinement.refinementViolations.count, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: catches invariant violations on CONSTRAINT-pruned states matching checker exit 12', () => {
+  const dir = mkTmp('constraint-inv');
+  try {
+    writeSpec(
+      dir,
+      'Counter',
+      `---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLES x
+
+Init == x = 0
+Inc == x < 5 /\\ x' = x + 1
+Next == Inc
+NeverFour == x < 4
+AlwaysOk == x < 10
+====
+`,
+    );
+    fs.writeFileSync(
+      path.join(dir, 'ok.cfg'),
+      'INIT Init\nNEXT Next\nCONSTRAINT NeverFour\nINVARIANT AlwaysOk\nCHECK_DEADLOCK FALSE\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'bad.cfg'),
+      'INIT Init\nNEXT Next\nCONSTRAINT NeverFour\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n',
+    );
+
+    // Sanity check: normal model checker exits 12 on bad.cfg.
+    const ck = cli(['-config', 'bad.cfg', 'Counter.tla'], dir);
+    assert.equal(ck.code, 12, `expected checker exit 12, got ${ck.code}: ${ck.out}`);
+
+    // diff must detect the invariant violation on the constraint-pruned state x=4.
+    const r = cli(
+      ['diff', '-json', '-fail-on-regression', '-old-config', 'ok.cfg', '-new-config', 'bad.cfg', 'Counter.tla', 'Counter.tla'],
+      dir,
+    );
+    assert.equal(r.code, 1, `expected exit 1 on safety regression under CONSTRAINT, got ${r.code}: ${r.out}\n${r.err}`);
+    const j = JSON.parse(r.out);
+    assert.equal(j.safety.oldSafetyOk, true);
+    assert.equal(j.safety.newSafetyOk, false);
+    assert.equal(j.safety.safetyRegression, true);
+    assert.equal(j.safety.newViolation.kind, 'invariant');
+    assert.equal(j.safety.newViolation.name, 'NeverFour');
+    assert.equal(j.safety.newViolation.trace[j.safety.newViolation.trace.length - 1].state.x, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: detects temporal PROPERTY regressions (Flips S4 vs Base) and flags incomplete temporal check', () => {
+  const dir = mkTmp('temporal-reg');
+  try {
+    const flipsSrc = fs.readFileSync(path.resolve(here, 'liveness/Flips.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Flips.tla'), flipsSrc);
+    fs.writeFileSync(path.join(dir, 's4.cfg'), 'SPECIFICATION S4\nPROPERTY P7\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'base.cfg'), 'SPECIFICATION Base\nPROPERTY P7\nCHECK_DEADLOCK FALSE\n');
+
+    const r = cli(
+      ['diff', '-json', '-fail-on-regression', '-old-config', 's4.cfg', '-new-config', 'base.cfg', 'Flips.tla', 'Flips.tla'],
+      dir,
+    );
+    assert.equal(r.code, 1, `expected exit 1 on temporal regression, got ${r.code}: ${r.out}\n${r.err}`);
+    const j = JSON.parse(r.out);
+    assert.equal(j.caveats.temporalChecked, true);
+    assert.equal(j.safety.oldTemporalOk, true);
+    assert.equal(j.safety.newTemporalOk, false);
+    assert.equal(j.safety.temporalRegression, true);
+    assert.equal(j.safety.temporalFixed, false);
+    assert.equal(j.safety.newTemporalViolation.kind, 'liveness');
+    assert.equal(j.safety.newTemporalViolation.name, 'P7');
+
+    // Truncated graph with PROPERTY must report temporalChecked=false explicitly.
+    const rTrunc = cli(
+      ['diff', '-json', '-max-states', '3', '-old-config', 's4.cfg', '-new-config', 'base.cfg', 'Flips.tla', 'Flips.tla'],
+      dir,
+    );
+    assert.equal(rTrunc.code, 0, rTrunc.out);
+    const jTrunc = JSON.parse(rTrunc.out);
+    assert.equal(jTrunc.caveats.temporalChecked, false);
+    assert.ok(jTrunc.caveats.notes.some((n: string) => /temporal/i.test(n)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: ignores lossy VIEW (Unkept VIEW NoLimit, Hidden VIEW V) and fails closed on truncated -max-states', () => {
+  const dir = mkTmp('view-and-trunc');
+  try {
+    // 1) Unkept Gone vs Back with VIEW NoLimit on Back must still catch the refinement violation.
+    const unkeptSrc = fs.readFileSync(path.resolve(here, 'liveness/Unkept.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Unkept.tla'), unkeptSrc);
+    fs.writeFileSync(path.join(dir, 'gone.cfg'), 'SPECIFICATION Gone\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'back_view.cfg'), 'SPECIFICATION Back\nVIEW NoLimit\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'back.cfg'), 'SPECIFICATION Back\nCHECK_DEADLOCK FALSE\n');
+
+    const rView = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-old-config', 'gone.cfg', '-new-config', 'back_view.cfg', 'Unkept.tla', 'Unkept.tla'],
+      dir,
+    );
+    assert.equal(rView.code, 1, `expected exit 1 with VIEW NoLimit, got ${rView.code}: ${rView.out}\n${rView.err}`);
+    const jView = JSON.parse(rView.out);
+    assert.equal(jView.refinement.refinesOld, false);
+    assert.equal(jView.refinement.status, 'violated');
+
+    // 2) Truncated -max-states 2 on Unkept Gone vs Back must fail closed (never holds / exit 0).
+    const rTrunc = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-max-states', '2', '-old-config', 'gone.cfg', '-new-config', 'back.cfg', 'Unkept.tla', 'Unkept.tla'],
+      dir,
+    );
+    assert.equal(rTrunc.code, 1, `expected exit 1 on truncated refinement check, got ${rTrunc.code}: ${rTrunc.out}\n${rTrunc.err}`);
+    const jTrunc = JSON.parse(rTrunc.out);
+    assert.equal(jTrunc.refinement.refinesOld, false);
+    assert.notEqual(jTrunc.refinement.status, 'holds');
+    assert.equal(jTrunc.caveats.incompleteGraph, true);
+
+    // 3) Identical Hidden.tla with VIEW V on old config must NOT emit spurious Up violations.
+    const hiddenSrc = fs.readFileSync(path.resolve(here, 'liveness/Hidden.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Hidden.tla'), hiddenSrc);
+    fs.writeFileSync(path.join(dir, 'hidden_view.cfg'), 'SPECIFICATION Spec\nVIEW V\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'hidden_exact.cfg'), 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    const rHidden = cli(
+      ['diff', '-json', '-project', 'x', '-fail-on-regression', '-old-config', 'hidden_view.cfg', '-new-config', 'hidden_exact.cfg', 'Hidden.tla', 'Hidden.tla'],
+      dir,
+    );
+    assert.equal(rHidden.code, 0, `expected exit 0 for identical Hidden.tla with VIEW V, got ${rHidden.code}: ${rHidden.out}\n${rHidden.err}`);
+    const jHidden = JSON.parse(rHidden.out);
+    assert.equal(jHidden.refinement.refinesOld, true);
+    assert.equal(jHidden.refinement.status, 'holds');
+    assert.equal(jHidden.refinement.refinementViolations.count, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: tracks TLCGet("level") during temporal PROPERTY checking (Levels PROPERTY P7)', () => {
+  const dir = mkTmp('levels-temporal');
+  try {
+    const levelsSrc = fs.readFileSync(path.resolve(here, 'liveness/Levels.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Levels.tla'), levelsSrc);
+    fs.writeFileSync(path.join(dir, 'old.cfg'), 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'new_p7.cfg'), 'SPECIFICATION Spec\nPROPERTY P7\nCHECK_DEADLOCK FALSE\n');
+
+    // Confirm normal checker rejects Levels with PROPERTY P7 (exit 13).
+    const rCheck = cli(['-config', 'new_p7.cfg', 'Levels.tla'], dir);
+    assert.equal(rCheck.code, 13, `expected checker exit 13 on Levels P7, got ${rCheck.code}: ${rCheck.out}`);
+
+    // diff must detect the same temporal violation and fail with exit 1 under -fail-on-regression.
+    const rDiff = cli(
+      ['diff', '-json', '-fail-on-regression', '-old-config', 'old.cfg', '-new-config', 'new_p7.cfg', 'Levels.tla', 'Levels.tla'],
+      dir,
+    );
+    assert.equal(rDiff.code, 1, `expected diff exit 1 on Levels P7 regression, got ${rDiff.code}: ${rDiff.out}\n${rDiff.err}`);
+    const j = JSON.parse(rDiff.out);
+    assert.equal(j.caveats.temporalChecked, true);
+    assert.equal(j.safety.oldTemporalOk, true);
+    assert.equal(j.safety.newTemporalOk, false);
+    assert.equal(j.safety.temporalRegression, true);
+    assert.equal(j.safety.newTemporalViolation.kind, 'liveness');
+    assert.equal(j.safety.newTemporalViolation.name, 'P7');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diff: truncated Old reports unknown (not spurious violated) while complete Old + truncated New reports genuine violated', () => {
+  const dir = mkTmp('trunc-old-ring');
+  try {
+    const ringSrc = fs.readFileSync(path.resolve(here, 'liveness/Ring.tla'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'Ring.tla'), ringSrc);
+    fs.writeFileSync(path.join(dir, 'n4.cfg'), 'CONSTANT N = 4\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+    fs.writeFileSync(path.join(dir, 'n1.cfg'), 'CONSTANT N = 1\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n');
+
+    // Unbounded: New (N=1) refines Old (N=4) under -project y.
+    const rFull = cli(
+      ['diff', '-json', '-project', 'y', '-fail-on-regression', '-old-config', 'n4.cfg', '-new-config', 'n1.cfg', 'Ring.tla', 'Ring.tla'],
+      dir,
+    );
+    assert.equal(rFull.code, 0, rFull.out);
+    const jFull = JSON.parse(rFull.out);
+    assert.equal(jFull.refinement.status, 'holds');
+    assert.equal(jFull.refinement.refinesOld, true);
+
+    // Truncated Old (-max-states 3): Old is incomplete, so missing Flip in Old must report status='unknown'
+    // (NOT spurious 'violated') and still fail closed (exit 1) under -fail-on-regression.
+    const rTruncOld = cli(
+      ['diff', '-json', '-project', 'y', '-max-states', '3', '-fail-on-regression', '-old-config', 'n4.cfg', '-new-config', 'n1.cfg', 'Ring.tla', 'Ring.tla'],
+      dir,
+    );
+    assert.equal(rTruncOld.code, 1, `expected exit 1 fail-closed on truncated Old, got ${rTruncOld.code}: ${rTruncOld.out}`);
+    const jTruncOld = JSON.parse(rTruncOld.out);
+    assert.equal(jTruncOld.caveats.oldComplete, false);
+    assert.equal(jTruncOld.refinement.refinesOld, false);
+    assert.equal(jTruncOld.refinement.status, 'unknown', `truncated Old must not report violated: ${rTruncOld.out}`);
+    assert.equal(jTruncOld.refinement.refinementViolations.count, 0);
+
+    // Complete Old (2 states) + truncated New (genuine violation within first 3 states) must report 'violated'.
+    writeSpec(
+      dir,
+      'OldSmall',
+      `---- MODULE OldSmall ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+Inc == x < 1 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n',
+    );
+    writeSpec(
+      dir,
+      'NewBig',
+      `---- MODULE NewBig ----
+EXTENDS Naturals
+VARIABLES x
+Init == x = 0
+Inc == x < 10 /\\ x' = x + 1
+Next == Inc
+====
+`,
+      'INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n',
+    );
+    const rTruncNew = cli(
+      ['diff', '-json', '-max-states', '3', '-fail-on-regression', 'OldSmall.tla', 'NewBig.tla'],
+      dir,
+    );
+    assert.equal(rTruncNew.code, 1, rTruncNew.out);
+    const jTruncNew = JSON.parse(rTruncNew.out);
+    assert.equal(jTruncNew.caveats.oldComplete, true);
+    assert.equal(jTruncNew.caveats.newComplete, false);
+    assert.equal(jTruncNew.refinement.status, 'violated');
+    assert.equal(jTruncNew.refinement.refinesOld, false);
+    assert.ok(jTruncNew.refinement.refinementViolations.count >= 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
