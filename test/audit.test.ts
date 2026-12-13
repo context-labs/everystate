@@ -789,3 +789,198 @@ Next == Inc
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('audit: ignores lossy VIEW so unique mutant killers and reachable actions are never hidden (Flips.tla)', () => {
+  const dir = mkTmp('view-flips');
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'FlipsView.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\nVIEW V\n');
+
+    const tShort = writeJsonl(dir, 'short.jsonl', [
+      { action: 'Bump', params: [1] },
+    ]);
+    const tLong = writeJsonl(dir, 'long.jsonl', [
+      { action: 'Bump', params: [1] },
+      { action: 'Clear' },
+    ]);
+
+    const r = cli(
+      [
+        'audit',
+        '-json',
+        '-config',
+        cfgPath,
+        '-mutate',
+        '-mutants',
+        'action-drop',
+        '-trace',
+        `short=${tShort}`,
+        '-trace',
+        `long=${tLong}`,
+        flipsTla,
+      ],
+      dir,
+    );
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+    assert.equal(j.graph.complete, true);
+    assert.deepEqual(j.graph.unreachableActions, [], `Clear must not be declared unreachable under VIEW V: ${JSON.stringify(j.graph)}`);
+    assert.equal(j.mutation.equivalent, 0, `dropping Clear must not be misclassified equivalent under VIEW V: ${JSON.stringify(j.mutation)}`);
+    assert.ok(j.redundancy.coreSet.includes('long'), `long (unique Clear killer) must stay in coreSet: ${JSON.stringify(j.redundancy)}`);
+    assert.ok(
+      !j.redundancy.rankedCandidates.some((c: any) => c.id === 'long'),
+      `long must never be recommended for deletion: ${JSON.stringify(j.redundancy)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: colliding trace IDs deduplicate cleanly and never corrupt mutation-aware set cover', () => {
+  const dir = mkTmp('id-collision');
+  try {
+    const counterTla = path.resolve(here, '../examples/Counter.tla');
+    const counterCfg = path.resolve(here, '../examples/Counter.cfg');
+
+    const tWeak = writeJsonl(dir, 'weak.jsonl', [{ action: 'Next' }]);
+    const tStrong = writeJsonl(dir, 'strong.jsonl', [
+      { state: { n: 0 } },
+      { action: 'Next', state: { n: 1 } },
+    ]);
+
+    // Previously `x`, `x`, `x#2` collapsed to `x`, `x#2`, `x#2`, letting the weak trace steal kills.
+    const r = cli(
+      [
+        'audit',
+        '-json',
+        '-config',
+        counterCfg,
+        '-noinvariants',
+        '-mutate',
+        '-trace',
+        `x=${tWeak}`,
+        '-trace',
+        `x=${tWeak}`,
+        '-trace',
+        `x#2=${tStrong}`,
+        counterTla,
+      ],
+      dir,
+    );
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+
+    const ids: string[] = j.traces.map((t: any) => t.id);
+    assert.equal(new Set(ids).size, 3, `all trace IDs must be unique, got ${JSON.stringify(ids)}`);
+    const strongTrace = j.traces.find((t: any) => t.path === tStrong);
+    assert.ok(strongTrace, 'strong trace missing from report');
+    assert.ok(
+      j.redundancy.coreSet.includes(strongTrace.id),
+      `strong killer (${strongTrace.id}) must be protected in coreSet: ${JSON.stringify(j.redundancy)}`,
+    );
+    assert.ok(
+      !j.redundancy.rankedCandidates.some((c: any) => c.id === strongTrace.id),
+      `strong killer (${strongTrace.id}) must never be marked redundant: ${JSON.stringify(j.redundancy)}`,
+    );
+    assert.equal(j.mutation.positive.killed, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: truncated graph blocks false equivalence and skips -check-equiv even when forced', () => {
+  const dir = mkTmp('trunc-false-equiv');
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'Flips.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+
+    const tShort = writeJsonl(dir, 'short.jsonl', [{ action: 'Inc' }]);
+    const tAmb = writeJsonl(dir, 'amb.jsonl', [{ action: 'Inc' }, { state: { x: 2 } }]);
+
+    const r = cli(
+      [
+        'audit',
+        '-json',
+        '-config',
+        cfgPath,
+        '-max-depth',
+        '2',
+        '-mutate',
+        '-mutants',
+        'action-drop',
+        '-check-equiv',
+        '-trace',
+        `short=${tShort}`,
+        '-trace',
+        `amb=${tAmb}`,
+        flipsTla,
+      ],
+      dir,
+    );
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+    assert.equal(j.graph.complete, false);
+    assert.equal(j.mutation.equivCheckSkipped, true, `equiv check must be skipped on truncated graph: ${JSON.stringify(j.mutation)}`);
+    assert.equal(j.mutation.equivalent, 0, `no mutant may be filtered as equivalent on truncated graph: ${JSON.stringify(j.mutation)}`);
+    assert.equal(j.redundancy.equivalentGroups.length, 0, `short and amb must not be declared equivalent: ${JSON.stringify(j.redundancy)}`);
+    assert.ok(j.redundancy.coreSet.includes('amb'), `amb must stay protected in coreSet: ${JSON.stringify(j.redundancy)}`);
+    assert.ok(
+      !j.redundancy.rankedCandidates.some((c: any) => c.id === 'amb'),
+      `amb must not be recommended for deletion: ${JSON.stringify(j.redundancy)}`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: stuttering strictly enforces candidate -limit', () => {
+  const dir = mkTmp('stutter-limit');
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'Flips.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+
+    const t = writeJsonl(dir, 'stut.jsonl', [
+      { state: { x: 0 } },
+      { state: { x: 0 } },
+    ]);
+
+    const r = cli(['audit', '-json', '-config', cfgPath, '-stutter', '-limit', '3', '-trace', t, flipsTla], dir);
+    assert.equal(r.code, 22, `expected EXIT_LIMIT (22), got ${r.code}: ${r.out}`);
+    const j = JSON.parse(r.out);
+    assert.equal(j.traces[0].verdict, 'limit', `stutter + steps exceeding -limit 3 must return limit: ${JSON.stringify(j.traces[0])}`);
+    assert.ok(j.traces[0].maxCandidates <= 3, `maxCandidates must not exceed -limit 3: ${JSON.stringify(j.traces[0])}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audit: synthesized -consolidate witnesses respect model invariants even under -noinvariants', () => {
+  const dir = mkTmp('witness-invariants');
+  try {
+    const counterTla = path.resolve(here, '../examples/Counter.tla');
+    const counterCfg = path.resolve(here, '../examples/Counter.cfg');
+    const wDir = path.join(dir, 'witnesses');
+
+    const r = cli(
+      ['audit', '-json', '-config', counterCfg, '-noinvariants', '-consolidate', '-witness-dir', wDir, counterTla],
+      dir,
+    );
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+    assert.ok(j.witnesses.length >= 1, `expected at least 1 invariant-safe witness: ${JSON.stringify(j.witnesses)}`);
+
+    for (const w of j.witnesses) {
+      const wf = path.join(wDir, `${w.id}.jsonl`);
+      assert.ok(fs.existsSync(wf), `missing witness file ${wf}`);
+      const cr = cli(['conform', '-json', '-config', counterCfg, '-trace', wf, counterTla], dir);
+      assert.equal(cr.code, 0, `witness ${w.id} violated Counter invariants/conformance: ${cr.out}`);
+      const cj = JSON.parse(cr.out);
+      assert.equal(cj.status, 'conforms', `witness ${w.id} must conform cleanly: ${cr.out}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

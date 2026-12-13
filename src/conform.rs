@@ -378,12 +378,12 @@ pub fn parse_trace_entries(text: &str) -> Result<Vec<(usize, Json)>, JsonError> 
 // ---------------------------------------------------------------------------------------------
 
 /// The JSON object key that stands for a function-domain element: a string, the name of a model value,
-/// or the decimal form of an integer.
+/// the decimal form of an integer, or the TLA+ printed form for compound keys (such as tuples).
 fn key_of(v: &Value) -> Option<String> {
     match v {
         Value::Str(s) | Value::Model(s) => Some(str_of(*s).to_string()),
         Value::Int(i) => Some(i.to_string()),
-        _ => None,
+        _ => Some(fmt(v)),
     }
 }
 
@@ -781,6 +781,10 @@ pub struct Report {
     pub name: Option<String>,
     pub line: Option<usize>,
     pub behavior: Option<Vec<BehaviorStep>>,
+    /// Maximum candidate frontier size observed across matched steps.
+    pub max_candidates: usize,
+    /// Number of matched steps with more than one consistent spec state.
+    pub ambiguous_steps: usize,
 }
 
 impl Report {
@@ -803,6 +807,8 @@ impl Report {
             name: None,
             line: None,
             behavior: None,
+            max_candidates: 0,
+            ambiguous_steps: 0,
         }
     }
     pub fn exit_code(&self) -> i32 {
@@ -1007,6 +1013,10 @@ impl<'a, 'b> Engine<'a, 'b> {
                             f
                         };
                         next.push(id);
+                        created += 1;
+                        if created > self.opts.limit {
+                            return Ok(Advance { next, over_limit: true });
+                        }
                     }
                 }
                 Zero::Stutter => {
@@ -1017,6 +1027,10 @@ impl<'a, 'b> Engine<'a, 'b> {
                                 matched.insert(h, (next.len(), from == NONE));
                                 let id = self.push_node(Node { state: s, parent: f, action: ACT_STUTTER, obs: oi as u32, bad: from });
                                 next.push(id);
+                                created += 1;
+                                if created > self.opts.limit {
+                                    return Ok(Advance { next, over_limit: true });
+                                }
                             }
                             Some((at, was_clean)) if self.track_dag && was_clean == (from == NONE) => {
                                 self.add_dag_parent(next[at], f, ACT_STUTTER);
@@ -1501,6 +1515,8 @@ fn run(eng: &mut Engine) -> R<Report> {
             r.hints.push(
                 "Narrow the candidates: log more variables, name the action in each observation, or use a smaller -hidden. Or raise the limit with -limit N.".into(),
             );
+            r.max_candidates = eng.max_candidates;
+            r.ambiguous_steps = eng.ambiguous_steps;
             return Ok(r);
         }
         if adv.next.is_empty() {
@@ -1514,10 +1530,18 @@ fn run(eng: &mut Engine) -> R<Report> {
                 eng.diagnose(&frontier, oi, &mut r)?;
             }
             r.notes = notes;
+            r.max_candidates = eng.max_candidates;
+            r.ambiguous_steps = eng.ambiguous_steps;
             if eng.opts.behavior && last.is_some() {
                 r.behavior = Some(eng.behavior_to(eng.witness(&frontier)));
             }
             return Ok(r);
+        }
+        if adv.next.len() > eng.max_candidates {
+            eng.max_candidates = adv.next.len();
+        }
+        if adv.next.len() > 1 {
+            eng.ambiguous_steps += 1;
         }
         // invariants of the configuration on the matched states
         if !model.invariants.is_empty() {
@@ -1552,6 +1576,8 @@ fn run(eng: &mut Engine) -> R<Report> {
                 r.last_matched = Some((index, line, adv.next.len()));
                 r.behavior = Some(eng.behavior_to(id));
                 r.notes = notes;
+                r.max_candidates = eng.max_candidates;
+                r.ambiguous_steps = eng.ambiguous_steps;
                 return Ok(r);
             }
             for (_, name) in &violated {
@@ -1595,6 +1621,8 @@ fn run(eng: &mut Engine) -> R<Report> {
                 notes.remove(i);
             }
             r.notes = notes;
+            r.max_candidates = eng.max_candidates;
+            r.ambiguous_steps = eng.ambiguous_steps;
             return Ok(r);
         }
         for &w in &with {
@@ -1617,12 +1645,6 @@ fn run(eng: &mut Engine) -> R<Report> {
                 ));
             }
         }
-        if adv.next.len() > eng.max_candidates {
-            eng.max_candidates = adv.next.len();
-        }
-        if adv.next.len() > 1 {
-            eng.ambiguous_steps += 1;
-        }
         last = Some((index, line, adv.next.len()));
         frontier = adv.next;
     }
@@ -1631,6 +1653,8 @@ fn run(eng: &mut Engine) -> R<Report> {
     r.matched = eng.obs.len();
     r.candidates = frontier.len();
     r.last_matched = last;
+    r.max_candidates = eng.max_candidates;
+    r.ambiguous_steps = eng.ambiguous_steps;
     // what a pass does not cover
     let mut temporal: Vec<&str> = vec![];
     for p in &model.live_props {
@@ -2043,7 +2067,21 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     };
     if let Some(cov_path) = &coverage_out {
         let steps = rep.behavior.as_deref().unwrap_or(&[]);
-        let cov_json = crate::analyze::trace_coverage_json(&model, &trace, rep.status, steps);
+        let mut cov_json = crate::analyze::trace_coverage_json(&model, &trace, rep.status, steps);
+        if let Json::Obj(ref mut fields) = cov_json {
+            fields.push(("ambiguous".into(), Json::Bool(rep.ambiguous_steps > 0)));
+            fields.push(("ambiguousSteps".into(), Json::Int(rep.ambiguous_steps as i64)));
+            fields.push(("maxCandidates".into(), Json::Int(rep.max_candidates as i64)));
+            if rep.ambiguous_steps > 0 {
+                fields.push((
+                    "caveat".into(),
+                    Json::Str(format!(
+                        "Trace had {} ambiguous step(s) (up to {} consistent candidate states); coverage reflects one selected witness behaviour rather than all consistent behaviours.",
+                        rep.ambiguous_steps, rep.max_candidates
+                    )),
+                ));
+            }
+        }
         host.make_parent(cov_path);
         if let Err(e) = host.write_file(cov_path, format!("{}\n", cov_json.text()).as_bytes()) {
             host.print(&format!("Error: cannot write coverage file {}: {}\n", cov_path, e));

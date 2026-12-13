@@ -686,6 +686,93 @@ test('property: behaviours of the reachable graph conform, impossible steps do n
   assert.deepEqual([g.states.size, g.mutated], [29, 29]);
 });
 
+test('stuttering strictly enforces candidate -limit on CLI', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-conform-stutter-'));
+  try {
+    const flipsTla = path.resolve(here, 'liveness/Flips.tla');
+    const cfgPath = path.join(dir, 'Flips.cfg');
+    const tracePath = path.join(dir, 'stut.jsonl');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+    fs.writeFileSync(tracePath, '{"state":{"x":0}}\n{"state":{"x":0}}\n');
+
+    const r = cli(['conform', '-json', '-config', cfgPath, '-stutter', '-limit', '3', '-trace', tracePath, flipsTla], dir);
+    assert.equal(r.code, 22, r.out);
+    const j = JSON.parse(r.out);
+    assert.equal(j.status, 'limit', r.out);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('coverage-out records ambiguity metadata and caveat on ambiguous traces', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-conform-cov-'));
+  try {
+    const specPath = path.join(dir, 'AmbCov.tla');
+    const cfgPath = path.join(dir, 'AmbCov.cfg');
+    fs.writeFileSync(
+      specPath,
+      `---- MODULE AmbCov ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 2 /\\ y = 0
+A == x = 2 /\\ x' = 3 /\\ y' = 1
+B == x = 2 /\\ x' = 3 /\\ y' = 2
+Next == A \\/ B
+====`,
+    );
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+
+    const ambTrace = path.join(dir, 'amb.jsonl');
+    const ambCov = path.join(dir, 'amb.cov.json');
+    fs.writeFileSync(ambTrace, '{"state":{"x":2,"y":0}}\n{"state":{"x":3}}\n');
+    const rAmb = cli(['conform', '-json', '-config', cfgPath, '-trace', ambTrace, '-coverage-out', ambCov, specPath], dir);
+    assert.equal(rAmb.code, 0, rAmb.out);
+    const covAmb = JSON.parse(fs.readFileSync(ambCov, 'utf8'));
+    assert.equal(covAmb.ambiguous, true, JSON.stringify(covAmb));
+    assert.equal(covAmb.ambiguousSteps, 1, JSON.stringify(covAmb));
+    assert.equal(covAmb.maxCandidates, 2, JSON.stringify(covAmb));
+    assert.ok(typeof covAmb.caveat === 'string' && covAmb.caveat.includes('ambiguous'), JSON.stringify(covAmb));
+
+    const detTrace = path.join(dir, 'det.jsonl');
+    const detCov = path.join(dir, 'det.cov.json');
+    fs.writeFileSync(detTrace, '{"state":{"x":2,"y":0}}\n{"state":{"x":3,"y":1}}\n');
+    const rDet = cli(['conform', '-json', '-config', cfgPath, '-trace', detTrace, '-coverage-out', detCov, specPath], dir);
+    assert.equal(rDet.code, 0, rDet.out);
+    const covDet = JSON.parse(fs.readFileSync(detCov, 'utf8'));
+    assert.equal(covDet.ambiguous, false, JSON.stringify(covDet));
+    assert.equal(covDet.ambiguousSteps, 0, JSON.stringify(covDet));
+    assert.equal(covDet.maxCandidates, 1, JSON.stringify(covDet));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tuple-keyed functions round-trip cleanly through conform (RecursiveCache.tla)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-conform-tuple-fn-'));
+  try {
+    const specPath = path.resolve(here, 'regress/RecursiveCache.tla');
+    const cfgPath = path.join(dir, 'RecursiveCache.cfg');
+    fs.writeFileSync(cfgPath, 'INIT Init\nNEXT Next\n');
+
+    // Generate a 1-step witness via audit (serialized with to_json) and replay through conform.
+    const wDir = path.join(dir, 'w');
+    const ar = cli(
+      ['audit', '-json', '-config', cfgPath, '-max-depth', '2', '-witnesses', '1', '-witness-dir', wDir, specPath],
+      dir,
+    );
+    assert.equal(ar.code, 0, ar.out);
+    const aj = JSON.parse(ar.out);
+    assert.ok(aj.witnesses.length >= 1, ar.out);
+    const wf = path.join(wDir, `${aj.witnesses[0].id}.jsonl`);
+    const cr = cli(['conform', '-json', '-config', cfgPath, '-trace', wf, specPath], dir);
+    assert.equal(cr.code, 0, cr.out);
+    const cj = JSON.parse(cr.out);
+    assert.equal(cj.status, 'conforms', cr.out);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Development aid: CONFORM_SPECS="dir/A.tla:dir/A.cfg,dir/B.tla:dir/B.cfg" runs the same property on other
 // specifications (with small state graphs), for instance from a checkout of tlaplus/Examples. Remove SYMMETRY
 // from the configuration first: with it the dumped graph is a quotient whose edges are not literal steps.
