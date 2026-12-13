@@ -4,9 +4,9 @@
 //! All file/process I/O goes through `HostRef`, keeping this module compatible with
 //! `wasm32-unknown-unknown`.
 use crate::ast::*;
-use crate::checker::{CheckResult, Checker};
+use crate::checker::{CheckOptions, CheckResult, Checker, LnCheck};
 use crate::cli::{basename, dirname, path_join, path_resolve};
-use crate::conform::{parse_json, BehaviorStep, Json};
+use crate::conform::{analyze_trace_with_checker, parse_json, BehaviorStep, ConformOptions, Json, NONE};
 use crate::eval::{Evaluator, StateData, StateRef, C};
 use crate::host::HostRef;
 use crate::intern::*;
@@ -185,6 +185,7 @@ pub struct ProbeTable {
     pub infos: Vec<ProbeInfo>,
     pub cells: Vec<ProbeCell>,
     key_to_id: HashMap<ProbeKey, usize>,
+    used_anchors: HashMap<String, usize>,
     /// Maps `model.actions` index `ai` to its `Action` probe id.
     action_to_probe: Vec<usize>,
     /// Maps each probe id back to its owning action probe id (if registered under an action).
@@ -198,6 +199,7 @@ impl ProbeTable {
             infos: Vec::new(),
             cells: Vec::new(),
             key_to_id: HashMap::new(),
+            used_anchors: HashMap::new(),
             action_to_probe: Vec::with_capacity(model.actions.len()),
             probe_parent_action: Vec::new(),
         };
@@ -286,15 +288,52 @@ impl ProbeTable {
             return id;
         }
         let id = self.infos.len();
-        let anchor = format!(
-            "{}:{}:{}-{}:{}:{}",
-            module,
-            loc[0],
-            loc[1],
-            loc[2],
-            loc[3],
-            kind.tag()
-        );
+        let base_anchor = if matches!(kind, ProbeKind::Action) && !owner.is_empty() {
+            format!(
+                "{}:{}:{}-{}:{}:{}:{}",
+                module,
+                loc[0],
+                loc[1],
+                loc[2],
+                loc[3],
+                kind.tag(),
+                owner
+            )
+        } else {
+            format!(
+                "{}:{}:{}-{}:{}:{}",
+                module,
+                loc[0],
+                loc[1],
+                loc[2],
+                loc[3],
+                kind.tag()
+            )
+        };
+        let anchor = if !self.used_anchors.contains_key(&base_anchor) {
+            self.used_anchors.insert(base_anchor.clone(), 1);
+            base_anchor
+        } else {
+            let with_owner = if !matches!(kind, ProbeKind::Action) && !owner.is_empty() {
+                format!("{}:{}", base_anchor, owner)
+            } else {
+                String::new()
+            };
+            if !with_owner.is_empty() && !self.used_anchors.contains_key(&with_owner) {
+                self.used_anchors.insert(with_owner.clone(), 1);
+                with_owner
+            } else {
+                let mut cnt = self.used_anchors.get(&base_anchor).copied().unwrap_or(1) + 1;
+                let mut cand = format!("{}#{}", base_anchor, cnt);
+                while self.used_anchors.contains_key(&cand) {
+                    cnt += 1;
+                    cand = format!("{}#{}", base_anchor, cnt);
+                }
+                self.used_anchors.insert(base_anchor, cnt);
+                self.used_anchors.insert(cand.clone(), 1);
+                cand
+            }
+        };
         self.infos.push(ProbeInfo {
             id,
             anchor,
@@ -886,12 +925,17 @@ struct VarStatic {
     unchanged_in_next: bool,
 }
 
-fn plain_decl_var_idx(n: N) -> Option<usize> {
-    if let E::App { args, r, .. } = &n.e {
+fn resolve_decl_var_idx(n: N, subst_frames: &[&[InstSubst]]) -> Option<usize> {
+    if let E::App { name, args, r, .. } = &n.e {
         if args.is_empty() {
             if let Res::Decl(d) = r.get() {
                 if d.is_var && d.idx.get() >= 0 {
                     return Some(d.idx.get() as usize);
+                }
+                if let Some((top, parent)) = subst_frames.split_last() {
+                    if let Some(s) = top.iter().find(|s| s.name == *name) {
+                        return resolve_decl_var_idx(s.e, parent);
+                    }
                 }
             }
         }
@@ -899,10 +943,10 @@ fn plain_decl_var_idx(n: N) -> Option<usize> {
     None
 }
 
-fn primed_plain_var_idx(n: N) -> Option<usize> {
+fn primed_plain_var_idx(n: N, subst_frames: &[&[InstSubst]]) -> Option<usize> {
     if let E::Op(K::Prime, a) = &n.e {
         if a.len() == 1 {
-            return plain_decl_var_idx(&a[0]);
+            return resolve_decl_var_idx(&a[0], subst_frames);
         }
     }
     None
@@ -930,27 +974,43 @@ fn param_is_primed(n: N, param_name: Name, under_prime: bool) -> bool {
     }
 }
 
-fn collect_unchanged_vars(n: N, out: &mut Vec<usize>, seen_defs: &mut HashSet<usize>) {
+fn collect_unchanged_vars(
+    n: N,
+    out: &mut Vec<usize>,
+    seen_defs: &mut HashSet<(usize, usize)>,
+    subst_frames: &[&[InstSubst]],
+) {
+    let frame_id = subst_frames.last().map_or(0usize, |f| f.as_ptr() as usize);
     match &n.e {
-        E::App { args, r, .. } => {
+        E::App { name, args, r, .. } => {
             if let Res::Decl(d) = r.get() {
                 if d.is_var && d.idx.get() >= 0 {
                     out.push(d.idx.get() as usize);
+                } else if let Some((top, parent)) = subst_frames.split_last() {
+                    if let Some(s) = top.iter().find(|s| s.name == *name) {
+                        collect_unchanged_vars(s.e, out, seen_defs, parent);
+                    }
                 }
             } else if let Res::Def(rd) = r.get() {
                 let d = rd.resolved();
-                if d.builtin.get().is_none() && seen_defs.insert(d as *const Def as usize) {
-                    if let Some(b) = d.body.get() {
-                        collect_unchanged_vars(b, out, seen_defs);
+                if d.builtin.get().is_none() && seen_defs.insert((d as *const Def as usize, frame_id)) {
+                    if let Some(inst) = &d.inst {
+                        if let Some(b) = inst.orig.body.get() {
+                            let mut next_frames = subst_frames.to_vec();
+                            next_frames.push(inst.substs.as_slice());
+                            collect_unchanged_vars(b, out, seen_defs, &next_frames);
+                        }
+                    } else if let Some(b) = d.body.get() {
+                        collect_unchanged_vars(b, out, seen_defs, subst_frames);
                     }
                 }
             }
             for a in args {
-                collect_unchanged_vars(a, out, seen_defs);
+                collect_unchanged_vars(a, out, seen_defs, subst_frames);
             }
         }
         _ => {
-            for_children(n, &mut |c| collect_unchanged_vars(c, out, seen_defs));
+            for_children(n, &mut |c| collect_unchanged_vars(c, out, seen_defs, subst_frames));
         }
     }
 }
@@ -969,7 +1029,8 @@ fn walk_vars(
     prime_depth: u32,
     self_var: Option<usize>,
     matrix: &mut [VarStatic],
-    seen_defs: &mut HashSet<(usize, u8, u32)>,
+    seen_defs: &mut HashSet<(usize, u8, u32, usize)>,
+    subst_frames: &[&[InstSubst]],
 ) {
     let ctx_tag = match ctx_kind {
         VarWalkCtx::Init => 0u8,
@@ -977,11 +1038,12 @@ fn walk_vars(
         VarWalkCtx::InvariantOrProp => 2,
         VarWalkCtx::ConstraintOrView => 3,
     };
+    let frame_id = subst_frames.last().map_or(0usize, |f| f.as_ptr() as usize);
     match &n.e {
         E::Op(K::Unchanged, a) if ctx_kind == VarWalkCtx::Next => {
             let mut vars = Vec::new();
             let mut sdefs = HashSet::new();
-            collect_unchanged_vars(&a[0], &mut vars, &mut sdefs);
+            collect_unchanged_vars(&a[0], &mut vars, &mut sdefs, subst_frames);
             for v in vars {
                 if v < matrix.len() {
                     matrix[v].unchanged_in_next = true;
@@ -990,8 +1052,8 @@ fn walk_vars(
             return;
         }
         E::Op(K::Eq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Next && prime_depth == 0 => {
-            if let Some(v) = primed_plain_var_idx(&a[0]) {
-                if plain_decl_var_idx(&a[1]) == Some(v) {
+            if let Some(v) = primed_plain_var_idx(&a[0], subst_frames) {
+                if resolve_decl_var_idx(&a[1], subst_frames) == Some(v) {
                     if v < matrix.len() {
                         matrix[v].unchanged_in_next = true;
                     }
@@ -1000,11 +1062,11 @@ fn walk_vars(
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
-            if let Some(v) = primed_plain_var_idx(&a[1]) {
-                if plain_decl_var_idx(&a[0]) == Some(v) {
+            if let Some(v) = primed_plain_var_idx(&a[1], subst_frames) {
+                if resolve_decl_var_idx(&a[0], subst_frames) == Some(v) {
                     if v < matrix.len() {
                         matrix[v].unchanged_in_next = true;
                     }
@@ -1013,62 +1075,68 @@ fn walk_vars(
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[0], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[0], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::In | K::Subseteq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Next && prime_depth == 0 => {
-            if let Some(v) = primed_plain_var_idx(&a[0]) {
+            if let Some(v) = primed_plain_var_idx(&a[0], subst_frames) {
                 if v < matrix.len() {
                     matrix[v].mutated_in_next = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::Eq | K::In | K::Subseteq, a) if a.len() == 2 && ctx_kind == VarWalkCtx::Init && prime_depth == 0 => {
-            if let Some(v) = plain_decl_var_idx(&a[0]) {
+            if let Some(v) = resolve_decl_var_idx(&a[0], subst_frames) {
                 if v < matrix.len() {
                     matrix[v].written_in_init = true;
                 }
-                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs);
+                walk_vars(&a[1], ctx_kind, 0, Some(v), matrix, seen_defs, subst_frames);
                 return;
             }
         }
         E::Op(K::Prime, a) => {
             for x in a {
-                walk_vars(x, ctx_kind, prime_depth + 1, self_var, matrix, seen_defs);
+                walk_vars(x, ctx_kind, prime_depth + 1, self_var, matrix, seen_defs, subst_frames);
             }
             return;
         }
-        E::App { args, r, .. } => {
+        E::App { name, args, r, .. } => {
             match r.get() {
-                Res::Decl(d) if d.is_var && d.idx.get() >= 0 => {
-                    let idx = d.idx.get() as usize;
-                    if idx < matrix.len() {
-                        match ctx_kind {
-                            VarWalkCtx::Init => {
-                                if self_var == Some(idx) || self_var.is_none() {
-                                    matrix[idx].written_in_init = true;
-                                } else {
-                                    matrix[idx].read_in_init_other = true;
+                Res::Decl(d) => {
+                    if d.is_var && d.idx.get() >= 0 {
+                        let idx = d.idx.get() as usize;
+                        if idx < matrix.len() {
+                            match ctx_kind {
+                                VarWalkCtx::Init => {
+                                    if self_var == Some(idx) || self_var.is_none() {
+                                        matrix[idx].written_in_init = true;
+                                    } else {
+                                        matrix[idx].read_in_init_other = true;
+                                    }
+                                }
+                                VarWalkCtx::Next => {
+                                    if prime_depth > 0 {
+                                        matrix[idx].mutated_in_next = true;
+                                    } else if self_var == Some(idx) {
+                                        matrix[idx].read_in_next_self = true;
+                                    } else {
+                                        matrix[idx].read_in_next_other = true;
+                                    }
+                                }
+                                VarWalkCtx::InvariantOrProp => {
+                                    matrix[idx].read_in_invariants = true;
+                                }
+                                VarWalkCtx::ConstraintOrView => {
+                                    matrix[idx].read_in_constraints_or_view = true;
                                 }
                             }
-                            VarWalkCtx::Next => {
-                                if prime_depth > 0 {
-                                    matrix[idx].mutated_in_next = true;
-                                } else if self_var == Some(idx) {
-                                    matrix[idx].read_in_next_self = true;
-                                } else {
-                                    matrix[idx].read_in_next_other = true;
-                                }
-                            }
-                            VarWalkCtx::InvariantOrProp => {
-                                matrix[idx].read_in_invariants = true;
-                            }
-                            VarWalkCtx::ConstraintOrView => {
-                                matrix[idx].read_in_constraints_or_view = true;
-                            }
+                        }
+                    } else if let Some((top, parent)) = subst_frames.split_last() {
+                        if let Some(s) = top.iter().find(|s| s.name == *name) {
+                            walk_vars(s.e, ctx_kind, prime_depth, self_var, matrix, seen_defs, parent);
                         }
                     }
                 }
@@ -1076,10 +1144,12 @@ fn walk_vars(
                     let d = rd.resolved();
                     // Check if any parameter is primed in d's body (e.g. `Inc(x)` where `Inc(v) == v' = v + 1`).
                     if ctx_kind == VarWalkCtx::Next && !args.is_empty() && d.builtin.get().is_none() {
-                        if let Some(b) = d.body.get() {
-                            for (p, arg) in d.params.iter().zip(args.iter()) {
+                        let body_opt = d.inst.as_ref().and_then(|i| i.orig.body.get()).or_else(|| d.body.get());
+                        let params = d.inst.as_ref().map_or(&d.params, |i| &i.orig.params);
+                        if let Some(b) = body_opt {
+                            for (p, arg) in params.iter().zip(args.iter()) {
                                 if param_is_primed(b, p.name, false) {
-                                    if let Some(v) = plain_decl_var_idx(arg) {
+                                    if let Some(v) = resolve_decl_var_idx(arg, subst_frames) {
                                         if v < matrix.len() {
                                             matrix[v].mutated_in_next = true;
                                         }
@@ -1089,20 +1159,19 @@ fn walk_vars(
                         }
                     }
                     for a in args {
-                        walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                        walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
                     }
                     if d.builtin.get().is_none() {
-                        let key = (d as *const Def as usize, ctx_tag, prime_depth.min(1));
+                        let key = (d as *const Def as usize, ctx_tag, prime_depth.min(1), frame_id);
                         if seen_defs.insert(key) {
                             if let Some(inst) = &d.inst {
-                                for s in inst.substs.iter() {
-                                    walk_vars(s.e, ctx_kind, prime_depth, None, matrix, seen_defs);
-                                }
                                 if let Some(b) = inst.orig.body.get() {
-                                    walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                                    let mut next_frames = subst_frames.to_vec();
+                                    next_frames.push(inst.substs.as_slice());
+                                    walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs, &next_frames);
                                 }
                             } else if let Some(b) = d.body.get() {
-                                walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                                walk_vars(b, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
                             }
                         }
                     }
@@ -1111,23 +1180,23 @@ fn walk_vars(
                 _ => {}
             }
             for a in args {
-                walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs);
+                walk_vars(a, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames);
             }
             return;
         }
         _ => {}
     }
-    for_children(n, &mut |c| walk_vars(c, ctx_kind, prime_depth, self_var, matrix, seen_defs));
+    for_children(n, &mut |c| walk_vars(c, ctx_kind, prime_depth, self_var, matrix, seen_defs, subst_frames));
 }
 
 fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
     let mut matrix = vec![VarStatic::default(); model.vars.len()];
     let mut seen = HashSet::new();
     for p in &model.inits {
-        walk_vars(p.e, VarWalkCtx::Init, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::Init, 0, None, &mut matrix, &mut seen, &[]);
     }
     for a in &model.actions {
-        walk_vars(a.e, VarWalkCtx::Next, 0, None, &mut matrix, &mut seen);
+        walk_vars(a.e, VarWalkCtx::Next, 0, None, &mut matrix, &mut seen, &[]);
     }
     for p in model
         .invariants
@@ -1137,10 +1206,10 @@ fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
         .chain(&model.live_props)
         .chain(&model.fairness)
     {
-        walk_vars(p.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen, &[]);
     }
     for pc in &model.postconditions {
-        walk_vars(pc.pred.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen);
+        walk_vars(pc.pred.e, VarWalkCtx::InvariantOrProp, 0, None, &mut matrix, &mut seen, &[]);
     }
     for p in model
         .constraints
@@ -1149,7 +1218,7 @@ fn compute_var_matrix(model: &Model) -> Vec<VarStatic> {
         .chain(model.view.iter())
         .chain(model.alias.iter())
     {
-        walk_vars(p.e, VarWalkCtx::ConstraintOrView, 0, None, &mut matrix, &mut seen);
+        walk_vars(p.e, VarWalkCtx::ConstraintOrView, 0, None, &mut matrix, &mut seen, &[]);
     }
     matrix
 }
@@ -2238,12 +2307,13 @@ pub fn build_report(
         let varied = tracker.map_or(true, |t| t.var_varied[i]);
         let sample_value = tracker.and_then(|t| t.var_first[i].as_ref().map(fmt));
         let dynamically_constant = states_observed > 0 && !varied && sample_value.is_some();
+        let mutated_in_next = vm.mutated_in_next || mutations > 0;
 
         variables.push(VarReport {
             name: vname.clone(),
             read_in_next: vm.read_in_next_other || vm.read_in_next_self,
             read_in_invariants: vm.read_in_invariants,
-            mutated_in_next: vm.mutated_in_next,
+            mutated_in_next,
             unchanged_in_next: vm.unchanged_in_next,
             mutations,
             distinct_values,
@@ -2261,7 +2331,7 @@ pub fn build_report(
             && !vm.read_in_init_other
             && !vm.read_in_constraints_or_view
             && vm.read_in_invariants;
-        let static_constant = !vm.mutated_in_next;
+        let static_constant = !mutated_in_next;
 
         if cfg.mode.allows_category("vars", true) {
             let static_caveats = if pcal_var { vec!["pcal_generated".to_string()] } else { vec![] };
@@ -2289,7 +2359,7 @@ pub fn build_report(
                         counters: None,
                         is_static: true,
                     });
-                } else if ghost_only && vm.mutated_in_next {
+                } else if ghost_only && mutated_in_next {
                     var_static_findings.push(Finding {
                         id: finding_id("ghost_only_variable", &vmod, &vloc, &vname),
                         kind: "ghost_only_variable".to_string(),
@@ -2314,7 +2384,8 @@ pub fn build_report(
                     });
                 }
                 if static_constant {
-                    let is_init_param = states_observed > 0 && (distinct_values > 1 || distinct_overflow);
+                    let is_init_param =
+                        mutations == 0 && states_observed > 0 && (distinct_values > 1 || distinct_overflow);
                     if is_init_param {
                         let count_label = if distinct_overflow {
                             format!(">{}", MAX_DISTINCT_SAMPLE)
@@ -2647,15 +2718,108 @@ pub fn trace_coverage_json(model: &Model, trace_path: &str, status: &str, steps:
     ev.probe_emitted.set(prev_emitted);
     *ev.probes.borrow_mut() = prev_probes;
 
+    // Re-evaluate trace ambiguity from the trace file (without mutating probe counters) so
+    // ambiguous witnesses are accurately stamped with `ambiguous`, `ambiguousSteps`, `maxCandidates`,
+    // and `candidates`.
+    let (ambiguous, ambiguous_steps, max_candidates, final_candidates) =
+        detect_trace_ambiguity(model, trace_path, status, steps);
+
     Json::Obj(vec![
         ("schemaVersion".into(), Json::Int(1)),
         ("spec".into(), Json::Str(model.root_name.clone())),
         ("trace".into(), Json::Str(trace_path.to_string())),
         ("status".into(), Json::Str(status.to_string())),
         ("ok".into(), Json::Bool(status == "conforms")),
+        ("ambiguous".into(), Json::Bool(ambiguous)),
+        ("ambiguousSteps".into(), Json::Int(ambiguous_steps as i64)),
+        ("maxCandidates".into(), Json::Int(max_candidates as i64)),
+        ("candidates".into(), Json::Int(final_candidates as i64)),
         ("steps".into(), Json::Int(transition_steps)),
         ("probes".into(), Json::Arr(table.probes_json())),
     ])
+}
+
+fn detect_trace_ambiguity(
+    model: &Model,
+    trace_path: &str,
+    status: &str,
+    steps: &[BehaviorStep],
+) -> (bool, usize, usize, usize) {
+    let host = model.ev.host.borrow().clone();
+    let Ok(bytes) = host.read_file(trace_path) else {
+        return (false, 0, 1, 1);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+
+    let mut max_hidden: u32 = 0;
+    let mut cur_hidden: u32 = 0;
+    let mut has_stutter = false;
+    for s in steps {
+        if s.stutter {
+            has_stutter = true;
+        }
+        if s.line.is_none() {
+            cur_hidden = cur_hidden.saturating_add(1);
+            if cur_hidden > max_hidden {
+                max_hidden = cur_hidden;
+            }
+        } else {
+            cur_hidden = 0;
+        }
+    }
+
+    let ck = Checker::new(
+        model,
+        CheckOptions {
+            check_deadlock: false,
+            record_graph: false,
+            lncheck: LnCheck::Final,
+            par: None,
+            store: None,
+            coverage: false,
+            analyze: false,
+        },
+    );
+    let mut opts = ConformOptions::default();
+    opts.stutter = has_stutter;
+    opts.hidden = max_hidden;
+
+    let mut ta = analyze_trace_with_checker(model, &ck, &text, &opts, true);
+    if ta.report.status != status && opts.constraints {
+        opts.constraints = false;
+        let retry = analyze_trace_with_checker(model, &ck, &text, &opts, true);
+        if retry.report.status == status {
+            ta = retry;
+        }
+    }
+
+    // Check accepting DAG for multi-parent (action or predecessor) ambiguity.
+    let mut dag_ambiguous_nodes = 0usize;
+    if ta.report.status == "conforms" && !ta.final_frontier.is_empty() && !ta.nodes.is_empty() {
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = ta.final_frontier.clone();
+        while let Some(nid) = stack.pop() {
+            if !visited.insert(nid) {
+                continue;
+            }
+            if let Some(node) = ta.nodes.get(nid as usize) {
+                if node.parents.len() > 1 {
+                    dag_ambiguous_nodes += 1;
+                }
+                for &(pid, _) in &node.parents {
+                    if pid != NONE {
+                        stack.push(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    let ambiguous_steps = ta.ambiguous_steps.max(dag_ambiguous_nodes);
+    let max_candidates = ta.max_candidates;
+    let final_candidates = ta.report.candidates;
+    let ambiguous = ambiguous_steps > 0 || max_candidates > 1 || final_candidates > 1;
+    (ambiguous, ambiguous_steps, max_candidates, final_candidates)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2878,21 +3042,6 @@ fn canonical_cfg_state_space_sig(text: &str) -> String {
     out
 }
 
-fn probe_footprint_sig(probes: &[Json]) -> String {
-    let mut parts: Vec<String> = probes
-        .iter()
-        .filter_map(|p| {
-            let a = json_str_field(p, "anchor")?;
-            let r = json_int_field(p, "reached").unwrap_or(0);
-            let t = json_int_field(p, "taken").unwrap_or(0);
-            let y = json_int_field(p, "yielded").unwrap_or(0);
-            Some(format!("{}={}/{}/{}", a, r, t, y))
-        })
-        .collect();
-    parts.sort();
-    parts.join(";")
-}
-
 fn push_caveat_json(fields: &mut Vec<(String, Json)>, tag: &str) {
     if let Some((_, Json::Arr(cavs))) = fields.iter_mut().find(|(k, _)| k == "caveats") {
         if !cavs.iter().any(|x| matches!(x, Json::Str(s) if s == tag)) {
@@ -2995,7 +3144,6 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
     struct RunData {
         config: String,
         cfg_sig: String,
-        probe_sig: String,
         exit_code: i32,
         status: String,
         exhaustive: bool,
@@ -3079,7 +3227,6 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         let exhaustive = json_bool_field(analysis, "exhaustive").unwrap_or(false);
         let findings = json_arr_field(analysis, "findings").map(|a| a.to_vec()).unwrap_or_default();
         let probes = json_arr_field(analysis, "probes").map(|a| a.to_vec()).unwrap_or_default();
-        let probe_sig = probe_footprint_sig(&probes);
         let variables = json_arr_field(analysis, "variables").map(|a| a.to_vec()).unwrap_or_default();
         let caveats = json_arr_field(analysis, "caveats")
             .map(|a| {
@@ -3095,7 +3242,6 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
         runs.push(RunData {
             config: cfg.clone(),
             cfg_sig,
-            probe_sig,
             exit_code: code,
             status,
             exhaustive,
@@ -3113,26 +3259,23 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
     let any_lossy = runs.iter().any(|r| r.caveats.iter().any(|c| is_lossy_caveat(c)));
 
     let distinct_cfg_sigs: HashSet<&str> = runs.iter().map(|r| r.cfg_sig.as_str()).collect();
-    let distinct_footprints: HashSet<(i64, i64, &str)> = runs
-        .iter()
-        .map(|r| (r.distinct, r.generated, r.probe_sig.as_str()))
-        .collect();
-    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_footprints.len() >= 2;
+    let distinct_state_spaces: HashSet<(i64, i64)> = runs.iter().map(|r| (r.distinct, r.generated)).collect();
+    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_state_spaces.len() >= 2;
 
     let clean_cfg_sigs: HashSet<&str> = runs
         .iter()
         .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
         .map(|r| r.cfg_sig.as_str())
         .collect();
-    let clean_footprints: HashSet<(i64, i64, &str)> = runs
+    let clean_state_spaces: HashSet<(i64, i64)> = runs
         .iter()
         .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
-        .map(|r| (r.distinct, r.generated, r.probe_sig.as_str()))
+        .map(|r| (r.distinct, r.generated))
         .collect();
     let can_confirm = all_exhaustive
         && !any_lossy
         && clean_cfg_sigs.len() >= 2
-        && clean_footprints.len() >= 2;
+        && clean_state_spaces.len() >= 2;
 
     let sweep_caveats: Vec<String> = {
         let mut c: Vec<String> = Vec::new();

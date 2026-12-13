@@ -66,6 +66,8 @@ struct ProbeRecord {
 #[derive(Clone, Debug)]
 struct FindingRecord {
     kind: String,
+    original_kind: Option<String>,
+    owner: Option<String>,
     anchor: Option<String>,
     confidence: String,
     caveats: Vec<String>,
@@ -96,6 +98,7 @@ struct TraceHit {
 #[derive(Clone, Debug)]
 enum CoverageQuery {
     Unmatched,
+    UninstrumentedRange,
     Matched {
         total_hits: u64,
     },
@@ -145,15 +148,29 @@ impl LineCoverageData {
     /// `file:startLine.startCol,endLine.endCol numStmt count`
     fn parse_go_cover(&mut self, text: &str) -> Result<(), String> {
         let mut saw_mode = false;
-        let mut saw_data = false;
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() {
                 continue;
             }
-            if line.starts_with("mode:") {
+            if let Some(mode_rest) = line.strip_prefix("mode:") {
+                let mode = mode_rest.trim();
+                if !matches!(mode, "set" | "count" | "atomic") {
+                    return Err(format!(
+                        "invalid Go coverprofile mode '{}' on line {} (expected set, count, or atomic)",
+                        mode,
+                        idx + 1
+                    ));
+                }
                 saw_mode = true;
                 continue;
+            }
+            if !saw_mode {
+                return Err(format!(
+                    "Go coverprofile missing required `mode:` header before line {}: {}",
+                    idx + 1,
+                    line
+                ));
             }
             let Some((rest, count_s)) = line.rsplit_once(char::is_whitespace) else {
                 return Err(format!("invalid Go coverprofile line {}: {}", idx + 1, line));
@@ -173,40 +190,49 @@ impl LineCoverageData {
             let Some((start_pos, end_pos)) = span_part.split_once(',') else {
                 return Err(format!("invalid line span on Go coverprofile line {}: {}", idx + 1, line));
             };
-            let start_line_s = start_pos.split_once('.').map(|(l, _)| l).unwrap_or(start_pos);
-            let end_line_s = end_pos.split_once('.').map(|(l, _)| l).unwrap_or(end_pos);
-            let (Ok(start_line), Ok(end_line)) = (start_line_s.parse::<u32>(), end_line_s.parse::<u32>()) else {
-                return Err(format!("invalid line numbers on Go coverprofile line {}: {}", idx + 1, line));
+            let Some((start_line, start_col)) = parse_go_pos(start_pos) else {
+                return Err(format!("invalid start line.col on Go coverprofile line {}: {}", idx + 1, line));
             };
-            let file = normalize_path(file_raw);
-            if file.is_empty() || start_line == 0 || end_line == 0 {
-                continue;
+            let Some((end_line, end_col)) = parse_go_pos(end_pos) else {
+                return Err(format!("invalid end line.col on Go coverprofile line {}: {}", idx + 1, line));
+            };
+            if (start_line, start_col) > (end_line, end_col) {
+                return Err(format!("inverted line.col range on Go coverprofile line {}: {}", idx + 1, line));
             }
-            saw_data = true;
-            let (lo, hi) = if start_line <= end_line { (start_line, end_line) } else { (end_line, start_line) };
+            let file = normalize_path(file_raw);
+            if file.is_empty() {
+                return Err(format!("empty file path on Go coverprofile line {}: {}", idx + 1, line));
+            }
             let entry = self.files.entry(file).or_default();
-            for ln in lo..=hi {
+            for ln in start_line..=end_line {
                 let cur = entry.entry(ln).or_insert(0);
                 *cur = cur.saturating_add(count);
             }
         }
-        if !saw_mode && !saw_data {
-            return Err("Go coverprofile file is empty or missing `mode:` header".to_string());
+        if !saw_mode {
+            return Err("Go coverprofile file is empty or missing required `mode:` header".to_string());
         }
         Ok(())
     }
 
     fn query_lines(lines: &HashMap<u32, u64>, lo: u32, hi: u32) -> CoverageQuery {
         let mut total_hits: u64 = 0;
+        let mut instrumented_lines: usize = 0;
         for (&ln, &h) in lines {
             if ln >= lo && ln <= hi {
+                instrumented_lines += 1;
                 total_hits = total_hits.saturating_add(h);
             }
         }
-        CoverageQuery::Matched { total_hits }
+        if instrumented_lines == 0 {
+            CoverageQuery::UninstrumentedRange
+        } else {
+            CoverageQuery::Matched { total_hits }
+        }
     }
 
     /// Resolves `file` using exact normalized match first, then longest unique path-segment suffix match.
+    /// Absolute requested paths require an exact normalized match (never suffix-matched onto another directory).
     /// If multiple coverage files tie at the longest suffix match, returns `CoverageQuery::Ambiguous`
     /// instead of silently summing unrelated files.
     fn query(&self, file: &str, start: u32, end: u32) -> CoverageQuery {
@@ -221,7 +247,12 @@ impl LineCoverageData {
             return Self::query_lines(lines, lo, hi);
         }
 
-        // 2. Longest unique path-segment suffix match.
+        // Absolute requested paths must match exactly; never suffix-match `/src/s.go` to `/other/src/s.go`.
+        if is_absolute_path(&want) {
+            return CoverageQuery::Unmatched;
+        }
+
+        // 2. Longest unique path-segment suffix match for relative requested paths.
         let mut best_segs: usize = 0;
         let mut best_matches: Vec<&String> = Vec::new();
         for sf in self.files.keys() {
@@ -248,6 +279,24 @@ impl LineCoverageData {
     }
 }
 
+fn parse_go_pos(pos: &str) -> Option<(u32, u32)> {
+    let (l_s, c_s) = pos.split_once('.')?;
+    let line = l_s.parse::<u32>().ok()?;
+    let col = c_s.parse::<u32>().ok()?;
+    if line == 0 || col == 0 {
+        return None;
+    }
+    Some((line, col))
+}
+
+fn is_absolute_path(p: &str) -> bool {
+    if p.starts_with('/') {
+        return true;
+    }
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
 fn normalize_path(p: &str) -> String {
     let mut s = p.replace('\\', "/");
     while s.contains("//") {
@@ -265,24 +314,31 @@ fn normalize_path(p: &str) -> String {
     s
 }
 
-/// If either `a` or `b` matches the other on a path-segment suffix boundary, returns the number of
-/// matched trailing segments. Otherwise returns `None`.
-fn suffix_match_segments(a: &str, b: &str) -> Option<usize> {
-    let a_trim = a.trim_start_matches('/');
-    let b_trim = b.trim_start_matches('/');
-    if a_trim.is_empty() || b_trim.is_empty() {
+/// Matches coverage file path `sf` against relative requested path `want` on a path-segment suffix
+/// boundary. Returns the number of matched trailing segments, or `None` if no boundary match exists.
+/// Never matches when `want` is absolute, and never suffix-matches an absolute `sf` onto a longer
+/// relative `want`.
+fn suffix_match_segments(sf: &str, want: &str) -> Option<usize> {
+    if is_absolute_path(want) {
         return None;
     }
-    let matched = if a_trim == b_trim {
+    let sf_abs = is_absolute_path(sf);
+    let sf_trim = sf.trim_start_matches('/');
+    let want_trim = want.trim_start_matches('/');
+    if sf_trim.is_empty() || want_trim.is_empty() {
+        return None;
+    }
+    let matched = if sf_trim == want_trim && !sf_abs {
         true
-    } else if a_trim.len() > b_trim.len()
-        && a_trim.ends_with(b_trim)
-        && a_trim.as_bytes()[a_trim.len() - b_trim.len() - 1] == b'/'
+    } else if sf_trim.len() > want_trim.len()
+        && sf_trim.ends_with(want_trim)
+        && sf_trim.as_bytes()[sf_trim.len() - want_trim.len() - 1] == b'/'
     {
         true
-    } else if b_trim.len() > a_trim.len()
-        && b_trim.ends_with(a_trim)
-        && b_trim.as_bytes()[b_trim.len() - a_trim.len() - 1] == b'/'
+    } else if !sf_abs
+        && want_trim.len() > sf_trim.len()
+        && want_trim.ends_with(sf_trim)
+        && want_trim.as_bytes()[want_trim.len() - sf_trim.len() - 1] == b'/'
     {
         true
     } else {
@@ -291,9 +347,9 @@ fn suffix_match_segments(a: &str, b: &str) -> Option<usize> {
     if !matched {
         return None;
     }
-    let a_segs = a_trim.split('/').filter(|s| !s.is_empty()).count();
-    let b_segs = b_trim.split('/').filter(|s| !s.is_empty()).count();
-    Some(a_segs.min(b_segs))
+    let sf_segs = sf_trim.split('/').filter(|s| !s.is_empty()).count();
+    let want_segs = want_trim.split('/').filter(|s| !s.is_empty()).count();
+    Some(sf_segs.min(want_segs))
 }
 
 fn json_field<'a>(j: &'a Json, key: &str) -> Option<&'a Json> {
@@ -400,6 +456,8 @@ fn load_analysis(root: &Json) -> Result<AnalysisInput, String> {
             let Some(kind) = json_str(f, "kind") else { continue };
             findings.push(FindingRecord {
                 kind: kind.to_string(),
+                original_kind: json_str(f, "originalKind").map(|s| s.to_string()),
+                owner: json_str(f, "owner").map(|s| s.to_string()),
                 anchor: json_str(f, "probeAnchor")
                     .or_else(|| json_str(f, "anchor"))
                     .map(|s| s.to_string()),
@@ -632,12 +690,38 @@ fn load_map_json(j: &Json) -> Result<Vec<CodeMapping>, String> {
     Ok(out)
 }
 
-fn load_trace_cov(j: &Json, fallback_name: &str, hits: &mut HashMap<String, TraceHit>) -> Result<(), String> {
+#[derive(Default)]
+struct TraceCoverageHits {
+    by_anchor_owner: HashMap<(String, String), TraceHit>,
+    by_anchor_only: HashMap<String, TraceHit>,
+}
+
+impl TraceCoverageHits {
+    fn lookup(&self, p: &ProbeRecord, anchor_counts: &HashMap<String, usize>) -> u64 {
+        if !p.owner.is_empty() {
+            if let Some(h) = self.by_anchor_owner.get(&(p.anchor.clone(), p.owner.clone())) {
+                return h.taken;
+            }
+        }
+        // Only fall back to anchor-only trace hits (legacy JSON without `owner`) when this probe's
+        // anchor is unique across the analysis so colliding anchors never share coverage credit.
+        if anchor_counts.get(&p.anchor).copied().unwrap_or(0) == 1 {
+            if let Some(h) = self.by_anchor_only.get(&p.anchor) {
+                return h.taken;
+            }
+        }
+        0
+    }
+}
+
+fn load_trace_cov(j: &Json, fallback_name: &str, hits: &mut TraceCoverageHits) -> Result<(), String> {
     let trace_name = json_str(j, "trace").unwrap_or(fallback_name).to_string();
     let status = json_str(j, "status");
     let ok = json_bool(j, "ok");
     let ambiguous = json_bool(j, "ambiguous").unwrap_or(false);
     let ambiguous_steps = json_u64(j, "ambiguousSteps").unwrap_or(0);
+    let max_candidates = json_u64(j, "maxCandidates").unwrap_or(1);
+    let candidates = json_u64(j, "candidates").unwrap_or(1);
 
     if ok == Some(false) {
         let st = status.unwrap_or("failed");
@@ -665,10 +749,10 @@ fn load_trace_cov(j: &Json, fallback_name: &str, hits: &mut HashMap<String, Trac
             fallback_name
         ));
     }
-    if ambiguous || ambiguous_steps > 0 {
+    if ambiguous || ambiguous_steps > 0 || max_candidates > 1 || candidates > 1 {
         return Err(format!(
-            "trace coverage file {} is ambiguous (ambiguous={}, ambiguousSteps={}) and cannot certify coverage",
-            fallback_name, ambiguous, ambiguous_steps
+            "trace coverage file {} is ambiguous (ambiguous={}, ambiguousSteps={}, maxCandidates={}, candidates={}) and cannot certify coverage",
+            fallback_name, ambiguous, ambiguous_steps, max_candidates, candidates
         ));
     }
 
@@ -677,10 +761,15 @@ fn load_trace_cov(j: &Json, fallback_name: &str, hits: &mut HashMap<String, Trac
     };
     for p in probes {
         let Some(anchor) = json_str(p, "anchor") else { continue };
+        let owner = json_str(p, "owner").unwrap_or("");
         let taken = json_u64(p, "taken").unwrap_or(0);
         let yielded = json_u64(p, "yielded").unwrap_or(0);
         if taken > 0 || yielded > 0 {
-            let entry = hits.entry(anchor.to_string()).or_default();
+            let entry = if !owner.is_empty() {
+                hits.by_anchor_owner.entry((anchor.to_string(), owner.to_string())).or_default()
+            } else {
+                hits.by_anchor_only.entry(anchor.to_string()).or_default()
+            };
             entry.taken = entry.taken.saturating_add(taken);
             entry.yielded = entry.yielded.saturating_add(yielded);
             if !entry.traces.contains(&trace_name) {
@@ -775,15 +864,15 @@ fn resolve_probe_index(m: &CodeMapping, probes: &[ProbeRecord]) -> Option<usize>
     None
 }
 
-fn is_dead_finding_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "dead_action"
-            | "dead_branch"
-            | "shadowed_case_arm"
-            | "fruitless_branch"
-            | "unexercised_in_partial_run"
-    )
+fn is_unreachable_dead_finding_kind(kind: &str) -> bool {
+    matches!(kind, "dead_action" | "dead_branch" | "shadowed_case_arm")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeSpecStatus {
+    Live,
+    Dead,
+    Fruitless,
 }
 
 fn is_defensive_role(role: &str) -> bool {
@@ -862,7 +951,7 @@ fn push_caveat(caveats: &mut Vec<String>, tag: &str) {
     }
 }
 
-fn is_hard_dead_caveat(c: &str) -> bool {
+fn is_lossy_analysis_caveat(c: &str) -> bool {
     matches!(
         c,
         "view_lossy"
@@ -870,12 +959,20 @@ fn is_hard_dead_caveat(c: &str) -> bool {
             | "constraint_truncated"
             | "partial_run"
             | "simulated"
-            | "non_distinct_configs"
-            | "pcal_generated"
             | "missing_probe_instrumentation"
-            | "ambiguous_coverage_path"
-            | "coverage_unmatched"
     )
+}
+
+fn is_hard_dead_caveat(c: &str) -> bool {
+    is_lossy_analysis_caveat(c)
+        || matches!(
+            c,
+            "non_distinct_configs"
+                | "pcal_generated"
+                | "ambiguous_coverage_path"
+                | "coverage_unmatched"
+                | "uninstrumented_range"
+        )
 }
 
 fn probe_missing_instrumentation(probe: &ProbeRecord, analysis: &AnalysisInput) -> bool {
@@ -893,18 +990,31 @@ fn probe_missing_instrumentation(probe: &ProbeRecord, analysis: &AnalysisInput) 
     probe.kind == "action" && probe.reached.unwrap_or(0) == 0 && probe.taken == 0 && probe.yielded == 0
 }
 
-/// Evaluates whether a probe is dead in the spec analysis, returning
-/// `(is_dead, confidence, finding_kind, caveats, missing_instrumentation)`.
+fn finding_matches_probe_owner(f: &FindingRecord, probe: &ProbeRecord) -> bool {
+    match &f.owner {
+        Some(fo) if !fo.is_empty() && !probe.owner.is_empty() => fo == &probe.owner,
+        _ => true,
+    }
+}
+
+/// Evaluates whether a probe is live, unreachable-dead, or fruitless (taken > 0, yielded == 0) in
+/// the spec analysis, returning `(status, confidence, finding_kind, caveats, missing_instrumentation)`.
 fn probe_spec_state(
     probe: &ProbeRecord,
     analysis: &AnalysisInput,
     findings_by_anchor: &HashMap<String, Vec<usize>>,
-) -> (bool, String, Option<String>, Vec<String>, bool) {
+) -> (ProbeSpecStatus, String, Option<String>, Vec<String>, bool) {
     let missing_inst = probe_missing_instrumentation(probe, analysis);
+    let dead_by_counter = probe.taken == 0 || (probe.kind == "action" && probe.yielded == 0);
+
     if let Some(indices) = findings_by_anchor.get(&probe.anchor) {
         for &idx in indices {
             let f = &analysis.findings[idx];
-            if is_dead_finding_kind(&f.kind) {
+            if !finding_matches_probe_owner(f, probe) {
+                continue;
+            }
+            let effective_kind = f.original_kind.as_deref().unwrap_or(f.kind.as_str());
+            if (f.kind == "fruitless_branch" || effective_kind == "fruitless_branch") && probe.taken > 0 {
                 let mut caveats = f.caveats.clone();
                 for c in &analysis.caveats {
                     push_caveat(&mut caveats, c);
@@ -912,12 +1022,25 @@ fn probe_spec_state(
                 if missing_inst {
                     push_caveat(&mut caveats, "missing_probe_instrumentation");
                 }
-                return (true, f.confidence.clone(), Some(f.kind.clone()), caveats, missing_inst);
+                return (ProbeSpecStatus::Fruitless, f.confidence.clone(), Some(f.kind.clone()), caveats, missing_inst);
+            }
+            // Only treat a probe as dead/unexercised when its counters confirm it was not taken
+            // (so e.g. a simulated `always_true_guard` with `taken > 0` is never marked unexercised).
+            let is_dead_finding = is_unreachable_dead_finding_kind(effective_kind)
+                || (f.kind == "unexercised_in_partial_run" && f.original_kind.is_none());
+            if dead_by_counter && is_dead_finding {
+                let mut caveats = f.caveats.clone();
+                for c in &analysis.caveats {
+                    push_caveat(&mut caveats, c);
+                }
+                if missing_inst {
+                    push_caveat(&mut caveats, "missing_probe_instrumentation");
+                }
+                return (ProbeSpecStatus::Dead, f.confidence.clone(), Some(f.kind.clone()), caveats, missing_inst);
             }
         }
     }
     // Even if findings were filtered (e.g., mode=branches vs guards), inspect probe counters directly.
-    let dead_by_counter = probe.taken == 0 || (probe.kind == "action" && probe.yielded == 0);
     if dead_by_counter {
         let conf = if !analysis.exhaustive {
             "partial".to_string()
@@ -938,7 +1061,7 @@ fn probe_spec_state(
         if missing_inst {
             push_caveat(&mut caveats, "missing_probe_instrumentation");
         }
-        return (true, conf, None, caveats, missing_inst);
+        return (ProbeSpecStatus::Dead, conf, None, caveats, missing_inst);
     }
     let conf = if !analysis.exhaustive {
         "partial".to_string()
@@ -947,7 +1070,7 @@ fn probe_spec_state(
     } else {
         "bounded".to_string()
     };
-    (false, conf, None, vec![], missing_inst)
+    (ProbeSpecStatus::Live, conf, None, vec![], missing_inst)
 }
 
 /// CLI entrypoint for `everystate bridge ...` (arguments after `bridge`).
@@ -1092,7 +1215,7 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
         }
     }
 
-    let mut trace_hits: HashMap<String, TraceHit> = HashMap::new();
+    let mut trace_hits = TraceCoverageHits::default();
     for tp in &trace_cov_paths {
         let bytes = match host.read_file(tp) {
             Ok(b) => b,
@@ -1147,16 +1270,22 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
         }
     }
 
+    let mut anchor_counts: HashMap<String, usize> = HashMap::new();
+    for p in &analysis.probes {
+        *anchor_counts.entry(p.anchor.clone()).or_insert(0) += 1;
+    }
+
     let mut items: Vec<BridgeItem> = Vec::new();
-    let mut covered_anchors: HashSet<String> = HashSet::new();
+    let mut covered_probes: HashSet<usize> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
 
     for m in &mappings {
         let probe_idx = resolve_probe_index(m, &analysis.probes);
-        let (lcov_matched, code_hits, cov_ambiguous, ambig_candidates) =
+        let (lcov_matched, code_hits, cov_ambiguous, cov_uninstrumented, ambig_candidates) =
             match line_cov.query(&m.file, m.line_start, m.line_end) {
-                CoverageQuery::Unmatched => (false, 0, false, None),
-                CoverageQuery::Matched { total_hits, .. } => (true, total_hits, false, None),
+                CoverageQuery::Unmatched => (false, 0, false, false, None),
+                CoverageQuery::UninstrumentedRange => (false, 0, false, true, None),
+                CoverageQuery::Matched { total_hits } => (true, total_hits, false, false, None),
                 CoverageQuery::Ambiguous { candidates } => {
                     let w = format!(
                         "Ambiguous coverage path '{}' matched multiple files: {} (hits not summed; use a more specific path).",
@@ -1166,158 +1295,205 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
                     if !warnings.contains(&w) {
                         warnings.push(w);
                     }
-                    (false, 0, true, Some(candidates))
+                    (false, 0, true, false, Some(candidates))
                 }
             };
         let defensive = is_defensive_role(&m.role);
 
         if let Some(pi) = probe_idx {
             let p = &analysis.probes[pi];
-            covered_anchors.insert(p.anchor.clone());
-            let (spec_dead, spec_conf, finding_kind, mut caveats, missing_inst) =
+            covered_probes.insert(pi);
+            let (spec_state, spec_conf, finding_kind, mut caveats, missing_inst) =
                 probe_spec_state(p, &analysis, &findings_by_anchor);
             if cov_ambiguous {
                 push_caveat(&mut caveats, "ambiguous_coverage_path");
             }
-            let t_hits = trace_hits.get(&p.anchor).map(|h| h.taken).unwrap_or(0);
+            if cov_uninstrumented {
+                push_caveat(&mut caveats, "uninstrumented_range");
+            }
+            let t_hits = trace_hits.lookup(p, &anchor_counts);
 
-            let (verdict, severity, suppressed, msg) = if spec_dead {
-                if !analysis.exhaustive || spec_conf == "partial" {
-                    (
-                        "unexercised_in_partial_run",
-                        "info",
-                        false,
-                        format!(
-                            "Spec probe {} ({}) was unexercised in a partial analysis run ({} trace hit(s), {} code coverage hit(s)) at {}:{}-{}.",
-                            p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
-                        ),
-                    )
-                } else if missing_inst {
+            let (verdict, severity, suppressed, msg) = match spec_state {
+                ProbeSpecStatus::Fruitless => {
+                    push_caveat(&mut caveats, "non_yielding_branch");
                     (
                         "inconclusive",
                         "info",
                         false,
                         format!(
-                            "Spec probe {} ({}) has missing/incomplete probe instrumentation (reached={}) at {}:{}-{}.",
-                            p.anchor,
-                            p.owner,
-                            p.reached.unwrap_or(0),
-                            m.file,
-                            m.line_start,
-                            m.line_end
+                            "Spec probe {} ({}) was taken {} time(s) but yielded 0 successors at {}:{}-{} (non-yielding branch, not unreachable dead code).",
+                            p.anchor, p.owner, p.taken, m.file, m.line_start, m.line_end
                         ),
                     )
-                } else if t_hits > 0 || (!defensive && code_hits > 0) {
-                    (
-                        "spec_code_divergence",
-                        "error",
-                        false,
-                        format!(
-                            "Spec probe {} ({}) is dead in analysis, but observed {} trace hit(s) and {} code coverage hit(s) at {}:{}-{}.",
-                            p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
-                        ),
-                    )
-                } else if defensive {
-                    (
-                        "defensive_unmodeled",
-                        "info",
-                        true,
-                        format!(
-                            "Spec probe {} ({}) is dead in analysis, but {}:{}..{} has role '{}' (suppressed as unmodeled defensive code).",
-                            p.anchor, p.owner, m.file, m.line_start, m.line_end, m.role
-                        ),
-                    )
-                } else {
-                    if has_code_cov && !lcov_matched && !cov_ambiguous {
-                        push_caveat(&mut caveats, "coverage_unmatched");
-                    }
-                    let explicit_dead_proof = finding_kind
-                        .as_deref()
-                        .is_some_and(|k| is_dead_finding_kind(k) && k != "unexercised_in_partial_run");
-                    let has_hard_caveat = caveats.iter().any(|c| is_hard_dead_caveat(c));
-                    let has_bounded_caveat = caveats.iter().any(|c| c == "bounded_model");
-
-                    if (spec_conf == "exact" || spec_conf == "sweep_confirmed")
-                        && explicit_dead_proof
-                        && !has_hard_caveat
-                        && !has_bounded_caveat
-                        && (!has_code_cov || lcov_matched)
-                    {
+                }
+                ProbeSpecStatus::Dead => {
+                    let has_lossy_caveat = caveats.iter().any(|c| is_lossy_analysis_caveat(c));
+                    if !analysis.exhaustive || spec_conf == "partial" {
                         (
-                            "dead_code_candidate",
-                            "warning",
-                            false,
-                            format!(
-                                "Spec probe {} ({}) is confirmed dead ({}) with 0 trace/code hits at {}:{}-{} (role '{}').",
-                                p.anchor, p.owner, spec_conf, m.file, m.line_start, m.line_end, m.role
-                            ),
-                        )
-                    } else if !has_hard_caveat && spec_conf == "bounded" && (!has_code_cov || lcov_matched) {
-                        (
-                            "bounded_dead_candidate",
+                            "unexercised_in_partial_run",
                             "info",
                             false,
                             format!(
-                                "Spec probe {} ({}) is dead within bounded model with 0 trace/code hits at {}:{}-{} (run analyze-sweep to confirm across bounds).",
-                                p.anchor, p.owner, m.file, m.line_start, m.line_end
+                                "Spec probe {} ({}) was unexercised in a partial analysis run ({} trace hit(s), {} code coverage hit(s)) at {}:{}-{}.",
+                                p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
                             ),
                         )
-                    } else {
-                        let reason = if let Some(ref cands) = ambig_candidates {
-                            format!("ambiguous coverage path matched {}", cands.join(", "))
-                        } else if !caveats.is_empty() {
-                            format!("caveats: {}", caveats.join(", "))
-                        } else {
-                            "missing unambiguous dead-code proof".to_string()
-                        };
+                    } else if missing_inst {
                         (
                             "inconclusive",
                             "info",
                             false,
                             format!(
-                                "Spec probe {} ({}) at {}:{}-{} cannot be confirmed dead ({}).",
-                                p.anchor, p.owner, m.file, m.line_start, m.line_end, reason
+                                "Spec probe {} ({}) has missing/incomplete probe instrumentation (reached={}) at {}:{}-{}.",
+                                p.anchor,
+                                p.owner,
+                                p.reached.unwrap_or(0),
+                                m.file,
+                                m.line_start,
+                                m.line_end
+                            ),
+                        )
+                    } else if t_hits > 0 || (!defensive && code_hits > 0) {
+                        if has_lossy_caveat {
+                            (
+                                "inconclusive",
+                                "info",
+                                false,
+                                format!(
+                                    "Spec probe {} ({}) had 0 hits in lossy analysis ({}), while {} trace hit(s) and {} code coverage hit(s) were observed at {}:{}-{} (downgraded from divergence).",
+                                    p.anchor,
+                                    p.owner,
+                                    caveats.join(", "),
+                                    t_hits,
+                                    code_hits,
+                                    m.file,
+                                    m.line_start,
+                                    m.line_end
+                                ),
+                            )
+                        } else {
+                            (
+                                "spec_code_divergence",
+                                "error",
+                                false,
+                                format!(
+                                    "Spec probe {} ({}) is dead in analysis, but observed {} trace hit(s) and {} code coverage hit(s) at {}:{}-{}.",
+                                    p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
+                                ),
+                            )
+                        }
+                    } else if defensive {
+                        (
+                            "defensive_unmodeled",
+                            "info",
+                            true,
+                            format!(
+                                "Spec probe {} ({}) is dead in analysis, but {}:{}..{} has role '{}' (suppressed as unmodeled defensive code).",
+                                p.anchor, p.owner, m.file, m.line_start, m.line_end, m.role
+                            ),
+                        )
+                    } else {
+                        if has_code_cov && !lcov_matched && !cov_ambiguous && !cov_uninstrumented {
+                            push_caveat(&mut caveats, "coverage_unmatched");
+                        }
+                        let explicit_dead_proof = finding_kind
+                            .as_deref()
+                            .is_some_and(is_unreachable_dead_finding_kind);
+                        let has_hard_caveat = caveats.iter().any(|c| is_hard_dead_caveat(c));
+                        let has_bounded_caveat = caveats.iter().any(|c| c == "bounded_model");
+
+                        if p.taken == 0
+                            && (spec_conf == "exact" || spec_conf == "sweep_confirmed")
+                            && explicit_dead_proof
+                            && !has_hard_caveat
+                            && !has_bounded_caveat
+                            && (!has_code_cov || lcov_matched)
+                        {
+                            (
+                                "dead_code_candidate",
+                                "warning",
+                                false,
+                                format!(
+                                    "Spec probe {} ({}) is confirmed dead ({}) with 0 trace/code hits at {}:{}-{} (role '{}').",
+                                    p.anchor, p.owner, spec_conf, m.file, m.line_start, m.line_end, m.role
+                                ),
+                            )
+                        } else if p.taken == 0 && !has_hard_caveat && spec_conf == "bounded" && (!has_code_cov || lcov_matched) {
+                            (
+                                "bounded_dead_candidate",
+                                "info",
+                                false,
+                                format!(
+                                    "Spec probe {} ({}) is dead within bounded model with 0 trace/code hits at {}:{}-{} (run analyze-sweep to confirm across bounds).",
+                                    p.anchor, p.owner, m.file, m.line_start, m.line_end
+                                ),
+                            )
+                        } else {
+                            let reason = if let Some(ref cands) = ambig_candidates {
+                                format!("ambiguous coverage path matched {}", cands.join(", "))
+                            } else if !caveats.is_empty() {
+                                format!("caveats: {}", caveats.join(", "))
+                            } else {
+                                "missing unambiguous dead-code proof".to_string()
+                            };
+                            (
+                                "inconclusive",
+                                "info",
+                                false,
+                                format!(
+                                    "Spec probe {} ({}) at {}:{}-{} cannot be confirmed dead ({}).",
+                                    p.anchor, p.owner, m.file, m.line_start, m.line_end, reason
+                                ),
+                            )
+                        }
+                    }
+                }
+                ProbeSpecStatus::Live => {
+                    if t_hits == 0 && code_hits == 0 {
+                        (
+                            "untested_live_branch",
+                            "info",
+                            false,
+                            format!(
+                                "Spec probe {} ({}) is live in the spec (taken={}), but has 0 trace/code hits at {}:{}-{}.",
+                                p.anchor, p.owner, p.taken, m.file, m.line_start, m.line_end
+                            ),
+                        )
+                    } else if t_hits == 0 && code_hits > 0 {
+                        (
+                            "untested_in_conformance",
+                            "info",
+                            false,
+                            format!(
+                                "Spec probe {} ({}) is live in the spec and has {} code coverage hit(s) at {}:{}-{}, but 0 conformance trace hits.",
+                                p.anchor, p.owner, code_hits, m.file, m.line_start, m.line_end
+                            ),
+                        )
+                    } else {
+                        (
+                            "covered",
+                            "ok",
+                            false,
+                            format!(
+                                "Spec probe {} ({}) is live and covered ({} trace hit(s), {} code coverage hit(s)) at {}:{}-{}.",
+                                p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
                             ),
                         )
                     }
                 }
-            } else if t_hits == 0 && code_hits == 0 {
-                (
-                    "untested_live_branch",
-                    "info",
-                    false,
-                    format!(
-                        "Spec probe {} ({}) is live in the spec (taken={}), but has 0 trace/code hits at {}:{}-{}.",
-                        p.anchor, p.owner, p.taken, m.file, m.line_start, m.line_end
-                    ),
-                )
-            } else if t_hits == 0 && code_hits > 0 {
-                (
-                    "untested_in_conformance",
-                    "info",
-                    false,
-                    format!(
-                        "Spec probe {} ({}) is live in the spec and has {} code coverage hit(s) at {}:{}-{}, but 0 conformance trace hits.",
-                        p.anchor, p.owner, code_hits, m.file, m.line_start, m.line_end
-                    ),
-                )
-            } else {
-                (
-                    "covered",
-                    "ok",
-                    false,
-                    format!(
-                        "Spec probe {} ({}) is live and covered ({} trace hit(s), {} code coverage hit(s)) at {}:{}-{}.",
-                        p.anchor, p.owner, t_hits, code_hits, m.file, m.line_start, m.line_end
-                    ),
-                )
+            };
+
+            let spec_status_label = match spec_state {
+                ProbeSpecStatus::Live => "live",
+                ProbeSpecStatus::Dead => "dead",
+                ProbeSpecStatus::Fruitless => "non_yielding",
             };
 
             items.push(BridgeItem {
                 verdict,
                 severity,
                 suppressed,
-                spec_status: if spec_dead { "dead" } else { "live" },
+                spec_status: spec_status_label,
                 spec_confidence: spec_conf,
                 anchor: Some(p.anchor.clone()),
                 owner: Some(p.owner.clone()),
@@ -1339,6 +1515,9 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
             let mut caveats = Vec::new();
             if cov_ambiguous {
                 caveats.push("ambiguous_coverage_path".to_string());
+            }
+            if cov_uninstrumented {
+                caveats.push("uninstrumented_range".to_string());
             }
             items.push(BridgeItem {
                 verdict: "unmatched_mapping",
@@ -1368,20 +1547,43 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
     }
 
     // Also catch any unmapped spec-dead probe that was actually executed in `-trace-cov`.
-    for p in &analysis.probes {
-        if covered_anchors.contains(&p.anchor) {
+    for (pi, p) in analysis.probes.iter().enumerate() {
+        if covered_probes.contains(&pi) {
             continue;
         }
-        let t_hits = trace_hits.get(&p.anchor).map(|h| h.taken).unwrap_or(0);
+        let t_hits = trace_hits.lookup(p, &anchor_counts);
         if t_hits == 0 {
             continue;
         }
-        let (spec_dead, spec_conf, finding_kind, caveats, missing_inst) =
+        let (spec_state, spec_conf, finding_kind, caveats, missing_inst) =
             probe_spec_state(p, &analysis, &findings_by_anchor);
-        if spec_dead && analysis.exhaustive && spec_conf != "partial" && !missing_inst {
+        if spec_state == ProbeSpecStatus::Dead && analysis.exhaustive && spec_conf != "partial" && !missing_inst {
+            let has_lossy_caveat = caveats.iter().any(|c| is_lossy_analysis_caveat(c));
+            let (verdict, severity, msg) = if has_lossy_caveat {
+                (
+                    "inconclusive",
+                    "info",
+                    format!(
+                        "Unmapped spec probe {} ({}) had 0 hits in lossy analysis ({}), while trace coverage recorded {} hit(s) (downgraded from divergence).",
+                        p.anchor,
+                        p.owner,
+                        caveats.join(", "),
+                        t_hits
+                    ),
+                )
+            } else {
+                (
+                    "spec_code_divergence",
+                    "error",
+                    format!(
+                        "Unmapped spec probe {} ({}) is dead in analysis, but trace coverage recorded {} hit(s).",
+                        p.anchor, p.owner, t_hits
+                    ),
+                )
+            };
             items.push(BridgeItem {
-                verdict: "spec_code_divergence",
-                severity: "error",
+                verdict,
+                severity,
                 suppressed: false,
                 spec_status: "dead",
                 spec_confidence: spec_conf,
@@ -1398,10 +1600,7 @@ pub fn run_cli(argv: &[String], host: HostRef) -> i32 {
                 lcov_matched: false,
                 finding_kind,
                 caveats,
-                message: format!(
-                    "Unmapped spec probe {} ({}) is dead in analysis, but trace coverage recorded {} hit(s).",
-                    p.anchor, p.owner, t_hits
-                ),
+                message: msg,
             });
         }
     }
