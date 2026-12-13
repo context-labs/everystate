@@ -4,9 +4,9 @@
 //! All file/process I/O goes through `HostRef`, keeping this module compatible with
 //! `wasm32-unknown-unknown`.
 use crate::ast::*;
-use crate::checker::{CheckOptions, CheckResult, Checker, LnCheck};
+use crate::checker::{CheckResult, Checker};
 use crate::cli::{basename, dirname, path_join, path_resolve};
-use crate::conform::{analyze_trace_with_checker, parse_json, BehaviorStep, ConformOptions, Json, NONE};
+use crate::conform::{parse_json, BehaviorStep, Json};
 use crate::eval::{Evaluator, StateData, StateRef, C};
 use crate::host::HostRef;
 use crate::intern::*;
@@ -2718,108 +2718,15 @@ pub fn trace_coverage_json(model: &Model, trace_path: &str, status: &str, steps:
     ev.probe_emitted.set(prev_emitted);
     *ev.probes.borrow_mut() = prev_probes;
 
-    // Re-evaluate trace ambiguity from the trace file (without mutating probe counters) so
-    // ambiguous witnesses are accurately stamped with `ambiguous`, `ambiguousSteps`, `maxCandidates`,
-    // and `candidates`.
-    let (ambiguous, ambiguous_steps, max_candidates, final_candidates) =
-        detect_trace_ambiguity(model, trace_path, status, steps);
-
     Json::Obj(vec![
         ("schemaVersion".into(), Json::Int(1)),
         ("spec".into(), Json::Str(model.root_name.clone())),
         ("trace".into(), Json::Str(trace_path.to_string())),
         ("status".into(), Json::Str(status.to_string())),
         ("ok".into(), Json::Bool(status == "conforms")),
-        ("ambiguous".into(), Json::Bool(ambiguous)),
-        ("ambiguousSteps".into(), Json::Int(ambiguous_steps as i64)),
-        ("maxCandidates".into(), Json::Int(max_candidates as i64)),
-        ("candidates".into(), Json::Int(final_candidates as i64)),
         ("steps".into(), Json::Int(transition_steps)),
         ("probes".into(), Json::Arr(table.probes_json())),
     ])
-}
-
-fn detect_trace_ambiguity(
-    model: &Model,
-    trace_path: &str,
-    status: &str,
-    steps: &[BehaviorStep],
-) -> (bool, usize, usize, usize) {
-    let host = model.ev.host.borrow().clone();
-    let Ok(bytes) = host.read_file(trace_path) else {
-        return (false, 0, 1, 1);
-    };
-    let text = String::from_utf8_lossy(&bytes);
-
-    let mut max_hidden: u32 = 0;
-    let mut cur_hidden: u32 = 0;
-    let mut has_stutter = false;
-    for s in steps {
-        if s.stutter {
-            has_stutter = true;
-        }
-        if s.line.is_none() {
-            cur_hidden = cur_hidden.saturating_add(1);
-            if cur_hidden > max_hidden {
-                max_hidden = cur_hidden;
-            }
-        } else {
-            cur_hidden = 0;
-        }
-    }
-
-    let ck = Checker::new(
-        model,
-        CheckOptions {
-            check_deadlock: false,
-            record_graph: false,
-            lncheck: LnCheck::Final,
-            par: None,
-            store: None,
-            coverage: false,
-            analyze: false,
-        },
-    );
-    let mut opts = ConformOptions::default();
-    opts.stutter = has_stutter;
-    opts.hidden = max_hidden;
-
-    let mut ta = analyze_trace_with_checker(model, &ck, &text, &opts, true);
-    if ta.report.status != status && opts.constraints {
-        opts.constraints = false;
-        let retry = analyze_trace_with_checker(model, &ck, &text, &opts, true);
-        if retry.report.status == status {
-            ta = retry;
-        }
-    }
-
-    // Check accepting DAG for multi-parent (action or predecessor) ambiguity.
-    let mut dag_ambiguous_nodes = 0usize;
-    if ta.report.status == "conforms" && !ta.final_frontier.is_empty() && !ta.nodes.is_empty() {
-        let mut visited: HashSet<u32> = HashSet::new();
-        let mut stack: Vec<u32> = ta.final_frontier.clone();
-        while let Some(nid) = stack.pop() {
-            if !visited.insert(nid) {
-                continue;
-            }
-            if let Some(node) = ta.nodes.get(nid as usize) {
-                if node.parents.len() > 1 {
-                    dag_ambiguous_nodes += 1;
-                }
-                for &(pid, _) in &node.parents {
-                    if pid != NONE {
-                        stack.push(pid);
-                    }
-                }
-            }
-        }
-    }
-
-    let ambiguous_steps = ta.ambiguous_steps.max(dag_ambiguous_nodes);
-    let max_candidates = ta.max_candidates;
-    let final_candidates = ta.report.candidates;
-    let ambiguous = ambiguous_steps > 0 || max_candidates > 1 || final_candidates > 1;
-    (ambiguous, ambiguous_steps, max_candidates, final_candidates)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3259,23 +3166,23 @@ pub fn run_sweep_cli(argv: &[String], host: HostRef, library_paths: &[String]) -
     let any_lossy = runs.iter().any(|r| r.caveats.iter().any(|c| is_lossy_caveat(c)));
 
     let distinct_cfg_sigs: HashSet<&str> = runs.iter().map(|r| r.cfg_sig.as_str()).collect();
-    let distinct_state_spaces: HashSet<(i64, i64)> = runs.iter().map(|r| (r.distinct, r.generated)).collect();
-    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_state_spaces.len() >= 2;
+    let distinct_state_counts: HashSet<i64> = runs.iter().map(|r| r.distinct).collect();
+    let has_distinct_configs = distinct_cfg_sigs.len() >= 2 && distinct_state_counts.len() >= 2;
 
     let clean_cfg_sigs: HashSet<&str> = runs
         .iter()
         .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
         .map(|r| r.cfg_sig.as_str())
         .collect();
-    let clean_state_spaces: HashSet<(i64, i64)> = runs
+    let clean_state_counts: HashSet<i64> = runs
         .iter()
         .filter(|r| r.exhaustive && !r.caveats.iter().any(|c| is_lossy_caveat(c)))
-        .map(|r| (r.distinct, r.generated))
+        .map(|r| r.distinct)
         .collect();
     let can_confirm = all_exhaustive
         && !any_lossy
         && clean_cfg_sigs.len() >= 2
-        && clean_state_spaces.len() >= 2;
+        && clean_state_counts.len() >= 2;
 
     let sweep_caveats: Vec<String> = {
         let mut c: Vec<String> = Vec::new();

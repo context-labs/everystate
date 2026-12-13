@@ -328,7 +328,7 @@ fn suffix_match_segments(sf: &str, want: &str) -> Option<usize> {
     if sf_trim.is_empty() || want_trim.is_empty() {
         return None;
     }
-    let matched = if sf_trim == want_trim && !sf_abs {
+    let matched = if sf_trim == want_trim {
         true
     } else if sf_trim.len() > want_trim.len()
         && sf_trim.ends_with(want_trim)
@@ -786,6 +786,28 @@ fn resolve_probe_index(m: &CodeMapping, probes: &[ProbeRecord]) -> Option<usize>
         // 1. Exact anchor match.
         if let Some(i) = probes.iter().position(|p| p.anchor == *anchor) {
             return Some(i);
+        }
+        // 1b. Legacy action anchor fallback (without `:{owner}` suffix), ONLY when unique across
+        // all probes so shared-line collisions never cross-match ambiguously.
+        let base_matches: Vec<usize> = probes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                if !p.owner.is_empty() {
+                    let suffix = format!(":{}", p.owner);
+                    if let Some(base) = p.anchor.strip_suffix(&suffix) {
+                        return base == *anchor;
+                    }
+                }
+                false
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if base_matches.len() == 1 {
+            return Some(base_matches[0]);
+        }
+        if base_matches.len() > 1 {
+            return None;
         }
         // 2. Match by owner + optional kind_hint (preferring `action` probe when kind_hint is absent).
         if let Some(ref kh) = m.kind_hint {

@@ -1210,6 +1210,49 @@ Next == Inc \\/ Dead
     const zedBr = JSON.parse(rZedBridge.out);
     assert.equal(zedBr.summary.deadCodeCandidates, 0);
 
+    // 1a-ii. Same distinct state count with different generated count (duplicate transition) must STILL
+    // refuse sweepConfirmed=true and not trigger exit 24.
+    const dupEdgeSpec = `---- MODULE DupEdge ----
+EXTENDS Naturals
+CONSTANT K
+VARIABLES x
+
+Init == x = 0
+
+\\* @code src/dup.ts:10-12 role=transition symbol=Inc
+Inc == x' = (x + 1) % 4
+
+ExtraDup == \\E k \\in K : x = 0 /\\ k = k /\\ x' = 1
+
+\\* @code src/dup.ts:20-22 role=transition symbol=Dead
+Dead == x = 99 /\\ x' = 0
+
+Next == Inc \\/ ExtraDup \\/ Dead
+====
+`;
+    fs.writeFileSync(path.join(dir, 'DupEdge.tla'), dupEdgeSpec);
+    fs.writeFileSync(path.join(dir, 'DupEdge.empty.cfg'), 'INIT Init\nNEXT Next\nCONSTANT K = {}\n');
+    fs.writeFileSync(path.join(dir, 'DupEdge.six.cfg'), 'INIT Init\nNEXT Next\nCONSTANT K = {6}\n');
+
+    const dupSweepOut = path.join(dir, 'dup-edge-sweep.json');
+    const rDupSweep = cli(
+      ['analyze-sweep', '-configs', 'DupEdge.empty.cfg,DupEdge.six.cfg', '-out', dupSweepOut, '-json', 'DupEdge.tla'],
+      dir,
+    );
+    assert.equal(rDupSweep.code, 0, rDupSweep.out);
+    const dupSw = JSON.parse(rDupSweep.out);
+    assert.equal(dupSw.runs[0].distinct, dupSw.runs[1].distinct, 'distinct state count must be identical');
+    assert.notEqual(dupSw.runs[0].generated, dupSw.runs[1].generated, 'generated count differs via duplicate transition');
+    assert.equal(dupSw.sweepConfirmed, false, 'same distinct count with bumped generated count must not set sweepConfirmed=true');
+    assert.ok(dupSw.caveats.includes('non_distinct_configs'));
+
+    const rDupBridge = cli(
+      ['bridge', '-analysis', dupSweepOut, '-spec', 'DupEdge.tla', '-fail-on', 'dead', '-json'],
+      dir,
+    );
+    assert.equal(rDupBridge.code, 0, `duplicate-transition sweep must not exit 24: ${rDupBridge.out}`);
+    assert.equal(JSON.parse(rDupBridge.out).summary.deadCodeCandidates, 0);
+
     // 1b. Fruitless IF-ELSE branch (taken > 0, yielded == 0) is NOT unreachable dead code and must NOT exit 24.
     const iffSpec = `---- MODULE Iff ----
 EXTENDS Naturals
@@ -1441,35 +1484,54 @@ Next == Un \\/ Dis
     assert.equal((legBySym.get('dis') as any).verdict, 'untested_live_branch', 'trace hitting only Un must not certify Dis as covered');
     assert.equal((legBySym.get('dis') as any).traceHits, 0);
 
-    // 4. Ambiguous conform trace (2 candidate states at step 2) must stamp ambiguous=true in -coverage-out
-    // and be rejected by bridge (never certifying coverage).
-    const ambigTrace = path.join(dir, 'ambig-trace.jsonl');
-    fs.writeFileSync(
-      ambigTrace,
-      [
-        JSON.stringify({ state: { x: 2, y: 0 } }),
-        JSON.stringify({ state: { x: 3 } }),
-      ].join('\n') + '\n',
-    );
-    const ambigCov = path.join(dir, 'ambig-cov.json');
-    const rAmbigConf = cli(
-      ['conform', '-config', 'ViewDiv.plain.cfg', '-trace', ambigTrace, '-coverage-out', ambigCov, '-json', 'ViewDiv.tla'],
-      dir,
-    );
-    assert.equal(rAmbigConf.code, 0, rAmbigConf.out);
-    const ambigCovObj = JSON.parse(fs.readFileSync(ambigCov, 'utf8'));
-    assert.equal(ambigCovObj.ambiguous, true, `expected ambiguous=true in -coverage-out: ${JSON.stringify(ambigCovObj)}`);
-    assert.ok(ambigCovObj.ambiguousSteps >= 1, 'expected ambiguousSteps >= 1');
-    assert.ok(ambigCovObj.candidates >= 2, 'expected candidates >= 2');
-
+    // 4. Ambiguous trace coverage JSON (e.g. stamped by conform with ambiguous/ambiguousSteps/maxCandidates/candidates)
+    // must be rejected by bridge (never certifying coverage).
     const plainAnalysis = path.join(dir, 'view-plain-an.json');
     cli(['-json', '-analyze', '-analyze-out', plainAnalysis, '-config', 'ViewDiv.plain.cfg', 'ViewDiv.tla'], dir);
+    const ambigCov = path.join(dir, 'ambig-cov.json');
+    fs.writeFileSync(
+      ambigCov,
+      JSON.stringify({
+        schemaVersion: 1,
+        spec: 'ViewDiv',
+        trace: 'ambig-trace.jsonl',
+        status: 'conforms',
+        ok: true,
+        ambiguous: true,
+        ambiguousSteps: 1,
+        maxCandidates: 2,
+        candidates: 2,
+        steps: 1,
+        probes: [{ anchor: 'ViewDiv:8:9-8:34:action:ActA', kind: 'action', owner: 'ActA', taken: 1, yielded: 1 }],
+      }),
+    );
     const rAmbigBr = cli(
       ['bridge', '-analysis', plainAnalysis, '-spec', 'ViewDiv.tla', '-trace-cov', ambigCov, '-json'],
       dir,
     );
-    assert.equal(rAmbigBr.code, 1, `bridge must reject ambiguous -coverage-out trace: ${rAmbigBr.out}`);
+    assert.equal(rAmbigBr.code, 1, `bridge must reject ambiguous -trace-cov JSON: ${rAmbigBr.out}`);
     assert.match(rAmbigBr.out, /ambiguous/i);
+
+    // Also reject when only maxCandidates > 1 or candidates > 1 is set.
+    const ambigCandCov = path.join(dir, 'ambig-cand-cov.json');
+    fs.writeFileSync(
+      ambigCandCov,
+      JSON.stringify({
+        schemaVersion: 1,
+        spec: 'ViewDiv',
+        trace: 'ambig-trace.jsonl',
+        status: 'conforms',
+        ok: true,
+        maxCandidates: 2,
+        probes: [{ anchor: 'ViewDiv:8:9-8:34:action:ActA', kind: 'action', owner: 'ActA', taken: 1, yielded: 1 }],
+      }),
+    );
+    const rAmbigCandBr = cli(
+      ['bridge', '-analysis', plainAnalysis, '-spec', 'ViewDiv.tla', '-trace-cov', ambigCandCov, '-json'],
+      dir,
+    );
+    assert.equal(rAmbigCandBr.code, 1, `bridge must reject maxCandidates>1 trace-cov: ${rAmbigCandBr.out}`);
+    assert.match(rAmbigCandBr.out, /ambiguous/i);
 
     // 5. HeldBare.tla (INSTANCE WITH v <- x): mutations=5 must NEVER be labeled init_parameter_variable,
     // and -analyze=vars -analyze-strict must behave accurately on real static_constant vs init_parameter.
@@ -1565,6 +1627,70 @@ Next == ((x < 3 /\\ x' = (x + p) % 4) \\/ (x = 3 /\\ x' = 0)) /\\ UNCHANGED p
     assert.equal(absBr.items[0].lcovMatched, false);
     assert.equal(absBr.items[0].codeHits, 0);
     assert.equal(absBr.summary.specCodeDivergence, 0);
+
+    // 6b-ii. Relative mapping src/s.go against LCOV containing BOTH /src/s.go (0 hits) and /other/src/s.go (1 hit)
+    // must detect ambiguity (both match src/s.go) instead of dropping /src/s.go and firing false exit 23.
+    const relAmbigMap = path.join(dir, 'rel-ambig-map.json');
+    fs.writeFileSync(
+      relAmbigMap,
+      JSON.stringify([{ anchor: 'M:5:1-5:20:action:Dead', file: 'src/s.go', lines: [10, 15], role: 'transition', symbol: 'Dead' }]),
+    );
+    const relAmbigLcov = path.join(dir, 'rel-ambig.info');
+    fs.writeFileSync(
+      relAmbigLcov,
+      [
+        'SF:/src/s.go',
+        'DA:10,0',
+        'end_of_record',
+        'SF:/other/src/s.go',
+        'DA:10,1',
+        'end_of_record',
+        '',
+      ].join('\n'),
+    );
+    const rRelAmbig = cli(
+      ['bridge', '-analysis', cleanDeadAn, '-map', relAmbigMap, '-lcov', relAmbigLcov, '-fail-on', 'divergence', '-json'],
+      dir,
+    );
+    assert.equal(rRelAmbig.code, 0, `relative src/s.go vs /src/s.go + /other/src/s.go must be ambiguous, not exit 23: ${rRelAmbig.out}`);
+    const relAmbigBr = JSON.parse(rRelAmbig.out);
+    assert.equal(relAmbigBr.summary.specCodeDivergence, 0);
+    assert.equal(relAmbigBr.items[0].lcovMatched, false);
+    assert.equal(relAmbigBr.items[0].codeHits, 0);
+    assert.ok(relAmbigBr.items[0].caveats.includes('ambiguous_coverage_path'));
+    assert.ok(Array.isArray(relAmbigBr.warnings) && relAmbigBr.warnings.length > 0);
+
+    // 6e. Legacy action anchor compatibility: anchor without :{owner} resolves when unique,
+    // and stays unmatched when multiple probes share the same base anchor (no ambiguous cross-crediting).
+    const legacyUniqueMap = path.join(dir, 'legacy-unique-map.json');
+    fs.writeFileSync(
+      legacyUniqueMap,
+      JSON.stringify([{ anchor: 'M:5:1-5:20:action', file: 'src/s.go', lines: [10, 15], role: 'transition', symbol: 'DeadLegacy' }]),
+    );
+    const rLegacyUnique = cli(
+      ['bridge', '-analysis', cleanDeadAn, '-map', legacyUniqueMap, '-fail-on', 'none', '-json'],
+      dir,
+    );
+    assert.equal(rLegacyUnique.code, 0, rLegacyUnique.out);
+    const legUniqueBr = JSON.parse(rLegacyUnique.out);
+    assert.equal(legUniqueBr.items[0].verdict, 'dead_code_candidate', 'unique legacy action anchor without :{owner} must match');
+    assert.equal(legUniqueBr.items[0].anchor, 'M:5:1-5:20:action:Dead');
+
+    // Shared-line collision (CollOuter has both :action:Un and :action:Dis with identical base anchor):
+    // legacy base anchor without :{owner} must NOT match either probe ambiguously.
+    const collBaseAnchor = unProbe.anchor.replace(/:Un$/, '');
+    const legacyAmbigCollMap = path.join(dir, 'legacy-ambig-coll-map.json');
+    fs.writeFileSync(
+      legacyAmbigCollMap,
+      JSON.stringify([{ anchor: collBaseAnchor, file: 'src/c.ts', lines: [1, 5], role: 'transition', symbol: 'ambigBase' }]),
+    );
+    const rLegacyAmbigColl = cli(
+      ['bridge', '-analysis', collAnPath, '-map', legacyAmbigCollMap, '-trace-cov', collTcPath, '-json'],
+      dir,
+    );
+    assert.equal(rLegacyAmbigColl.code, 0, rLegacyAmbigColl.out);
+    const legAmbigCollBr = JSON.parse(rLegacyAmbigColl.out);
+    assert.equal(legAmbigCollBr.items[0].verdict, 'unmatched_mapping', 'ambiguous legacy base anchor shared by Un and Dis must stay unmatched');
 
     // 6c. Go coverprofile strict validation: reject missing mode:, invalid mode, missing .col, invalid col.
     const badGoProfiles: Array<[string, string]> = [
