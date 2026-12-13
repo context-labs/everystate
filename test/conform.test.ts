@@ -800,6 +800,17 @@ test('coverage-out detects distinct-action ambiguity reaching identical state (F
     const covDet = JSON.parse(fs.readFileSync(detCov, 'utf8'));
     assert.equal(covDet.ambiguous, false, JSON.stringify(covDet));
     assert.equal(covDet.ambiguousSteps, 0, JSON.stringify(covDet));
+
+    // Under -hidden 1, both direct Inc and hidden Same -> Inc reach the same state via Inc.
+    const hidTrace = path.join(dir, 'hid.jsonl');
+    const hidCov = path.join(dir, 'hid.cov.json');
+    fs.writeFileSync(hidTrace, '{"action":"Inc","state":{"x":1,"y":0,"f":{"1":0,"2":0}}}\n');
+    const rHid = cli(['conform', '-json', '-hidden', '1', '-config', cfgPath, '-trace', hidTrace, '-coverage-out', hidCov, flipsTla], dir);
+    assert.equal(rHid.code, 0, rHid.out);
+    const covHid = JSON.parse(fs.readFileSync(hidCov, 'utf8'));
+    assert.equal(covHid.ambiguous, true, JSON.stringify(covHid));
+    assert.ok(covHid.ambiguousSteps >= 1, JSON.stringify(covHid));
+    assert.ok(typeof covHid.caveat === 'string' && covHid.caveat.includes('ambiguous'), JSON.stringify(covHid));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

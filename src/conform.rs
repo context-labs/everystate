@@ -995,13 +995,18 @@ impl<'a, 'b> Engine<'a, 'b> {
         let mut matched_origin: Vec<(u32, i32)> = vec![];
         let mut matched_multi: Vec<bool> = vec![];
         let mut visited: HashMap<u64, (bool, u32, (u32, i32))> = HashMap::new();
-        let mut ambig_nodes: HashSet<u32> = HashSet::new();
+        // Depth (0..=hidden) of nodes belonging to this `advance` call (frontier at 0, hidden nodes
+        // at 1..=hidden), and the smallest depth at which a second distinct clean path reaches a
+        // node. Used to detect hidden-step path ambiguity (e.g. `Inc` vs `Same -> Inc`) within `-hidden`.
+        let mut node_depth: HashMap<u32, u32> = HashMap::with_capacity(frontier.len());
+        let mut min_extra_depth: HashMap<u32, u32> = HashMap::new();
         let mut created = 0usize;
         for &f in frontier {
             let s = self.nodes[f as usize].state.clone();
             let h = state_hash(&s, n)?;
             let from = self.bad_of(f);
             visited.insert(h, (from == NONE, f, (NONE, ACT_INIT)));
+            node_depth.insert(f, 0);
             match zero {
                 Zero::No => {}
                 Zero::Tag => {
@@ -1074,7 +1079,6 @@ impl<'a, 'b> Engine<'a, 'b> {
             for &f in &level {
                 let s = self.nodes[f as usize].state.clone();
                 let from = self.bad_of(f);
-                let parent_ambig = ambig_nodes.contains(&f);
                 succs.clear();
                 acts.clear();
                 self.step_successors(&s, &mut succs, &mut acts)?;
@@ -1086,11 +1090,11 @@ impl<'a, 'b> Engine<'a, 'b> {
                     let was_visited = was_visited_info.map(|(vc, _, _)| vc);
                     let action_ok = mask.as_ref().map_or(true, |m| m[ai as usize]);
                     let check_ambig_match = match was_matched {
-                        Some((at, _)) => !matched_multi[at] && (parent_ambig || matched_origin[at] != (f, ai as i32)),
+                        Some((at, _)) => !matched_multi[at] && matched_origin[at] != (f, ai as i32),
                         None => false,
                     };
                     let check_ambig_hidden = match was_visited_info {
-                        Some((_, vid, orig)) => !ambig_nodes.contains(&vid) && (parent_ambig || orig != (f, ai as i32)),
+                        Some((_, vid, orig)) => !min_extra_depth.contains_key(&vid) && orig != (f, ai as i32),
                         None => false,
                     };
                     let mut want_match = action_ok && (!matches!(was_matched, Some((_, true))) || self.track_dag || check_ambig_match) && self.obs_match(oi, t);
@@ -1117,7 +1121,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                     if want_match {
                         if extra_match_edge {
                             if let Some((at, _)) = was_matched {
-                                if parent_ambig || matched_origin[at] != (f, ai as i32) {
+                                if matched_origin[at] != (f, ai as i32) {
                                     matched_multi[at] = true;
                                 }
                                 if self.track_dag {
@@ -1131,13 +1135,13 @@ impl<'a, 'b> Engine<'a, 'b> {
                                 Some((at, _)) => {
                                     next[at] = id;
                                     matched_origin[at] = (f, ai as i32);
-                                    matched_multi[at] = parent_ambig;
+                                    matched_multi[at] = false;
                                     at
                                 }
                                 None => {
                                     next.push(id);
                                     matched_origin.push((f, ai as i32));
-                                    matched_multi.push(parent_ambig);
+                                    matched_multi.push(false);
                                     next.len() - 1
                                 }
                             };
@@ -1148,30 +1152,26 @@ impl<'a, 'b> Engine<'a, 'b> {
                     if want_hidden {
                         if self.track_dag {
                             if let Some(&(vid, orig)) = layer_hidden.get(&(h, clean)) {
-                                if parent_ambig || orig != (f, ai as i32) {
-                                    ambig_nodes.insert(vid);
+                                if orig != (f, ai as i32) {
+                                    min_extra_depth.entry(vid).or_insert(depth + 1);
                                 }
                                 self.add_dag_parent(vid, f, ai as i32);
                             } else {
                                 let bad = self.bad_at(from, prop, Kind::Action);
                                 let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
-                                if parent_ambig {
-                                    ambig_nodes.insert(id);
-                                }
+                                node_depth.insert(id, depth + 1);
                                 layer_hidden.insert((h, clean), (id, (f, ai as i32)));
                                 new_level.push(id);
                                 created += 1;
                             }
                         } else if extra_hidden_ambig {
                             if let Some((_, vid, _)) = was_visited_info {
-                                ambig_nodes.insert(vid);
+                                min_extra_depth.entry(vid).or_insert(depth + 1);
                             }
                         } else {
                             let bad = self.bad_at(from, prop, Kind::Action);
                             let id = self.push_node(Node { state: t.clone(), parent: f, action: ai as i32, obs: NONE, bad });
-                            if parent_ambig {
-                                ambig_nodes.insert(id);
-                            }
+                            node_depth.insert(id, depth + 1);
                             visited.insert(h, (clean, id, (f, ai as i32)));
                             new_level.push(id);
                             created += 1;
@@ -1187,7 +1187,30 @@ impl<'a, 'b> Engine<'a, 'b> {
             }
             level = new_level;
         }
-        let action_ambiguous = matched_multi.iter().any(|&b| b);
+        let mut action_ambiguous = matched_multi.iter().any(|&b| b);
+        if !action_ambiguous && !min_extra_depth.is_empty() {
+            'next_node: for &id in &next {
+                let nd = &self.nodes[id as usize];
+                if nd.action < 0 {
+                    continue;
+                }
+                let mut cur = nd.parent;
+                let Some(&d_parent) = node_depth.get(&cur) else { continue };
+                while let Some(&d_u) = node_depth.get(&cur) {
+                    if let Some(&d_alt) = min_extra_depth.get(&cur) {
+                        if d_alt + (d_parent - d_u) <= hidden {
+                            action_ambiguous = true;
+                            break 'next_node;
+                        }
+                    }
+                    let p = self.nodes[cur as usize].parent;
+                    if p == NONE || p == cur {
+                        break;
+                    }
+                    cur = p;
+                }
+            }
+        }
         Ok(Advance { next, over_limit: false, action_ambiguous })
     }
 
