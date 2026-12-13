@@ -21,11 +21,13 @@ use crate::modules::{SourceResolver, Sym, def_level, leak};
 use crate::value::{fmt, val_eq};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-/// Exit status when `-pred` matches no reachable (non-avoided) state.
+/// Exit status when `-pred` is proven unreachable on the complete state graph.
 pub const EXIT_UNREACHABLE: i32 = 20;
+/// Exit status when `-pred` was not found before `-max-states` / `-max-depth` truncated search.
+pub const EXIT_TRUNCATED: i32 = 21;
 
 const PRED_DEF_NAME: &str = "___WitnessPred";
 const AVOID_DEF_NAME: &str = "___WitnessAvoid";
@@ -50,8 +52,9 @@ pub const USAGE: &str = concat!(
     "  -noinvariants         keep searching even if the spec violates an INVARIANT\n",
     "  -json                 print a single JSON result object\n",
     "  -h, -help, --help     show this help\n\n",
-    "Exit status: 0 found, 1 usage error, 20 unreachable, 10 assumption, 12 invariant,\n",
-    "14 Assert, 75 evaluation error, 150 parse error, 151 config error.\n"
+    "Exit status: 0 found, 1 usage error, 20 unreachable (complete graph), 21 truncated\n",
+    "(not found within bounds), 10 assumption, 12 invariant, 14 Assert, 75 evaluation error,\n",
+    "150 parse error, 151 config error.\n"
 );
 
 #[derive(Clone)]
@@ -453,20 +456,127 @@ fn trace_edge_path(sp: &ShortestPaths, target_sid: u32) -> (u32, Vec<usize>) {
     (cur, eids)
 }
 
+fn parse_fault_list(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+
+    let mut push_item = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                angle += 1;
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                angle = angle.saturating_sub(1);
+                i += 2;
+            }
+            b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                push_item(&raw[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    push_item(&raw[start..]);
+    out
+}
+
+fn strip_outer_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Materializes a concrete `conform`-compatible trace from `(init_sid, path_eids)`.
 ///
-/// Under `VIEW` or `SYMMETRY`, uses recorded concrete successor states (`Checker::real_step`) when
-/// departing from the stored representative state, and resolves concrete successors dynamically if
-/// an earlier non-tree edge landed on an equivalent-but-distinct concrete state.
+/// Strictly fallible: under `VIEW` or `SYMMETRY`, resolves concrete successors for the exact
+/// scheduled action and returns `None` rather than substituting an unrelated successor or
+/// representative transition when concrete replay fails.
 fn materialize_trace(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     edges: &[(u32, u32, u32)],
     edge_step_idx: &[usize],
     is_fault: &[bool],
     init_sid: u32,
     path_eids: &[usize],
-) -> (Vec<WitnessStep>, Vec<usize>) {
+) -> Option<(Vec<WitnessStep>, Vec<usize>)> {
     let use_real = model.view.is_some() || model.symmetry.is_some();
     let nvars = model.vars.len();
     let mut steps: Vec<WitnessStep> = Vec::with_capacity(path_eids.len() + 1);
@@ -477,59 +587,163 @@ fn materialize_trace(
 
     for &eid in path_eids {
         let (u, ai, v) = edges[eid];
-        let mut chosen_ai = ai as usize;
+        let ai_u = ai as usize;
+        let cur_level = steps.len() as u32;
         let next_state = if !use_real {
             ck.state_at(v as usize)
         } else if same_state(&cur_state, &ck.state_at(u as usize), nvars) {
-            ck.real_step(edge_step_idx[eid]).unwrap_or_else(|| ck.state_at(v as usize))
+            if let Some(real) = ck.real_step(edge_step_idx[eid]) {
+                real
+            } else {
+                resolve_concrete_step(model, ck, &cur_state, ai_u, v, cur_level)?
+            }
         } else {
-            resolve_concrete_step(model, ck, &cur_state, ai as usize, v, edge_step_idx[eid], &mut chosen_ai)
+            resolve_concrete_step(model, ck, &cur_state, ai_u, v, cur_level)?
         };
         let step_idx = steps.len();
-        if is_fault.get(chosen_ai).copied().unwrap_or(false) {
+        if is_fault.get(ai_u).copied().unwrap_or(false) {
             fault_steps.push(step_idx);
         }
-        steps.push(WitnessStep { action_idx: Some(chosen_ai), state: next_state.clone() });
+        steps.push(WitnessStep { action_idx: Some(ai_u), state: next_state.clone() });
         cur_state = next_state;
     }
-    (steps, fault_steps)
+    Some((steps, fault_steps))
 }
 
 fn resolve_concrete_step(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     cur_state: &StateRef,
     expected_ai: usize,
     target_v: u32,
-    fallback_step_j: usize,
-    chosen_ai: &mut usize,
-) -> StateRef {
+    from_level: u32,
+) -> Option<StateRef> {
+    let act_slice = model.actions.get(expected_ai..expected_ai + 1)?;
     let mut succs = vec![];
     let mut acts = vec![];
-    if ck.successors_for_actions(cur_state, &model.actions, &mut succs, &mut acts).is_ok() {
-        let expected_part = model.actions.get(expected_ai).map(|a| a.part_name()).unwrap_or("");
-        let mut same_part: Option<(usize, StateRef)> = None;
-        let mut any_match: Option<(usize, StateRef)> = None;
-        for (st, ai) in succs.into_iter().zip(acts) {
-            if matches!(ck.state_id_of(&st), Ok(Some(sid)) if sid == target_v) {
-                let a_idx = ai as usize;
-                if a_idx == expected_ai {
-                    *chosen_ai = a_idx;
-                    return st;
-                }
-                if same_part.is_none() && model.actions.get(a_idx).is_some_and(|a| a.part_name() == expected_part) {
-                    same_part = Some((a_idx, st));
-                } else if any_match.is_none() {
-                    any_match = Some((a_idx, st));
+    ck.set_level(from_level);
+    ck.successors_for_actions(cur_state, act_slice, &mut succs, &mut acts).ok()?;
+    for st in succs {
+        let mut ok = true;
+        ck.set_level(from_level + 1);
+        for c in &model.constraints {
+            if !matches!(ck.eval_pred(c, &st, None), Ok(true)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ck.set_level(from_level);
+            for c in &model.action_constraints {
+                if !matches!(ck.eval_pred(c, cur_state, Some(&st)), Ok(true)) {
+                    ok = false;
+                    break;
                 }
             }
         }
-        if let Some((a_idx, st)) = same_part.or(any_match) {
-            *chosen_ai = a_idx;
-            return st;
+        if ok && matches!(ck.state_id_of(&st), Ok(Some(sid)) if sid == target_v) {
+            return Some(st);
         }
     }
-    ck.real_step(fallback_step_j).unwrap_or_else(|| ck.state_at(target_v as usize))
+    None
+}
+
+fn is_legal_concrete_step(
+    model: &Model,
+    ck: &mut Checker<'_>,
+    from: &StateRef,
+    action_idx: usize,
+    to: &StateRef,
+    from_level: u32,
+) -> bool {
+    let nvars = model.vars.len();
+    let Some(act_slice) = model.actions.get(action_idx..action_idx + 1) else {
+        return false;
+    };
+    let mut succs = vec![];
+    let mut acts = vec![];
+    ck.set_level(from_level);
+    if ck.successors_for_actions(from, act_slice, &mut succs, &mut acts).is_err() {
+        return false;
+    }
+    for t in &succs {
+        if !same_state(t, to, nvars) {
+            continue;
+        }
+        let mut ok = true;
+        ck.set_level(from_level + 1);
+        for c in &model.constraints {
+            if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ck.set_level(from_level);
+            for c in &model.action_constraints {
+                if !matches!(ck.eval_pred(c, from, Some(t)), Ok(true)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_concrete_trace(
+    model: &Model,
+    ck: &mut Checker<'_>,
+    steps: &[WitnessStep],
+    pred_expr: Option<&Pred>,
+    avoid_expr: Option<&Pred>,
+    is_fault: &[bool],
+    expected_faults: u32,
+    fault_steps: &[usize],
+) -> bool {
+    if steps.is_empty() || steps[0].action_idx.is_some() {
+        return false;
+    }
+    ck.set_level(1);
+    for c in &model.constraints {
+        if !matches!(ck.eval_pred(c, &steps[0].state, None), Ok(true)) {
+            return false;
+        }
+    }
+    if let Some(ap) = avoid_expr {
+        for (idx, st) in steps.iter().enumerate() {
+            ck.set_level((idx + 1) as u32);
+            if !matches!(ck.eval_pred(ap, &st.state, None), Ok(false)) {
+                return false;
+            }
+        }
+    }
+    let mut actual_fault_steps: Vec<usize> = vec![];
+    for i in 1..steps.len() {
+        let Some(ai) = steps[i].action_idx else {
+            return false;
+        };
+        if !is_legal_concrete_step(model, ck, &steps[i - 1].state, ai, &steps[i].state, i as u32) {
+            return false;
+        }
+        if is_fault.get(ai).copied().unwrap_or(false) {
+            actual_fault_steps.push(i);
+        }
+    }
+    if actual_fault_steps != fault_steps || actual_fault_steps.len() as u32 != expected_faults {
+        return false;
+    }
+    if let Some(pp) = pred_expr {
+        ck.set_level(steps.len() as u32);
+        let last = &steps[steps.len() - 1].state;
+        if !matches!(ck.eval_pred(pp, last, None), Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -544,10 +758,34 @@ fn ju(n: usize) -> Json {
     Json::Int(n as i64)
 }
 
+/// Map each internal action index to a deduplicated observable `(part_name, params)` action ID.
+/// Duplicate disjuncts in `Next` with identical observable action name and parameters share one ID.
+fn observable_action_ids(model: &Model) -> (Vec<u32>, Vec<String>) {
+    let mut by_key: HashMap<(String, String), u32> = HashMap::new();
+    let mut labels: Vec<String> = vec![];
+    let mut map = Vec::with_capacity(model.actions.len());
+    for a in &model.actions {
+        let params_key = Json::Arr(a.part_vals().iter().map(|(_, v)| to_json(v)).collect()).text();
+        let key = (a.part_name().to_string(), params_key);
+        let id = match by_key.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = labels.len() as u32;
+                by_key.insert(key, id);
+                labels.push(format!("{}{}", a.part_name(), a.part_params()));
+                id
+            }
+        };
+        map.push(id);
+    }
+    (map, labels)
+}
+
 fn account_coverage(
     init_sid: u32,
     path_eids: &[usize],
     edges: &[(u32, u32, u32)],
+    obs_act: &[u32],
     cov_actions: &mut BTreeSet<u32>,
     cov_edges: &mut BTreeSet<usize>,
     cov_states: &mut BTreeSet<u32>,
@@ -560,7 +798,8 @@ fn account_coverage(
     }
     for &eid in path_eids {
         let (_, ai, v) = edges[eid];
-        if cov_actions.insert(ai) {
+        let oai = obs_act.get(ai as usize).copied().unwrap_or(ai);
+        if cov_actions.insert(oai) {
             new_a += 1;
         }
         if cov_edges.insert(eid) {
@@ -622,17 +861,18 @@ pub fn run_witness(
 
     let states = ck.states.len();
     let expanded = ck.head;
-    let complete = !ck.truncated();
+    let mut complete = !ck.truncated();
     let state_equivalence = match (model.view.is_some(), model.symmetry.is_some()) {
         (true, true) => "view+symmetry",
         (true, false) => "view",
         (false, true) => "symmetry",
         (false, false) => "exact",
     };
-    let actions_total = model.actions.len();
+    let (obs_act, obs_action_names) = observable_action_ids(model);
+    let actions_total = obs_action_names.len();
     let action_names: Vec<String> = model.actions.iter().map(|a| format!("{}{}", a.part_name(), a.part_params())).collect();
 
-    // Index deduplicated directed labeled edges `(u, ai, v)`.
+    // Index deduplicated directed labeled edges `(u, oai, v)` while retaining concrete internal `ai`.
     let mut edges: Vec<(u32, u32, u32)> = vec![];
     let mut edge_step_idx: Vec<usize> = vec![];
     let mut edge_map: HashMap<(u32, u32, u32), usize> = HashMap::new();
@@ -645,34 +885,44 @@ pub fn run_witness(
         let acts = ck.steps.act(u);
         for (k, (&v, &ai)) in tos.iter().zip(acts.iter()).enumerate() {
             let step_j = range.start + k;
-            if (ai as usize) < actions_total {
-                graph_reachable_actions[ai as usize] = true;
+            let oai = obs_act.get(ai as usize).copied().unwrap_or(ai);
+            if (oai as usize) < actions_total {
+                graph_reachable_actions[oai as usize] = true;
             }
-            let key = (u as u32, ai, v);
-            if let std::collections::hash_map::Entry::Vacant(ent) = edge_map.entry(key) {
+            let dedup_key = (u as u32, oai, v);
+            if let std::collections::hash_map::Entry::Vacant(ent) = edge_map.entry(dedup_key) {
                 let eid = edges.len();
                 ent.insert(eid);
-                edges.push(key);
+                edges.push((u as u32, ai, v));
                 edge_step_idx.push(step_j);
                 out_edges[u].push(eid);
             }
         }
     }
 
-    // Classify fault actions by `part_name()` or full `part_name(params)`.
+    // Classify fault actions by `part_name()`, full `part_name(params)`, or `a.name`
+    // (with whitespace-normalized fallback outside strings so `Send(1, 2)` matches `Send(1,2)`).
     let fault_set: HashSet<&str> = opts.faults.iter().map(|s| s.as_str()).collect();
+    let fault_norm: HashSet<String> = opts.faults.iter().map(|s| strip_outer_ws(s)).collect();
     let is_fault: Vec<bool> = model
         .actions
         .iter()
         .enumerate()
-        .map(|(ai, a)| fault_set.contains(a.part_name()) || fault_set.contains(action_names[ai].as_str()))
+        .map(|(ai, a)| {
+            fault_set.contains(a.part_name())
+                || fault_set.contains(action_names[ai].as_str())
+                || fault_set.contains(a.name.as_str())
+                || fault_norm.contains(&strip_outer_ws(&action_names[ai]))
+        })
         .collect();
 
-    // Evaluate `-avoid` and `-pred` across all states in the graph.
+    // Evaluate `-avoid` and `-pred` across all states in the graph, setting TLCGet("level")
+    // to each state's BFS discovery level to match checker.rs.
     let mut avoided = vec![false; states];
     let mut avoided_count = 0usize;
     if let Some(ap) = avoid_expr {
         for sid in 0..states {
+            ck.set_level(ck.level_of(sid));
             let st = ck.state_at(sid);
             if ck.eval_pred(ap, &st, None)? {
                 avoided[sid] = true;
@@ -684,6 +934,7 @@ pub fn run_witness(
     let mut matches_pred = vec![false; states];
     if let Some(pp) = pred_expr {
         for sid in 0..states {
+            ck.set_level(ck.level_of(sid));
             let st = ck.state_at(sid);
             if ck.eval_pred(pp, &st, None)? {
                 matches_pred[sid] = true;
@@ -700,57 +951,210 @@ pub fn run_witness(
     let mut cov_states: BTreeSet<u32> = BTreeSet::new();
     let mut witnesses: Vec<WitnessItem> = vec![];
 
+    let uses_level = pred_expr.is_some_and(|p| crate::compile::reads_level(p.e, &p.ctx))
+        || avoid_expr.is_some_and(|p| crate::compile::reads_level(p.e, &p.ctx));
+
     // Mode 1: Targeted reachability (`-pred`).
     let mut matching_reachable = 0usize;
     let mut pred_found = true;
+    let mut level_reachable_edges: Option<BTreeSet<usize>> = None;
     if let Some(pred_str) = &opts.pred {
-        let mut targets: Vec<(u32, u32, u32)> = vec![]; // (faults, hops, sid)
-        for sid in 0..states {
-            if !avoided[sid] && matches_pred[sid] && sp.dist[sid].0 != INF {
-                targets.push((sp.dist[sid].0, sp.dist[sid].1, sid as u32));
+        let limit = opts.k.unwrap_or(1);
+        let mut emitted_pred = 0usize;
+        if uses_level {
+            // Level-indexed search over `(state_id, level)` so `-pred`/`-avoid` reading
+            // `TLCGet("level")` are evaluated at each path's actual 1-based level rather than
+            // only a state's BFS discovery level.
+            struct LevelNode {
+                sid: u32,
+                parent: Option<(usize, usize)>,
             }
-        }
-        matching_reachable = targets.len();
-        targets.sort_unstable();
+            let max_level = opts.max_depth.unwrap_or_else(|| (states as u32).saturating_add(2).clamp(32, 256));
+            let max_level_nodes = opts.max_states.filter(|&n| n > 0).unwrap_or(200_000);
+            let mut level_nodes: Vec<LevelNode> = vec![];
+            let mut best_faults: HashMap<(u32, u32), u32> = HashMap::new();
+            let mut settled: HashSet<(u32, u32)> = HashSet::new();
+            let mut avoid_cache: HashMap<(u32, u32), bool> = HashMap::new();
+            let mut explored_edges: BTreeSet<usize> = BTreeSet::new();
+            let mut heap: BinaryHeap<Reverse<(u32, u32, u32, u32, usize)>> = BinaryHeap::new();
+            let mut level_truncated = false;
 
-        if targets.is_empty() {
-            pred_found = false;
+            let mut is_avoided_at = |ck: &mut Checker, sid: u32, lvl: u32| -> Result<bool, Box<Fail>> {
+                let Some(ap) = avoid_expr else {
+                    return Ok(false);
+                };
+                if let Some(&cached) = avoid_cache.get(&(sid, lvl)) {
+                    return Ok(cached);
+                }
+                ck.set_level(lvl);
+                let st = ck.state_at(sid as usize);
+                let res = ck.eval_pred(ap, &st, None)?;
+                avoid_cache.insert((sid, lvl), res);
+                Ok(res)
+            };
+
+            let init_sids: Vec<u32> = ck.inits.iter().map(|&s| s as u32).collect();
+            for s0 in init_sids {
+                if is_avoided_at(&mut ck, s0, 1)? {
+                    continue;
+                }
+                if best_faults.contains_key(&(s0, 1)) {
+                    continue;
+                }
+                if level_nodes.len() >= max_level_nodes {
+                    level_truncated = true;
+                    break;
+                }
+                let nid = level_nodes.len();
+                level_nodes.push(LevelNode { sid: s0, parent: None });
+                best_faults.insert((s0, 1), 0);
+                heap.push(Reverse((0, 0, s0, 1, nid)));
+            }
+
+            while let Some(Reverse((faults, hops, sid, lvl, nid))) = heap.pop() {
+                if !settled.insert((sid, lvl)) {
+                    continue;
+                }
+                let pred_ok = if let Some(pp) = pred_expr {
+                    ck.set_level(lvl);
+                    let st = ck.state_at(sid as usize);
+                    ck.eval_pred(pp, &st, None)?
+                } else {
+                    false
+                };
+                if pred_ok {
+                    matching_reachable += 1;
+                    let mut path_eids: Vec<usize> = vec![];
+                    let mut cur = nid;
+                    while let Some((p_nid, eid)) = level_nodes[cur].parent {
+                        path_eids.push(eid);
+                        cur = p_nid;
+                    }
+                    path_eids.reverse();
+                    let init_sid = level_nodes[cur].sid;
+                    if let Some((steps, fault_steps)) =
+                        materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+                    {
+                        if validate_concrete_trace(model, &mut ck, &steps, pred_expr, avoid_expr, &is_fault, faults, &fault_steps) {
+                            let (new_a, new_e, new_s) =
+                                account_coverage(init_sid, &path_eids, &edges, &obs_act, &mut cov_actions, &mut cov_edges, &mut cov_states);
+                            let id = format!("witness_{:03}", witnesses.len() + 1);
+                            witnesses.push(WitnessItem {
+                                id,
+                                kind: "pred",
+                                target: pred_str.clone(),
+                                target_sid: sid,
+                                faults,
+                                hops,
+                                fault_steps,
+                                file: None,
+                                covers_new_actions: new_a,
+                                covers_new_edges: new_e,
+                                covers_new_states: new_s,
+                                steps,
+                            });
+                            emitted_pred += 1;
+                            if emitted_pred >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let outs = &out_edges[sid as usize];
+                if outs.is_empty() {
+                    continue;
+                }
+                if lvl >= max_level {
+                    level_truncated = true;
+                    continue;
+                }
+                let next_lvl = lvl + 1;
+                for &eid in outs {
+                    let (_, ai, v) = edges[eid];
+                    if is_avoided_at(&mut ck, v, next_lvl)? {
+                        continue;
+                    }
+                    explored_edges.insert(eid);
+                    let next_faults = faults + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
+                    if best_faults.get(&(v, next_lvl)).copied().unwrap_or(INF) <= next_faults {
+                        continue;
+                    }
+                    if level_nodes.len() >= max_level_nodes {
+                        level_truncated = true;
+                        break;
+                    }
+                    let child_nid = level_nodes.len();
+                    level_nodes.push(LevelNode { sid: v, parent: Some((nid, eid)) });
+                    best_faults.insert((v, next_lvl), next_faults);
+                    heap.push(Reverse((next_faults, hops + 1, v, next_lvl, child_nid)));
+                }
+            }
+            if level_truncated {
+                complete = false;
+            }
+            if emitted_pred == 0 {
+                pred_found = false;
+            }
+            level_reachable_edges = Some(explored_edges);
         } else {
-            let limit = opts.k.unwrap_or(1);
-            for (faults, hops, sid) in targets.into_iter().take(limit) {
-                let (init_sid, path_eids) = trace_edge_path(&sp, sid);
-                let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids);
-                let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
-                let id = format!("witness_{:03}", witnesses.len() + 1);
-                witnesses.push(WitnessItem {
-                    id,
-                    kind: "pred",
-                    target: pred_str.clone(),
-                    target_sid: sid,
-                    faults,
-                    hops,
-                    fault_steps,
-                    file: None,
-                    covers_new_actions: new_a,
-                    covers_new_edges: new_e,
-                    covers_new_states: new_s,
-                    steps,
-                });
+            let mut targets: Vec<(u32, u32, u32)> = vec![]; // (faults, hops, sid)
+            for sid in 0..states {
+                if !avoided[sid] && matches_pred[sid] && sp.dist[sid].0 != INF {
+                    targets.push((sp.dist[sid].0, sp.dist[sid].1, sid as u32));
+                }
+            }
+            matching_reachable = targets.len();
+            targets.sort_unstable();
+
+            if targets.is_empty() {
+                pred_found = false;
+            } else {
+                for (faults, hops, sid) in targets {
+                    if emitted_pred >= limit {
+                        break;
+                    }
+                    let (init_sid, path_eids) = trace_edge_path(&sp, sid);
+                    let Some((steps, fault_steps)) =
+                        materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+                    else {
+                        continue;
+                    };
+                    if !validate_concrete_trace(model, &mut ck, &steps, pred_expr, avoid_expr, &is_fault, faults, &fault_steps) {
+                        continue;
+                    }
+                    let (new_a, new_e, new_s) =
+                        account_coverage(init_sid, &path_eids, &edges, &obs_act, &mut cov_actions, &mut cov_edges, &mut cov_states);
+                    let id = format!("witness_{:03}", witnesses.len() + 1);
+                    witnesses.push(WitnessItem {
+                        id,
+                        kind: "pred",
+                        target: pred_str.clone(),
+                        target_sid: sid,
+                        faults,
+                        hops,
+                        fault_steps,
+                        file: None,
+                        covers_new_actions: new_a,
+                        covers_new_edges: new_e,
+                        covers_new_states: new_s,
+                        steps,
+                    });
+                    emitted_pred += 1;
+                }
+                if emitted_pred == 0 {
+                    pred_found = false;
+                }
             }
         }
     }
 
-    // Reachable universe (respecting `-avoid`).
+    // Reachable universe (respecting `-avoid`) for `-cover-edges` / `-cover-actions` over `sp`.
     let reachable_edge_ids: Vec<usize> = (0..edges.len())
         .filter(|&eid| {
             let (u, _, v) = edges[eid];
             sp.dist[u as usize].0 != INF && !avoided[v as usize]
         })
         .collect();
-    let mut reachable_action_ids: BTreeSet<u32> = BTreeSet::new();
-    for &eid in &reachable_edge_ids {
-        reachable_action_ids.insert(edges[eid].1);
-    }
 
     // Mode 2: Minimal covering suite over reachable edges (`-cover-edges`).
     if opts.cover_edges && pred_found {
@@ -815,8 +1219,16 @@ pub fn run_witness(
             path_eids.push(eid);
             let faults = sp.dist[u as usize].0 + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
             let hops = path_eids.len() as u32;
-            let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids);
-            let (new_a, new_e, new_s) = account_coverage(init_sid, &path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
+            let Some((steps, fault_steps)) =
+                materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, init_sid, &path_eids)
+            else {
+                continue;
+            };
+            if !validate_concrete_trace(model, &mut ck, &steps, None, avoid_expr, &is_fault, faults, &fault_steps) {
+                continue;
+            }
+            let (new_a, new_e, new_s) =
+                account_coverage(init_sid, &path_eids, &edges, &obs_act, &mut cov_actions, &mut cov_edges, &mut cov_states);
             let id = format!("witness_{:03}", witnesses.len() + 1);
             let act_label = action_names.get(ai as usize).cloned().unwrap_or_else(|| format!("action#{}", ai));
             witnesses.push(WitnessItem {
@@ -836,25 +1248,26 @@ pub fn run_witness(
         }
     }
 
-    // Mode 3: Minimal covering suite over reachable actions (`-cover-actions`).
+    // Mode 3: Minimal covering suite over reachable observable actions (`-cover-actions`).
     if opts.cover_actions && pred_found {
-        // Pick the minimum-(faults, hops) edge for each reachable action.
+        // Pick the minimum-(faults, hops) edge for each reachable observable action.
         let mut best_for_action: HashMap<u32, (u32, u32, usize)> = HashMap::new();
         for &eid in &reachable_edge_ids {
             let (u, ai, _) = edges[eid];
+            let oai = obs_act.get(ai as usize).copied().unwrap_or(ai);
             let f = sp.dist[u as usize].0 + u32::from(is_fault.get(ai as usize).copied().unwrap_or(false));
             let h = sp.dist[u as usize].1 + 1;
             let cand = (f, h, eid);
-            match best_for_action.get(&ai) {
+            match best_for_action.get(&oai) {
                 Some(&cur) if cur <= cand => {}
                 _ => {
-                    best_for_action.insert(ai, cand);
+                    best_for_action.insert(oai, cand);
                 }
             }
         }
 
         struct ActionCand {
-            ai: u32,
+            oai: u32,
             eid: usize,
             faults: u32,
             hops: u32,
@@ -864,21 +1277,27 @@ pub fn run_witness(
         }
 
         let mut cands: Vec<ActionCand> = vec![];
-        for (&ai, &(faults, hops, eid)) in &best_for_action {
-            if cov_actions.contains(&ai) {
+        for (&oai, &(faults, hops, eid)) in &best_for_action {
+            if cov_actions.contains(&oai) {
                 continue;
             }
             let u = edges[eid].0;
             let (init_sid, mut path_eids) = trace_edge_path(&sp, u);
             path_eids.push(eid);
-            let mut acts: Vec<u32> = path_eids.iter().map(|&e| edges[e].1).collect();
+            let mut acts: Vec<u32> = path_eids
+                .iter()
+                .map(|&e| {
+                    let ai = edges[e].1;
+                    obs_act.get(ai as usize).copied().unwrap_or(ai)
+                })
+                .collect();
             acts.sort_unstable();
             acts.dedup();
-            cands.push(ActionCand { ai, eid, faults, hops, init_sid, path_eids, acts });
+            cands.push(ActionCand { oai, eid, faults, hops, init_sid, path_eids, acts });
         }
         cands.sort_unstable_by_key(|c| (c.faults, c.hops, c.eid));
 
-        // Greedy set cover: pick the trace covering the most uncovered actions first.
+        // Greedy set cover: pick the trace covering the most uncovered observable actions first.
         let mut used = vec![false; cands.len()];
         let cap = if opts.pred.is_none() && !opts.cover_edges { opts.k } else { None };
         let mut emitted = 0usize;
@@ -906,10 +1325,18 @@ pub fn run_witness(
             used[ci] = true;
             let c = &cands[ci];
             let v = edges[c.eid].2;
-            let (steps, fault_steps) = materialize_trace(model, &ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids);
-            let (new_a, new_e, new_s) = account_coverage(c.init_sid, &c.path_eids, &edges, &mut cov_actions, &mut cov_edges, &mut cov_states);
+            let Some((steps, fault_steps)) =
+                materialize_trace(model, &mut ck, &edges, &edge_step_idx, &is_fault, c.init_sid, &c.path_eids)
+            else {
+                continue;
+            };
+            if !validate_concrete_trace(model, &mut ck, &steps, None, avoid_expr, &is_fault, c.faults, &fault_steps) {
+                continue;
+            }
+            let (new_a, new_e, new_s) =
+                account_coverage(c.init_sid, &c.path_eids, &edges, &obs_act, &mut cov_actions, &mut cov_edges, &mut cov_states);
             let id = format!("witness_{:03}", witnesses.len() + 1);
-            let target = action_names.get(c.ai as usize).cloned().unwrap_or_else(|| format!("action#{}", c.ai));
+            let target = obs_action_names.get(c.oai as usize).cloned().unwrap_or_else(|| format!("action#{}", c.oai));
             witnesses.push(WitnessItem {
                 id,
                 kind: "cover-action",
@@ -941,8 +1368,17 @@ pub fn run_witness(
         }
     }
 
-    let status = if pred_found { "found" } else { "unreachable" };
-    let exit_code = if pred_found { 0 } else { EXIT_UNREACHABLE };
+    let (status, exit_code) = if !pred_found {
+        if complete {
+            ("unreachable", EXIT_UNREACHABLE)
+        } else {
+            ("truncated", EXIT_TRUNCATED)
+        }
+    } else if (opts.cover_actions || opts.cover_edges) && !complete {
+        ("truncated", EXIT_TRUNCATED)
+    } else {
+        ("found", 0)
+    };
     let mode = match (opts.pred.is_some(), opts.cover_actions, opts.cover_edges) {
         (true, false, false) => "pred",
         (false, true, false) => "cover-actions",
@@ -952,6 +1388,26 @@ pub fn run_witness(
         (true, _, true) => "pred+cover-edges",
         (false, false, false) => "none",
     };
+
+    // Compute final reachable coverage denominator from the actual explored universe,
+    // unioning emitted witness edges/actions so covered <= total always holds (including
+    // level-dependent `-pred`/`-avoid` searches).
+    let mut report_reachable_edges: BTreeSet<usize> = if let Some(lvl_edges) = level_reachable_edges {
+        let mut s = lvl_edges;
+        if opts.cover_edges || opts.cover_actions {
+            s.extend(reachable_edge_ids.iter().copied());
+        }
+        s
+    } else {
+        reachable_edge_ids.iter().copied().collect()
+    };
+    report_reachable_edges.extend(cov_edges.iter().copied());
+    let mut report_reachable_actions: BTreeSet<u32> = BTreeSet::new();
+    for &eid in &report_reachable_edges {
+        let ai = edges[eid].1;
+        report_reachable_actions.insert(obs_act.get(ai as usize).copied().unwrap_or(ai));
+    }
+    report_reachable_actions.extend(cov_actions.iter().copied());
 
     let graph_actions_reachable = graph_reachable_actions.iter().filter(|&&b| b).count();
     let json = build_json_report(
@@ -971,9 +1427,9 @@ pub fn run_witness(
         matching_reachable,
         avoided_count,
         cov_actions.len(),
-        reachable_action_ids.len(),
+        report_reachable_actions.len(),
         cov_edges.len(),
-        reachable_edge_ids.len(),
+        report_reachable_edges.len(),
         &witnesses,
     );
     let text = build_text_report(
@@ -988,9 +1444,9 @@ pub fn run_witness(
         matching_reachable,
         avoided_count,
         cov_actions.len(),
-        reachable_action_ids.len(),
+        report_reachable_actions.len(),
         cov_edges.len(),
-        reachable_edge_ids.len(),
+        report_reachable_edges.len(),
         &witnesses,
     );
 
@@ -1202,9 +1658,15 @@ fn build_text_report(
     }
     if status == "unreachable" {
         o += &format!(
-            "No reachable witness found for predicate: {}{}\n",
+            "No reachable witness found for predicate: {}\n",
             opts.pred.as_deref().unwrap_or(""),
-            if complete { "" } else { " (search was truncated by -max-states/-max-depth)" }
+        );
+        return o;
+    }
+    if status == "truncated" {
+        o += &format!(
+            "Search truncated before finding witness for predicate: {} (reachability unknown; increase -max-states or -max-depth)\n",
+            opts.pred.as_deref().unwrap_or(""),
         );
         return o;
     }
@@ -1303,9 +1765,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 i += 1;
                 match argv.get(i) {
                     Some(v) => {
-                        for item in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            if !opts.faults.iter().any(|x| x == item) {
-                                opts.faults.push(item.to_string());
+                        for item in parse_fault_list(v) {
+                            if !opts.faults.iter().any(|x| x == &item) {
+                                opts.faults.push(item);
                             }
                         }
                     }
@@ -1402,7 +1864,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return err("config", format!("TLC encountered the following error reading the configuration file {}:\nFile not found.", cfg_path));
         }
         let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
-        let cfg = parse_config(&text)?;
+        let mut cfg = parse_config(&text)?;
+        // Always explore exact concrete states in witness so lossy VIEW or SYMMETRY
+        // reductions cannot hide reachable actions/edges or mis-evaluate predicates.
+        cfg.view = None;
+        cfg.symmetry = None;
         let model = build_model(&root_name, resolve, &cfg, host.clone())?;
         let pred_p = match opts.pred.as_deref() {
             Some(_) => Some(resolve_injected_pred(&model, PRED_DEF_NAME, "-pred")?),

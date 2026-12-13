@@ -16,7 +16,7 @@ use crate::eval::StateRef;
 use crate::host::HostRef;
 use crate::intern::{err, Fail, R};
 use crate::model::{build_model, Model};
-use crate::value::Value;
+use crate::value::{val_eq, Value};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
@@ -119,9 +119,140 @@ fn state_to_json(model: &Model, s: &StateRef) -> Json {
     )
 }
 
+fn parse_fault_list(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut angle = 0usize;
+
+    let mut push_item = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if i + 1 < bytes.len() && bytes[i + 1] == b'<' => {
+                angle += 1;
+                i += 2;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                angle = angle.saturating_sub(1);
+                i += 2;
+            }
+            b',' if paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                push_item(&raw[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    push_item(&raw[start..]);
+    out
+}
+
+fn strip_outer_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn action_display_name(model: &Model, ai: usize) -> String {
     let a = &model.actions[ai];
     format!("{}{}", a.part_name(), a.part_params())
+}
+
+/// Maps each internal action index to a deduplicated observable `(action, params)` ID and label,
+/// matching the exact `(action, params)` fields emitted in exported JSON schedules.
+fn observable_action_ids(model: &Model) -> (Vec<usize>, Vec<String>) {
+    let mut key_to_id: HashMap<String, usize> = HashMap::new();
+    let mut obs_ids = Vec::with_capacity(model.actions.len());
+    let mut labels: Vec<String> = vec![];
+    for (ai, a) in model.actions.iter().enumerate() {
+        let pvals = a.part_vals();
+        let params_key = Json::Arr(pvals.iter().map(|(_, v)| to_json(v)).collect()).text();
+        let key = format!("{}\0{}", a.part_name(), params_key);
+        let oid = match key_to_id.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = labels.len();
+                key_to_id.insert(key, id);
+                labels.push(action_display_name(model, ai));
+                id
+            }
+        };
+        obs_ids.push(oid);
+    }
+    (obs_ids, labels)
 }
 
 fn matches_fault_name(model: &Model, ai: usize, faults: &[String]) -> bool {
@@ -131,7 +262,10 @@ fn matches_fault_name(model: &Model, ai: usize, faults: &[String]) -> bool {
     let a = &model.actions[ai];
     let part = a.part_name();
     let full = format!("{}{}", part, a.part_params());
-    faults.iter().any(|f| f == part || f == &full || f == &a.name)
+    let full_norm = strip_outer_ws(&full);
+    faults
+        .iter()
+        .any(|f| f == part || f == &full || f == &a.name || strip_outer_ws(f) == full_norm)
 }
 
 struct Graph {
@@ -140,7 +274,6 @@ struct Graph {
     inits: Vec<u32>,
     /// Distinct directed labeled edges `(u, ai, v)`.
     edges: Vec<(u32, u32, u32)>,
-    edge_step_idx: Vec<usize>,
     out_edges: Vec<Vec<usize>>,
     in_edges: Vec<Vec<usize>>,
     is_fault: Vec<bool>,
@@ -160,16 +293,14 @@ impl Graph {
             .collect();
 
         let mut edges: Vec<(u32, u32, u32)> = vec![];
-        let mut edge_step_idx: Vec<usize> = vec![];
         let mut edge_map: HashMap<(u32, u32, u32), usize> = HashMap::new();
         let mut out_edges: Vec<Vec<usize>> = vec![vec![]; states];
         let mut in_edges: Vec<Vec<usize>> = vec![vec![]; states];
 
         for u in 0..expanded {
-            let range = ck.steps.of(u);
             let tos = ck.steps.to(u);
             let acts = ck.steps.act(u);
-            for (k, (&v, &ai)) in tos.iter().zip(acts.iter()).enumerate() {
+            for (&v, &ai) in tos.iter().zip(acts.iter()) {
                 if (ai as usize) >= model.actions.len() || (v as usize) >= states {
                     continue;
                 }
@@ -178,7 +309,6 @@ impl Graph {
                     let eid = edges.len();
                     ent.insert(eid);
                     edges.push(key);
-                    edge_step_idx.push(range.start + k);
                     out_edges[u].push(eid);
                     in_edges[v as usize].push(eid);
                 }
@@ -220,7 +350,6 @@ impl Graph {
             complete,
             inits: ck.inits.clone(),
             edges,
-            edge_step_idx,
             out_edges,
             in_edges,
             is_fault,
@@ -242,15 +371,92 @@ impl Graph {
     }
 }
 
-/// Reconstructs concrete `(initial_state, steps)` for an edge path so every exported schedule
-/// is guaranteed to replay cleanly under `everystate conform` (including with VIEW / SYMMETRY).
+fn same_state(a: &StateRef, b: &StateRef, nvars: usize) -> bool {
+    for i in 0..nvars {
+        if !matches!(val_eq(&a.get(i), &b.get(i)), Ok(true)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_legal_concrete_step(
+    model: &Model,
+    ck: &mut Checker<'_>,
+    from: &StateRef,
+    action_idx: usize,
+    to: &StateRef,
+    from_level: u32,
+) -> bool {
+    let nvars = model.vars.len();
+    let Some(act_slice) = model.actions.get(action_idx..action_idx + 1) else {
+        return false;
+    };
+    let mut succs = vec![];
+    let mut acts = vec![];
+    ck.set_level(from_level);
+    if ck.successors_for_actions(from, act_slice, &mut succs, &mut acts).is_err() {
+        return false;
+    }
+    for t in &succs {
+        if !same_state(t, to, nvars) {
+            continue;
+        }
+        let mut ok = true;
+        ck.set_level(from_level + 1);
+        for c in &model.constraints {
+            if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            ck.set_level(from_level);
+            for c in &model.action_constraints {
+                if !matches!(ck.eval_pred(c, from, Some(t)), Ok(true)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_schedule(
+    model: &Model,
+    ck: &mut Checker<'_>,
+    init_state: &StateRef,
+    steps: &[ScheduleStep],
+) -> bool {
+    ck.set_level(1);
+    for c in &model.constraints {
+        if !matches!(ck.eval_pred(c, init_state, None), Ok(true)) {
+            return false;
+        }
+    }
+    let mut cur = init_state;
+    for (idx, st) in steps.iter().enumerate() {
+        if !is_legal_concrete_step(model, ck, cur, st.action_idx, &st.state, (idx + 1) as u32) {
+            return false;
+        }
+        cur = &st.state;
+    }
+    true
+}
+
+/// Strictly fallible concrete realization of an edge path.
+/// Never substitutes an unrelated successor or stored representative transition on replay failure.
 fn realize_path(
     model: &Model,
-    ck: &Checker<'_>,
+    ck: &mut Checker<'_>,
     graph: &Graph,
     init_sid: u32,
     path_edges: &[usize],
-) -> (StateRef, Vec<ScheduleStep>) {
+) -> Option<(StateRef, Vec<ScheduleStep>)> {
     let init_state = ck.state_at(init_sid as usize);
     let exact = model.view.is_none() && model.symmetry.is_none();
     let mut cur_state = init_state.clone();
@@ -259,44 +465,39 @@ fn realize_path(
     for (idx, &eid) in path_edges.iter().enumerate() {
         let (_, ai, v) = graph.edges[eid];
         let ai_usize = ai as usize;
+        let from_level = (idx + 1) as u32;
         let next_state = if exact {
             ck.state_at(v as usize)
         } else {
-            // Replay the specific action from concrete `cur_state` and match quotient target `v`.
+            let act_slice = model.actions.get(ai_usize..ai_usize + 1)?;
             let (mut succs, mut acts) = (vec![], vec![]);
-            let picked = if ck
-                .successors_for_actions(&cur_state, &model.actions[ai_usize..ai_usize + 1], &mut succs, &mut acts)
-                .is_ok()
-            {
-                let mut chosen: Option<StateRef> = None;
-                for t in &succs {
-                    let mut ok = true;
-                    for c in &model.constraints {
-                        if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
+            ck.set_level(from_level);
+            ck.successors_for_actions(&cur_state, act_slice, &mut succs, &mut acts).ok()?;
+            let mut chosen: Option<StateRef> = None;
+            for t in &succs {
+                let mut ok = true;
+                ck.set_level(from_level + 1);
+                for c in &model.constraints {
+                    if !matches!(ck.eval_pred(c, t, None), Ok(true)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    ck.set_level(from_level);
+                    for c in &model.action_constraints {
+                        if !matches!(ck.eval_pred(c, &cur_state, Some(t)), Ok(true)) {
                             ok = false;
                             break;
                         }
                     }
-                    if ok {
-                        for c in &model.action_constraints {
-                            if !matches!(ck.eval_pred(c, &cur_state, Some(t)), Ok(true)) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok && matches!(ck.state_id_of(t), Ok(Some(id)) if id == v) {
-                        chosen = Some(t.clone());
-                        break;
-                    }
                 }
-                chosen.or_else(|| succs.into_iter().next())
-            } else {
-                None
-            };
-            picked
-                .or_else(|| ck.real_step(graph.edge_step_idx[eid]))
-                .unwrap_or_else(|| ck.state_at(v as usize))
+                if ok && matches!(ck.state_id_of(t), Ok(Some(id)) if id == v) {
+                    chosen = Some(t.clone());
+                    break;
+                }
+            }
+            chosen?
         };
 
         steps.push(ScheduleStep {
@@ -308,20 +509,24 @@ fn realize_path(
         cur_state = next_state;
     }
 
-    (init_state, steps)
+    Some((init_state, steps))
 }
 
-struct Candidate {
+struct RealizedCandidate {
     goal: String,
-    init_sid: u32,
-    edges: Vec<usize>,
+    initial_state: StateRef,
+    steps: Vec<ScheduleStep>,
     fault_count: usize,
     covers: BTreeSet<usize>,
 }
 
-/// Greedy set cover selecting at most `max_schedules` candidates maximizing newly covered items,
-/// breaking ties by fewer faults, shorter length, then deterministic candidate order.
-fn greedy_set_cover(candidates: &[Candidate], total_items: usize, max_schedules: usize) -> (Vec<usize>, usize) {
+/// Greedy set cover selecting at most `max_schedules` validated realized candidates maximizing
+/// newly covered items, breaking ties by fewer faults, shorter length, then deterministic order.
+fn greedy_set_cover(
+    candidates: &[RealizedCandidate],
+    total_items: usize,
+    max_schedules: usize,
+) -> (Vec<usize>, usize) {
     if total_items == 0 || max_schedules == 0 || candidates.is_empty() {
         return (vec![], 0);
     }
@@ -336,7 +541,7 @@ fn greedy_set_cover(candidates: &[Candidate], total_items: usize, max_schedules:
             if used[ci] {
                 continue;
             }
-            let gain = cand.covers.iter().filter(|&&it| !covered[it]).count();
+            let gain = cand.covers.iter().filter(|&&it| it < total_items && !covered[it]).count();
             if gain == 0 {
                 continue;
             }
@@ -347,11 +552,11 @@ fn greedy_set_cover(candidates: &[Candidate], total_items: usize, max_schedules:
                         || (gain == bg
                             && (cand.fault_count < bf
                                 || (cand.fault_count == bf
-                                    && (cand.edges.len() < bl || (cand.edges.len() == bl && ci < bi)))))
+                                    && (cand.steps.len() < bl || (cand.steps.len() == bl && ci < bi)))))
                 }
             };
             if better {
-                best = Some((gain, cand.fault_count, cand.edges.len(), ci));
+                best = Some((gain, cand.fault_count, cand.steps.len(), ci));
             }
         }
         let Some((gain, _, _, ci)) = best else {
@@ -360,7 +565,7 @@ fn greedy_set_cover(candidates: &[Candidate], total_items: usize, max_schedules:
         used[ci] = true;
         selected.push(ci);
         for &it in &candidates[ci].covers {
-            if !covered[it] {
+            if it < total_items && !covered[it] {
                 covered[it] = true;
             }
         }
@@ -370,67 +575,84 @@ fn greedy_set_cover(candidates: &[Candidate], total_items: usize, max_schedules:
     (selected, covered_count)
 }
 
-fn build_action_candidates(model: &Model, graph: &Graph) -> (Vec<Candidate>, usize) {
-    // Map each reachable action index to its best (lowest fault count, shortest) transition edge.
-    let mut best_edge: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new(); // ai -> (faults, len, eid)
+fn build_action_candidates(model: &Model, ck: &mut Checker<'_>, graph: &Graph) -> (Vec<RealizedCandidate>, usize) {
+    let (obs_act, obs_label) = observable_action_ids(model);
+    let exact = model.view.is_none() && model.symmetry.is_none();
+    // Map each reachable observable (action, params) ID to candidate (faults, len, eid).
+    let mut act_cands: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
     for (eid, &(u, ai, _)) in graph.edges.iter().enumerate() {
         let Some((fc, hops)) = graph.dist[u as usize] else {
             continue;
         };
         let ai_u = ai as usize;
+        let oid = obs_act[ai_u];
         let nf = fc + usize::from(graph.is_fault[ai_u]);
         let nh = hops + 1;
-        let replace = match best_edge.get(&ai_u) {
-            None => true,
-            Some(&(bf, bl, _)) => (nf, nh) < (bf, bl),
-        };
-        if replace {
-            best_edge.insert(ai_u, (nf, nh, eid));
+        let entry = act_cands.entry(oid).or_default();
+        if exact {
+            if entry.first().is_none_or(|&(bf, bl, _)| (nf, nh) < (bf, bl)) {
+                entry.clear();
+                entry.push((nf, nh, eid));
+            }
+        } else {
+            entry.push((nf, nh, eid));
         }
     }
 
-    let reachable_actions: Vec<usize> = best_edge.keys().copied().collect();
+    let reachable_actions: Vec<usize> = act_cands.keys().copied().collect();
     let item_of_action: HashMap<usize, usize> = reachable_actions
         .iter()
         .enumerate()
-        .map(|(item, &ai)| (ai, item))
+        .map(|(item, &oid)| (oid, item))
         .collect();
 
     let mut candidates = Vec::with_capacity(reachable_actions.len());
-    for &ai in &reachable_actions {
-        let (fc, _, eid) = best_edge[&ai];
-        let u = graph.edges[eid].0;
-        let Some((init_sid, mut edges)) = graph.path_edges_to(u) else {
-            continue;
-        };
-        edges.push(eid);
-        let mut covers = BTreeSet::new();
-        for &e in &edges {
-            let a = graph.edges[e].1 as usize;
-            if let Some(&item) = item_of_action.get(&a) {
-                covers.insert(item);
+    for &oid in &reachable_actions {
+        let mut options = act_cands.remove(&oid).unwrap_or_default();
+        options.sort_unstable();
+        for (_, _, eid) in options {
+            let u = graph.edges[eid].0;
+            let Some((init_sid, mut edges)) = graph.path_edges_to(u) else {
+                continue;
+            };
+            edges.push(eid);
+            let Some((initial_state, steps)) = realize_path(model, ck, graph, init_sid, &edges) else {
+                continue;
+            };
+            if !validate_schedule(model, ck, &initial_state, &steps) {
+                continue;
             }
+            let fault_count = steps.iter().filter(|s| s.is_fault).count();
+            let mut covers = BTreeSet::new();
+            for st in &steps {
+                if let Some(&item) = item_of_action.get(&obs_act[st.action_idx]) {
+                    covers.insert(item);
+                }
+            }
+            candidates.push(RealizedCandidate {
+                goal: format!("action:{}", obs_label[oid]),
+                initial_state,
+                steps,
+                fault_count,
+                covers,
+            });
+            break;
         }
-        candidates.push(Candidate {
-            goal: format!("action:{}", action_display_name(model, ai)),
-            init_sid,
-            edges,
-            fault_count: fc,
-            covers,
-        });
     }
 
     (candidates, reachable_actions.len())
 }
 
-fn build_pair_candidates(model: &Model, graph: &Graph) -> (Vec<Candidate>, usize) {
-    // Map each reachable consecutive action pair (a1, a2) to best (faults, len, e1, e2).
-    let mut best_pair: BTreeMap<(usize, usize), (usize, usize, usize, usize)> = BTreeMap::new();
+fn build_pair_candidates(model: &Model, ck: &mut Checker<'_>, graph: &Graph) -> (Vec<RealizedCandidate>, usize) {
+    // Key pairs by observable (action, params) IDs so duplicate internal action definitions
+    // (e.g. an action appearing in multiple disjuncts) do not inflate reported pair coverage.
+    let (obs_act, obs_label) = observable_action_ids(model);
+    let exact = model.view.is_none() && model.symmetry.is_none();
+    let mut pair_cands: BTreeMap<(usize, usize), Vec<(usize, usize, usize, usize)>> = BTreeMap::new();
     for v in 0..graph.states {
         if graph.in_edges[v].is_empty() || graph.out_edges[v].is_empty() {
             continue;
         }
-        // For each incoming action a1 into v, keep only the minimum-cost incoming edge e1.
         let mut best_in: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
         for &e1 in &graph.in_edges[v] {
             let (u, a1, _) = graph.edges[e1];
@@ -438,39 +660,56 @@ fn build_pair_candidates(model: &Model, graph: &Graph) -> (Vec<Candidate>, usize
                 continue;
             };
             let a1_u = a1 as usize;
+            let oa1 = obs_act[a1_u];
             let nf = fc + usize::from(graph.is_fault[a1_u]);
             let nh = hops + 1;
-            let replace = match best_in.get(&a1_u) {
+            let replace = match best_in.get(&oa1) {
                 None => true,
                 Some(&(bf, bl, _)) => (nf, nh) < (bf, bl),
             };
             if replace {
-                best_in.insert(a1_u, (nf, nh, e1));
+                best_in.insert(oa1, (nf, nh, e1));
             }
         }
-        // For each outgoing action a2 from v, one representative edge e2 suffices.
-        let mut out_by_act: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut out_by_act: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &e2 in &graph.out_edges[v] {
-            let a2_u = graph.edges[e2].1 as usize;
-            out_by_act.entry(a2_u).or_insert(e2);
+            let oa2 = obs_act[graph.edges[e2].1 as usize];
+            let entry = out_by_act.entry(oa2).or_default();
+            if exact {
+                if entry.is_empty() {
+                    entry.push(e2);
+                }
+            } else {
+                entry.push(e2);
+            }
         }
-        for (&a1_u, &(f1, h1, e1)) in &best_in {
-            for (&a2_u, &e2) in &out_by_act {
-                let nf = f1 + usize::from(graph.is_fault[a2_u]);
-                let nh = h1 + 1;
-                let key = (a1_u, a2_u);
-                let replace = match best_pair.get(&key) {
-                    None => true,
-                    Some(&(bf, bl, _, _)) => (nf, nh) < (bf, bl),
-                };
-                if replace {
-                    best_pair.insert(key, (nf, nh, e1, e2));
+        for (&oa1, &(f1, h1, e1)) in &best_in {
+            for (&oa2, e2s) in &out_by_act {
+                let key = (oa1, oa2);
+                if exact {
+                    let a2_u = graph.edges[e2s[0]].1 as usize;
+                    let nf = f1 + usize::from(graph.is_fault[a2_u]);
+                    let nh = h1 + 1;
+                    let entry = pair_cands.entry(key).or_default();
+                    let replace = entry.first().is_none_or(|&(bf, bl, _, _)| (nf, nh) < (bf, bl));
+                    if replace {
+                        entry.clear();
+                        entry.push((nf, nh, e1, e2s[0]));
+                    }
+                } else {
+                    let entry = pair_cands.entry(key).or_default();
+                    for &e2 in e2s {
+                        let a2_u = graph.edges[e2].1 as usize;
+                        let nf = f1 + usize::from(graph.is_fault[a2_u]);
+                        let nh = h1 + 1;
+                        entry.push((nf, nh, e1, e2));
+                    }
                 }
             }
         }
     }
 
-    let pairs: Vec<(usize, usize)> = best_pair.keys().copied().collect();
+    let pairs: Vec<(usize, usize)> = pair_cands.keys().copied().collect();
     let item_of_pair: HashMap<(usize, usize), usize> = pairs
         .iter()
         .enumerate()
@@ -479,31 +718,38 @@ fn build_pair_candidates(model: &Model, graph: &Graph) -> (Vec<Candidate>, usize
 
     let mut candidates = Vec::with_capacity(pairs.len());
     for &pair in &pairs {
-        let (fc, _, e1, e2) = best_pair[&pair];
-        let u = graph.edges[e1].0;
-        let Some((init_sid, mut edges)) = graph.path_edges_to(u) else {
-            continue;
-        };
-        edges.push(e1);
-        edges.push(e2);
-        let mut covers = BTreeSet::new();
-        for w in edges.windows(2) {
-            let p = (graph.edges[w[0]].1 as usize, graph.edges[w[1]].1 as usize);
-            if let Some(&item) = item_of_pair.get(&p) {
-                covers.insert(item);
+        let mut options = pair_cands.remove(&pair).unwrap_or_default();
+        options.sort_unstable();
+        for (_, _, e1, e2) in options {
+            let u = graph.edges[e1].0;
+            let Some((init_sid, mut edges)) = graph.path_edges_to(u) else {
+                continue;
+            };
+            edges.push(e1);
+            edges.push(e2);
+            let Some((initial_state, steps)) = realize_path(model, ck, graph, init_sid, &edges) else {
+                continue;
+            };
+            if !validate_schedule(model, ck, &initial_state, &steps) {
+                continue;
             }
+            let fault_count = steps.iter().filter(|s| s.is_fault).count();
+            let mut covers = BTreeSet::new();
+            for w in steps.windows(2) {
+                let p = (obs_act[w[0].action_idx], obs_act[w[1].action_idx]);
+                if let Some(&item) = item_of_pair.get(&p) {
+                    covers.insert(item);
+                }
+            }
+            candidates.push(RealizedCandidate {
+                goal: format!("pair:{}->{}", obs_label[pair.0], obs_label[pair.1]),
+                initial_state,
+                steps,
+                fault_count,
+                covers,
+            });
+            break;
         }
-        candidates.push(Candidate {
-            goal: format!(
-                "pair:{}->{}",
-                action_display_name(model, pair.0),
-                action_display_name(model, pair.1)
-            ),
-            init_sid,
-            edges,
-            fault_count: fc,
-            covers,
-        });
     }
 
     (candidates, pairs.len())
@@ -548,7 +794,7 @@ fn state_hits_boundary(st: &StateRef, g: &BoundaryGoal) -> bool {
     }
 }
 
-fn build_boundary_candidates(model: &Model, ck: &Checker<'_>, graph: &Graph) -> (Vec<Candidate>, usize) {
+fn build_boundary_candidates(model: &Model, ck: &mut Checker<'_>, graph: &Graph) -> (Vec<RealizedCandidate>, usize) {
     let nvars = model.vars.len();
     let mut int_min: Vec<Option<(i64, usize, usize, u32)>> = vec![None; nvars]; // (val, faults, hops, sid)
     let mut int_max: Vec<Option<(i64, usize, usize, u32)>> = vec![None; nvars];
@@ -648,24 +894,26 @@ fn build_boundary_candidates(model: &Model, ck: &Checker<'_>, graph: &Graph) -> 
         let Some((init_sid, edges)) = graph.path_edges_to(g.target_sid) else {
             continue;
         };
-        let fc = graph.dist[g.target_sid as usize].map_or(0, |(f, _)| f);
-        let mut visited_states: Vec<StateRef> = Vec::with_capacity(edges.len() + 1);
-        visited_states.push(ck.state_at(init_sid as usize));
-        for &eid in &edges {
-            let v = graph.edges[eid].2;
-            visited_states.push(ck.state_at(v as usize));
+        let Some((initial_state, steps)) = realize_path(model, ck, graph, init_sid, &edges) else {
+            continue;
+        };
+        if !validate_schedule(model, ck, &initial_state, &steps) {
+            continue;
         }
+        let fault_count = steps.iter().filter(|s| s.is_fault).count();
         let mut covers = BTreeSet::new();
         for (gi, bg) in goals.iter().enumerate() {
-            if visited_states.iter().any(|st| state_hits_boundary(st, bg)) {
+            if state_hits_boundary(&initial_state, bg)
+                || steps.iter().any(|st| state_hits_boundary(&st.state, bg))
+            {
                 covers.insert(gi);
             }
         }
-        candidates.push(Candidate {
+        candidates.push(RealizedCandidate {
             goal: g.label.clone(),
-            init_sid,
-            edges,
-            fault_count: fc,
+            initial_state,
+            steps,
+            fault_count,
             covers,
         });
     }
@@ -687,7 +935,6 @@ pub fn generate_schedules(model: &Model, opts: &ScheduleOptions) -> R<ScheduleRe
         },
     );
     ck.set_limits(opts.max_states, opts.max_depth);
-    ck.keep_real_steps();
     if opts.no_invariants {
         ck.skip_invariants();
     }
@@ -722,25 +969,30 @@ pub fn generate_schedules(model: &Model, opts: &ScheduleOptions) -> R<ScheduleRe
     let _ = &graph.inits;
 
     let (candidates, total) = match opts.target {
-        Target::Actions => build_action_candidates(model, &graph),
-        Target::Pairs => build_pair_candidates(model, &graph),
-        Target::Boundaries => build_boundary_candidates(model, &ck, &graph),
+        Target::Actions => build_action_candidates(model, &mut ck, &graph),
+        Target::Pairs => build_pair_candidates(model, &mut ck, &graph),
+        Target::Boundaries => build_boundary_candidates(model, &mut ck, &graph),
     };
 
-    let (selected, covered) = greedy_set_cover(&candidates, total, opts.max_schedules);
+    let (selected, _greedy_covered) = greedy_set_cover(&candidates, total, opts.max_schedules);
     let mut schedules = Vec::with_capacity(selected.len());
+    let mut covered_items: BTreeSet<usize> = BTreeSet::new();
     for (idx, &ci) in selected.iter().enumerate() {
         let cand = &candidates[ci];
-        let (initial_state, steps) = realize_path(model, &ck, &graph, cand.init_sid, &cand.edges);
-        let fault_count = steps.iter().filter(|s| s.is_fault).count();
+        for &it in &cand.covers {
+            if it < total {
+                covered_items.insert(it);
+            }
+        }
         schedules.push(ExportedSchedule {
             id: format!("sched-{}", idx + 1),
             goal: cand.goal.clone(),
-            fault_count,
-            initial_state,
-            steps,
+            fault_count: cand.fault_count,
+            initial_state: cand.initial_state.clone(),
+            steps: cand.steps.clone(),
         });
     }
+    let covered = covered_items.len();
 
     let json = format_report_json(model, opts.target, graph.states, graph.complete, covered, total, &schedules);
     let text = format_report_text(model, opts.target, graph.states, graph.complete, covered, total, &schedules);
@@ -909,8 +1161,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 i += 1;
                 match argv.get(i) {
                     Some(list) => {
-                        for item in list.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                            opts.faults.push(item.to_string());
+                        for item in parse_fault_list(list) {
+                            if !opts.faults.iter().any(|x| x == &item) {
+                                opts.faults.push(item);
+                            }
                         }
                     }
                     None => return usage_error(json, "-faults needs a comma-separated list of action names"),
@@ -976,7 +1230,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             );
         }
         let text = String::from_utf8_lossy(&host.read_file(&cfg_path).unwrap_or_default()).into_owned();
-        let cfg = parse_config(&text)?;
+        let mut cfg = parse_config(&text)?;
+        // Explore exact concrete states for schedule synthesis so lossy VIEW or SYMMETRY
+        // reductions cannot invent impossible action pairs or hide reachable transitions.
+        cfg.view = None;
+        cfg.symmetry = None;
         build_model(&root_name, resolve, &cfg, host.clone())
     })();
 
@@ -1033,5 +1291,94 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             }
             code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::NullHost;
+
+    fn build_mem_model(spec_name: &str, tla: &str, cfg_text: &str) -> Model {
+        let target = spec_name.to_string();
+        let src = tla.to_string();
+        let host: HostRef = Rc::new(NullHost);
+        let cfg = parse_config(cfg_text).expect("valid cfg");
+        let resolve: crate::modules::SourceResolver =
+            Box::new(move |name: &str| if name == target { Some(src.clone()) } else { None });
+        build_model(spec_name, resolve, &cfg, host).expect("valid model")
+    }
+
+    #[test]
+    fn view_enabled_model_never_emits_impossible_pair_schedules() {
+        let tla = r#"---- MODULE ViewPair ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Flip == x = 0 /\ y = 0 /\ x' = 0 /\ y' = 1
+Step == x = 0 /\ x' = 1 /\ y' = y
+End  == x = 1 /\ x' = 2 /\ y' = y
+Next == Flip \/ Step \/ End
+V == x
+====
+"#;
+        let cfg = "INIT Init\nNEXT Next\nVIEW V\n";
+        let model = build_mem_model("ViewPair", tla, cfg);
+        assert!(model.view.is_some());
+
+        let opts = ScheduleOptions {
+            target: Target::Pairs,
+            max_schedules: 20,
+            ..ScheduleOptions::default()
+        };
+        let rep = generate_schedules(&model, &opts).expect("schedule generation succeeds");
+
+        // Under VIEW V, Flip looks like a self-loop x=0 -> x=0 so the quotient graph has
+        // pair (Flip, Flip), which is concretely impossible because Flip requires y=0 and sets y=1,
+        // while (Flip, Step) and (Step, End) remain concretely realizable.
+        assert!(!rep.schedules.is_empty());
+        let mut saw_step_end = false;
+        let mut saw_flip_step = false;
+        for s in &rep.schedules {
+            let names: Vec<String> = s
+                .steps
+                .iter()
+                .map(|st| action_display_name(&model, st.action_idx))
+                .collect();
+            for win in names.windows(2) {
+                assert!(
+                    !(win[0] == "Flip" && win[1] == "Flip"),
+                    "emitted impossible Flip -> Flip schedule: {:?}",
+                    names
+                );
+                if win[0] == "Step" && win[1] == "End" {
+                    saw_step_end = true;
+                }
+                if win[0] == "Flip" && win[1] == "Step" {
+                    saw_flip_step = true;
+                }
+            }
+        }
+        assert!(saw_step_end, "expected realizable Step -> End pair");
+        assert!(saw_flip_step, "expected realizable Flip -> Step pair");
+        // Reported coverage must be strictly less than total because (Flip, Flip) was unrealizable.
+        assert_eq!(rep.total, 3);
+        assert_eq!(rep.covered, 2);
+    }
+
+    #[test]
+    fn parse_fault_list_respects_balanced_delimiters() {
+        let parsed = parse_fault_list(
+            r#"Send(1,2), Recv([src |-> 1, dst |-> 2, vc |-> <<1, 0>>]), Move({1, 2}, "a,b"), Crash"#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "Send(1,2)",
+                "Recv([src |-> 1, dst |-> 2, vc |-> <<1, 0>>])",
+                r#"Move({1, 2}, "a,b")"#,
+                "Crash",
+            ]
+        );
     }
 }
